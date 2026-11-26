@@ -13,6 +13,7 @@ from pathlib import Path
 
 from app import database, model_settings, widget_theme, default_chat_models
 from app.auth import get_current_user, verify_password, create_access_token
+from app.convoflow import router as convoflow_router
 from app.convohub_inbox import router as convohub_inbox_router
 from app.convohub_line import pilot_enabled, receive_webhook, router as convohub_line_router
 from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as convohub_line_setup_router
@@ -91,6 +92,7 @@ from app.okf_service import _bundle_available_to_team
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 router.include_router(convohub_inbox_router)
+router.include_router(convoflow_router)
 router.include_router(convohub_line_router)
 router.include_router(convohub_line_setup_router)
 router.include_router(convohub_registry_router)

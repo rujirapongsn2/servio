@@ -548,11 +548,11 @@ function InboxWorkspace({ teamId, sourceId }: { teamId: number; sourceId?: numbe
   </>;
 }
 
-function StandaloneLineInbox({ channel }: { channel: Pick<Channel, "id" | "name"> }) {
+function StandaloneLineInbox({ channel, initialTarget }: { channel: Pick<Channel, "id" | "name">; initialTarget?: AttachmentTarget }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
   const [library, setLibrary] = useState(false);
-  const [target, setTarget] = useState<AttachmentTarget>();
+  const [target, setTarget] = useState(initialTarget);
   const path = `/convohub/registry/${channel.id}/line`;
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -582,11 +582,27 @@ export default function ConvoHubPage() {
   const linkHandled = useRef(false);
   const [view, setView] = useState<"registry" | "legacy">("registry");
   const [linkedLine, setLinkedLine] = useState<Pick<Channel, "id" | "name"> | null>(null);
+  const [lineTarget, setLineTarget] = useState<AttachmentTarget>();
+  const [lineLinkFailed, setLineLinkFailed] = useState(false);
   const [linked, setLinked] = useState<{ id: number; teamId: number; name: string } | null>(null);
   useEffect(() => {
     if (loading || linkHandled.current) return;
     linkHandled.current = true;
-    const team = Number(new URLSearchParams(window.location.search).get("team_agent_id"));
+    const params = new URLSearchParams(window.location.search);
+    const channelId = Number(params.get("line_channel_id"));
+    const threadId = Number(params.get("thread_id"));
+    const messageId = Number(params.get("message_id"));
+    if ([channelId, threadId, messageId].every(value => Number.isSafeInteger(value) && value > 0)) {
+      void workflowRequest("/convohub/registry").then(value => {
+        const channel: unknown = Array.isArray(value) ? value.find((row: unknown) =>
+          isRow(row) && row.id === channelId && row.type === "line" && row.status === "linked") : null;
+        if (!isRow(channel) || typeof channel.name !== "string") throw new Error("Channel unavailable");
+        setLineTarget({ threadId, messageId });
+        setLinkedLine({ id: channelId, name: channel.name });
+      }).catch(() => setLineLinkFailed(true));
+      return;
+    }
+    const team = Number(params.get("team_agent_id"));
     if (teams.some(item => item.id === team)) {
       setSelectedTeamId(team);
       setView("legacy");
@@ -597,7 +613,7 @@ export default function ConvoHubPage() {
     <div className="flex flex-wrap items-end justify-between gap-3">
       <h1 className="text-2xl font-semibold">ConvoHub</h1>
       <div className="flex flex-wrap items-center gap-2">
-        {(view === "legacy" || linked || linkedLine) && <button type="button" onClick={() => { setLinked(null); setLinkedLine(null); setView("registry"); }}
+        {(view === "legacy" || linked || linkedLine) && <button type="button" onClick={() => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); setView("registry"); }}
           className="rounded-lg border border-border px-3 py-2 text-sm">{th ? "กลับรายการ ConvoHub" : "Back to ConvoHub channels"}</button>}
         {view === "registry" && !linked && !linkedLine && teams.length > 0 && <button type="button" onClick={() => setView("legacy")}
           className="rounded-lg border border-border px-3 py-2 text-sm">{th ? "กล่องข้อความทีมเดิม" : "Existing team inbox"}</button>}
@@ -610,8 +626,9 @@ export default function ConvoHubPage() {
       </label>}
       </div>
     </div>
+    {lineLinkFailed && <p role="alert">{th ? "เปิดช่องทางของข้อความต้นทางไม่ได้" : "The source message channel is unavailable."}</p>}
     {linked ? <InboxWorkspace key={`linked:${linked.teamId}:${linked.id}`} teamId={linked.teamId} sourceId={linked.id} />
-      : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} />
+      : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} initialTarget={lineTarget} />
       : view === "registry" ? <ChannelRegistry onOpen={setLinked} onOpenLine={setLinkedLine} />
       : selectedTeamId ? <InboxWorkspace key={selectedTeamId} teamId={selectedTeamId} />
       : <p role="status" className="text-sm text-fg-2">{loading ? (th ? "กำลังโหลดทีม…" : "Loading teams…")

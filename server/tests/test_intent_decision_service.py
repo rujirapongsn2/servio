@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.intent_contract import (
     CONVERSATION_TOPICS, DECISION_MODEL_SHA256, DECISION_PROFILE, INTENT_COLORS,
-    TOPIC_DECISION_PROFILE,
+    TOPIC_DECISION_PROFILE, workflow_question,
 )
 from decision_service.service import MetalEngine, create_app
 
@@ -38,6 +38,13 @@ class Engine:
         return {'schema_version': 1, 'profile': TOPIC_DECISION_PROFILE,
                 'selected_key': 'pricing', 'confidence': .95,
                 'probabilities': {key: .96 if key == 'pricing' else .01 for key in CONVERSATION_TOPICS}}
+
+    def evaluate_workflow(self, context, rule):
+        self.contexts.append((context, rule))
+        criteria, _, profile = workflow_question(rule)
+        winner = "product_usage" if rule is None else "match"
+        return {"schema_version": 1, "profile": profile, "selected_key": winner, "confidence": .98,
+                "probabilities": {key: .97 if key == winner else .03 / (len(criteria) - 1) for key in criteria}}
 
 
 @pytest.fixture
@@ -226,3 +233,16 @@ def test_valid_sdk_scores_preserve_the_wire_contract():
     engine.question = object()
     engine.maker = SimpleNamespace(evaluate_choice=Mock(return_value=SimpleNamespace(**result)))
     assert engine.evaluate('user: test') == result
+
+
+@pytest.mark.parametrize("rule,expected", [(None, "product_usage"), ("แจ้งว่าสินค้าชำรุด", "match")])
+def test_workflow_profile_has_separate_endpoint_and_contract(client, rule, expected):
+    http, engine = client
+    payload = {**PAYLOAD, "rule": rule}
+    assert http.post("/v1/workflow-logic", json=payload).status_code == 401
+    assert http.post("/v1/intent", headers=HEADERS, json=payload).status_code == 400
+    result = http.post("/v1/workflow-logic", headers=HEADERS, json=payload)
+    assert result.status_code == 200
+    assert result.json()["selected_key"] == expected
+    assert result.json()["profile"] == workflow_question(rule)[2]
+    assert engine.contexts == [(PAYLOAD["context"], rule)]

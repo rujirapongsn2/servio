@@ -1,0 +1,51 @@
+"""Print ConvoFlow DDL, or install it in the selected PostgreSQL database with --apply."""
+import argparse
+import os
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex, CreateTable
+
+from app.convoflow import Run, Workflow
+from app.convoflow_artifacts import ArtifactFile
+from app.convoflow_schedule_types import Delivery, Job, Schedule
+
+TABLES = [Workflow.__table__, Run.__table__, Schedule.__table__, Job.__table__, Delivery.__table__, ArtifactFile.__table__]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    schedule_status_upgrade = (
+        "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS paused_by_edit BOOLEAN NOT NULL DEFAULT false"
+    )
+    if not args.apply:
+        for table in TABLES:
+            print(CreateTable(table, if_not_exists=True).compile(dialect=postgresql.dialect()))
+            for index in sorted(table.indexes, key=lambda item: item.name):
+                print(CreateIndex(index, if_not_exists=True).compile(dialect=postgresql.dialect()))
+        print("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]';")
+        print(schedule_status_upgrade + ";")
+        return
+
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise SystemExit("Set DATABASE_URL to the verified Dev database before using --apply.")
+    engine = create_engine(database_url, hide_parameters=True)
+    try:
+        if engine.dialect.name != "postgresql":
+            raise SystemExit("ConvoFlow requires PostgreSQL.")
+        with engine.begin() as connection:
+            connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+            connection.execute(text("SELECT pg_advisory_xact_lock(2348418742)"))
+            Workflow.metadata.create_all(connection, tables=TABLES)
+            connection.execute(text("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]'"))
+            connection.execute(text(schedule_status_upgrade))
+    finally:
+        engine.dispose()
+    print("ConvoFlow schema is ready.")
+
+
+if __name__ == "__main__":
+    main()

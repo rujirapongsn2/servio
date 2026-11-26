@@ -1,0 +1,165 @@
+"use client";
+
+import { useEffect, useState } from "react";
+
+import { CalendarClock, ChevronDown } from "lucide-react";
+import { Button } from "@/components/ui/Button";
+import { id } from "./model";
+import { isRow } from "@/lib/convohub-inbox";
+import { workflowRequest } from "@/lib/team-workflow";
+
+type Translate = (thai: string, english: string) => string;
+export type ScheduleStatus = "loading" | "unavailable" | "off" | "active" | "paused";
+
+type Schedule = {
+  enabled: boolean; frequency: "daily" | "weekly"; local_time: string;
+  timezone: string; weekday: number; deliver: boolean;
+};
+const initial: Schedule = {
+  enabled: false, frequency: "daily", local_time: "09:00", timezone: "Asia/Bangkok", weekday: 0, deliver: false,
+};
+const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm";
+
+function parseSchedule(value: unknown) {
+  if (!isRow(value)) throw new Error("Invalid schedule");
+  const config = value.config;
+  const last = isRow(value.last) && typeof value.last.status === "string" && typeof value.last.at === "string"
+    ? { status: value.last.status, at: value.last.at, runId: id(value.last.run_id) ? value.last.run_id : null } : null;
+  if (config === null) return { schedule: initial, paused: false, next: null, last };
+  if (!isRow(config) || typeof config.enabled !== "boolean" || typeof config.deliver !== "boolean"
+    || (config.frequency !== "daily" && config.frequency !== "weekly") || typeof config.local_time !== "string"
+    || typeof config.timezone !== "string" || typeof config.weekday !== "number") throw new Error("Invalid schedule settings");
+  const schedule: Schedule = {
+    enabled: config.enabled, deliver: config.deliver, frequency: config.frequency,
+    local_time: config.local_time, timezone: config.timezone, weekday: config.weekday,
+  };
+  return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last };
+}
+
+export function ScheduleSettings({ workflowId, revision, disabled, hasAction, date, locale, tr, onRun, onStatus }: {
+  workflowId: number; revision: number; disabled: boolean; hasAction: boolean; date: (value: string) => string; locale: string; tr: Translate; onRun: (id: number) => void; onStatus: (status: ScheduleStatus) => void;
+}) {
+  const path = `/convoflow/workflows/${workflowId}/schedule`;
+  const [schedule, setSchedule] = useState<Schedule>(initial);
+  const [result, setResult] = useState<ReturnType<typeof parseSchedule> | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const abort = new AbortController();
+    workflowRequest(path, { signal: abort.signal }).then(parseSchedule).then(data => {
+      setSchedule(data.schedule);
+      setResult(data);
+    }).catch(() => {
+      if (!abort.signal.aborted) setError(tr("โหลดตารางเวลาไม่สำเร็จ", "Schedule could not be loaded."));
+    }).finally(() => { if (!abort.signal.aborted) setBusy(false); });
+    return () => abort.abort();
+    // A fresh component is mounted for each saved revision.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path]);
+  useEffect(() => {
+    if (!expanded) return;
+    const abort = new AbortController();
+    const timer = setInterval(() => {
+      workflowRequest(path, { signal: abort.signal }).then(parseSchedule).then(data => {
+        if (!abort.signal.aborted) setResult(data);
+      }).catch(() => {});
+    }, 5000);
+    return () => { abort.abort(); clearInterval(timer); };
+  }, [expanded, path]);
+  const status: ScheduleStatus = result
+    ? result.schedule.enabled ? "active" : result.paused ? "paused" : "off"
+    : error ? "unavailable" : "loading";
+  useEffect(() => { onStatus(status); }, [onStatus, status]);
+
+  async function save() {
+    setBusy(true);
+    setMessage("");
+    setError("");
+    try {
+      const data = parseSchedule(await workflowRequest(path, {
+        method: "PUT", body: JSON.stringify({ ...schedule, revision, deliver: hasAction && schedule.deliver }),
+      }));
+      setResult(data);
+      setSchedule(data.schedule);
+      setMessage(tr("บันทึกตารางเวลาแล้ว", "Schedule saved"));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : tr("บันทึกไม่สำเร็จ", "Save failed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const statusNames: Record<string, string> = {
+    queued: tr("รอรัน", "Queued"), running: tr("กำลังรัน", "Running"), succeeded: tr("สำเร็จ", "Completed"),
+    failed: tr("ล้มเหลว", "Failed"), blocked: tr("ถูกระงับ", "Blocked"), skipped: tr("ข้าม", "Skipped"),
+    interrupted: tr("หยุดระหว่างรัน", "Interrupted"), delivery_issue: tr("ตรวจสอบการส่ง", "Check delivery"),
+  };
+  const scheduleDate = (value: string) => {
+    if (!result) return date(value);
+    try {
+      return new Intl.DateTimeFormat(locale, { timeZone: result.schedule.timezone, dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+    } catch {
+      return date(value);
+    }
+  };
+  const statusLabel = {
+    active: tr("เปิด", "On"), paused: tr("พักอยู่", "Paused"), off: tr("ปิด", "Off"),
+    loading: tr("กำลังโหลด", "Loading"), unavailable: tr("ตรวจสอบไม่ได้", "Unavailable"),
+  }[status];
+  return <details onToggle={event => setExpanded(event.currentTarget.open)} className="relative ml-auto">
+    <summary className="flex min-h-9 w-fit cursor-pointer list-none items-center gap-2 rounded-lg border border-border bg-surface px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand [&::-webkit-details-marker]:hidden">
+      <CalendarClock size={16} aria-hidden />
+      <span>{tr("รันตามเวลา", "Schedule")}</span>
+      <span className={status === "active" ? "font-medium text-brand" : "text-fg-2"}>{statusLabel}</span>
+      <ChevronDown size={14} aria-hidden />
+      {result?.next && <span className="hidden text-xs text-fg-2 lg:inline">
+        {tr("ถัดไป", "Next")} {scheduleDate(result.next)}
+      </span>}
+    </summary>
+    <div className="absolute right-0 top-full z-30 mt-2 max-h-[65svh] w-[min(38rem,calc(100vw-2rem))] overflow-auto rounded-xl border border-border bg-surface p-4 shadow-lg">
+    {result?.next && <p className="text-sm text-fg-2">{tr("รอบถัดไป", "Next run")} {scheduleDate(result.next)} · {result.schedule.timezone}</p>}
+    {status === "paused" && <p className="text-sm text-fg-2">
+      {tr("ตารางพักหลังแก้ Workflow เปิดตารางแล้วบันทึกเพื่อรันต่อ", "Paused after a workflow edit. Enable and save the schedule to resume.")}
+    </p>}
+    <fieldset disabled={busy || disabled} className="mt-3 grid gap-3 text-sm">
+      <label className="flex w-fit items-center gap-2">
+        <input type="checkbox" checked={schedule.enabled} onChange={event => setSchedule({ ...schedule, enabled: event.target.checked })} />
+        {tr("เปิดตารางเวลา", "Enable schedule")}
+      </label>
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        <label className="grid gap-1">{tr("ความถี่", "Frequency")}
+          <select className={control} value={schedule.frequency}
+            onChange={event => setSchedule({ ...schedule, frequency: event.target.value === "weekly" ? "weekly" : "daily" })}>
+            <option value="daily">{tr("ทุกวัน", "Daily")}</option><option value="weekly">{tr("ทุกสัปดาห์", "Weekly")}</option>
+          </select>
+        </label>
+        {schedule.frequency === "weekly" && <label className="grid gap-1">{tr("วัน", "Day")}
+          <select className={control} value={schedule.weekday} onChange={event => setSchedule({ ...schedule, weekday: Number(event.target.value) })}>
+            {[tr("จันทร์", "Monday"), tr("อังคาร", "Tuesday"), tr("พุธ", "Wednesday"), tr("พฤหัสบดี", "Thursday"),
+              tr("ศุกร์", "Friday"), tr("เสาร์", "Saturday"), tr("อาทิตย์", "Sunday")].map((day, index) => <option value={index} key={day}>{day}</option>)}
+          </select>
+        </label>}
+        <label className="grid gap-1">{tr("เวลารัน", "Run time")}
+          <input className={control} type="time" value={schedule.local_time}
+            onChange={event => setSchedule({ ...schedule, local_time: event.target.value })} />
+        </label>
+        <label className="grid gap-1">{tr("เขตเวลา (IANA)", "Time zone (IANA)")}
+          <input className={control} maxLength={64} value={schedule.timezone} onChange={event => setSchedule({ ...schedule, timezone: event.target.value })} />
+        </label>
+      </div>
+      {hasAction && <label className="flex w-fit items-start gap-2">
+        <input className="mt-1" type="checkbox" checked={schedule.deliver} onChange={event => setSchedule({ ...schedule, deliver: event.target.checked })} />
+        {tr("ส่งรายงานไปยัง integration จริงในแต่ละรอบ", "Send the report to the live integration on each run")}
+      </label>}
+      <Button className="w-fit" disabled={!schedule.local_time || !schedule.timezone.trim()} onClick={() => void save()}>{tr("บันทึกตารางเวลา", "Save schedule")}</Button>
+    </fieldset>
+    {disabled && <p className="mt-2 text-xs text-fg-2">{tr("บันทึกฉบับร่างก่อนแก้ตารางเวลา การแก้ Workflow จะพักตารางเดิม", "Save the draft first. Editing the workflow pauses its schedule.")}</p>}
+    {result?.last && <p className="mt-2 text-sm text-fg-2">{tr("รอบล่าสุด", "Last run")} {scheduleDate(result.last.at)} · {statusNames[result.last.status] ?? result.last.status}</p>}
+    {result?.last?.runId && <Button className="mt-2" variant="outline" size="sm"
+      onClick={() => { if (result.last?.runId) onRun(result.last.runId); }}>{tr("เปิดผลรอบตามเวลา", "Open scheduled run")}</Button>}
+    {message && <p role="status" className="mt-2 text-sm">{message}</p>}
+    {error && <p role="alert" className="mt-2 text-sm text-red-600">{error}</p>}
+    </div>
+  </details>;
+}

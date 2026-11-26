@@ -1,0 +1,91 @@
+"""Run a saved report against an administrator-configured Custom API."""
+import asyncio
+import json
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import HTTPException
+from sqlalchemy import or_, select
+
+from app.custom_api import _bind, api_result, validate_custom_api_config
+from app.database import get_accessible_team_ids
+from app.orm_models import TeamToolAssignment, Tool
+
+ARGUMENTS = frozenset({"report", "message_count", "workflow_name"})
+
+
+def version(tool: Tool) -> str:
+    return tool.updated_at.isoformat()
+
+
+def eligible(tool: Tool) -> bool:
+    config = tool.config or {}
+    request = config.get("request")
+    if tool.type != "custom_api" or not isinstance(request, dict):
+        return False
+    try:
+        validate_custom_api_config(config)
+        endpoint = urlsplit(config["endpoint"])
+        if endpoint.scheme != "https" or config["method"] not in {"POST", "PUT", "PATCH"}:
+            return False
+        if any("{{" in row["value"] for key in ("headers", "query") for row in request[key]):
+            return False
+        if request["body"]["kind"] != "json" or not isinstance(request["body"]["value"], dict):
+            return False
+        serialized = json.dumps(request["body"]["value"])
+        if "{{query}}" in serialized or "{{args.report}}" not in serialized:
+            return False
+        sample = _bind(request["body"]["value"], "", {key: "sample" if key == "report" else 1 for key in ARGUMENTS})
+        return sample != request["body"]["value"]
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def available_integrations(db, username: str):
+    team_ids = get_accessible_team_ids(username, "admin")
+    query = select(Tool).where(Tool.type == "custom_api")
+    if team_ids is not None:
+        if not team_ids:
+            return []
+        shared = select(TeamToolAssignment.tool_id).where(TeamToolAssignment.team_agent_id.in_(team_ids),
+                                                          TeamToolAssignment.relationship == "shared_in")
+        query = query.where(or_(Tool.visibility == "global", Tool.owner_team_agent_id.in_(team_ids), Tool.id.in_(shared)))
+    return [tool for tool in db.scalars(query.order_by(Tool.name, Tool.id)) if eligible(tool)]
+
+
+def action_integration(db, username: str, tool_id: int, expected: str) -> Tool:
+    tool = next((item for item in available_integrations(db, username) if item.id == tool_id), None)
+    if tool is None or version(tool) != expected:
+        raise HTTPException(409, "Integration is unavailable or changed. Select it again before sending.")
+    return tool
+
+
+async def send_report(config: dict, arguments: dict, key: str, *, transport=None) -> str:
+    request = config["request"]
+    headers = {row["name"]: row["value"] for row in request["headers"]
+               if row["name"].lower() != "idempotency-key"}
+    token = config.get("auth_token")
+    if token:
+        headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+    headers["Idempotency-Key"] = key
+    params = [(row["name"], row["value"]) for row in request["query"]]
+    body = _bind(request["body"]["value"], "", arguments)
+    try:
+        if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > 65_536:
+            return "rejected"
+        async with asyncio.timeout(10):
+            async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False, timeout=10) as client:
+                async with client.stream(config["method"], config["endpoint"], headers=headers, params=params, json=body) as response:
+                    if not 200 <= response.status_code < 300:
+                        return "rejected" if 400 <= response.status_code < 500 and response.status_code != 408 else "unconfirmed"
+                    if config.get("result_contract") is None:
+                        return "sent"
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(content) + len(chunk) > 32_768:
+                            return "unconfirmed"
+                        content.extend(chunk)
+                    result = api_result(config, json.loads(content))
+                    return "sent" if result["status"] == "succeeded" else "rejected"
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        return "unconfirmed"

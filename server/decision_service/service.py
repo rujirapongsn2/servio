@@ -13,18 +13,23 @@ import threading
 from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, StringConstraints, ValidationError
+from typing import Annotated
 
 from app.intent_contract import (
     CONVERSATION_TOPICS, TOPIC_DECISION_INSTRUCTIONS, TOPIC_DECISION_PROFILE,
     DECISION_CRITERIA, DECISION_INSTRUCTIONS, DECISION_MAX_CONTEXT_BYTES,
-    DECISION_MODEL_SHA256, DECISION_PROFILE, valid_decision_result,
+    DECISION_MODEL_SHA256, DECISION_PROFILE, valid_decision_result, workflow_question,
 )
 
 class IntentRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     schema_version: StrictInt = Field(ge=1, le=1)
     context: StrictStr = Field(min_length=1, max_length=DECISION_MAX_CONTEXT_BYTES)
+
+
+class WorkflowRequest(IntentRequest):
+    rule: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] | None
 
 
 class MetalEngine:
@@ -44,6 +49,7 @@ class MetalEngine:
         options = decision.DecisionMakerOptions(base_options=BaseOptions(
             model_asset_path=str(model), delegate=BaseOptions.Delegate.GPU,
         ), max_num_tokens=4096)
+        self.choice_type = decision.ChoiceQuestion
         self.maker = decision.DecisionMaker.create_from_options(options)
         try:
             self.question = decision.ChoiceQuestion(
@@ -58,6 +64,10 @@ class MetalEngine:
             )
             self.maker.prewarm_choice(self.topic_question)
             self.evaluate_topic('user: มีส่วนลดไหมครับ')
+            criteria, instructions, _ = workflow_question(None)
+            self.workflow_choice = self.choice_type(criteria=criteria, instructions=instructions, normalize_prior=True)
+            self.maker.prewarm_choice(self.workflow_choice)
+            self.evaluate_workflow('user: ใช้เครื่องนี้อย่างไรครับ', None)
         except BaseException:
             self.maker.close()
             raise
@@ -68,14 +78,22 @@ class MetalEngine:
     def evaluate_topic(self, context):
         return self._evaluate(context, self.topic_question, topic=True)
 
-    def _evaluate(self, context, question, *, topic):
+    def evaluate_workflow(self, context, rule):
+        spec = workflow_question(rule)
+        criteria, instructions, _ = spec
+        question = self.workflow_choice if rule is None else self.choice_type(
+            criteria=criteria, instructions=instructions, normalize_prior=True,
+        )
+        return self._evaluate(context, question, topic=False, workflow=spec)
+
+    def _evaluate(self, context, question, *, topic, workflow=None):
         result = self.maker.evaluate_choice(context, question)
         payload = {
-            'schema_version': 1, 'profile': TOPIC_DECISION_PROFILE if topic else DECISION_PROFILE,
+            'schema_version': 1, 'profile': workflow[2] if workflow is not None else (TOPIC_DECISION_PROFILE if topic else DECISION_PROFILE),
             'selected_key': result.selected_key, 'confidence': result.confidence,
             'probabilities': dict(result.probabilities),
         }
-        if not valid_decision_result(payload, topic=topic):
+        if not valid_decision_result(payload, topic=topic, workflow=workflow):
             raise RuntimeError('Decision model produced invalid scores')
         return payload
 
@@ -124,7 +142,7 @@ def create_app(engine=None, *, api_key=None):
             'max_context_bytes': DECISION_MAX_CONTEXT_BYTES,
         }, status_code=200 if ready else 503)
 
-    async def classify(request: Request, *, topic: bool):
+    async def classify(request: Request, *, topic: bool = False, workflow: bool = False):
         authorize(request)
         if not getattr(application.state, 'ready', False):
             raise HTTPException(503, 'Decision service unavailable')
@@ -136,7 +154,7 @@ def create_app(engine=None, *, api_key=None):
                 raise HTTPException(413, 'Intent request too large')
             body.extend(chunk)
         try:
-            payload = IntentRequest.model_validate_json(body)
+            payload = (WorkflowRequest if workflow else IntentRequest).model_validate_json(body)
         except ValidationError:
             raise HTTPException(400, 'Invalid intent request') from None
         if not payload.context.strip() or len(payload.context.encode('utf-8')) > DECISION_MAX_CONTEXT_BYTES:
@@ -147,11 +165,15 @@ def create_app(engine=None, *, api_key=None):
         def infer():
             try:
                 engine = application.state.engine
-                evaluate = engine.evaluate_topic if topic else engine.evaluate
-                result = evaluate(payload.context)
+                if isinstance(payload, WorkflowRequest):
+                    result = engine.evaluate_workflow(payload.context, payload.rule)
+                else:
+                    evaluate = engine.evaluate_topic if topic else engine.evaluate
+                    result = evaluate(payload.context)
                 return JSONResponse(result)
             except Exception:
-                application.state.ready = False
+                if not workflow:
+                    application.state.ready = False
                 raise
             finally:
                 lane.release()
@@ -175,6 +197,10 @@ def create_app(engine=None, *, api_key=None):
     @application.post('/v1/conversation-topic')
     async def classify_topic(request: Request):
         return await classify(request, topic=True)
+
+    @application.post('/v1/workflow-logic')
+    async def classify_workflow(request: Request):
+        return await classify(request, workflow=True)
 
     return application
 

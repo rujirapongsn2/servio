@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   Activity,
   Inbox,
+  Workflow,
   LineChart,
   Puzzle,
   Settings,
@@ -58,7 +59,7 @@ function AdminLayoutInner({
   const [collapsed, setCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const isWorkflow = /^\/admin\/teams\/\d+\/workflow$/.test(pathname);
-  const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels" || pathname === "/admin/convohub";
+  const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels" || pathname === "/admin/convohub" || pathname === "/admin/convoflow";
 
   useEffect(() => {
     // Skip auth check for login page
@@ -231,6 +232,9 @@ function AdminLayoutInner({
             <NavLink href="/admin/convohub" active={pathname === "/admin/convohub"} collapsed={collapsed} icon={Inbox}>
               ConvoHub
             </NavLink>
+            {!isOperatorOnly && !isViewerOnly && <NavLink href="/admin/convoflow" active={pathname === "/admin/convoflow"} collapsed={collapsed} icon={Workflow}>
+              ConvoFlow
+            </NavLink>}
             {isOperatorOnly ? (
               <NavLink
                 href="/admin/monitor"

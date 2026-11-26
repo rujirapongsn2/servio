@@ -81,19 +81,23 @@ async def startup_event():
         from app.video_attachments import worker_loop
         if enabled():
             app.state.video_worker = asyncio.create_task(worker_loop())
+        if os.getenv("CONVOFLOW_WORKER_ENABLED", "").lower() == "true":
+            from app.convoflow_worker import worker_loop as convoflow_worker
+            app.state.convoflow_worker = asyncio.create_task(convoflow_worker())
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")
 
 
 @app.on_event("shutdown")
-async def shutdown_video_worker():
-    task = getattr(app.state, "video_worker", None)
-    if task is not None:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+async def shutdown_workers():
+    for name in ("video_worker", "convoflow_worker"):
+        task = getattr(app.state, name, None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 logger = getLogger(__name__)

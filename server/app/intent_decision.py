@@ -9,7 +9,7 @@ import httpx
 
 from app.intent_contract import (
     DECISION_MAX_CONTEXT_BYTES,
-    valid_decision_result,
+    valid_decision_result, workflow_question,
 )
 
 
@@ -94,9 +94,9 @@ def _unique_fields(pairs: list) -> dict:
     return result
 
 
-def _accepted(body: bytes, config: _Config, *, topic: bool) -> str | None:
+def _accepted(body: bytes, config: _Config, *, topic: bool, workflow: tuple | None = None) -> str | None:
     data = json.loads(body, object_pairs_hook=_unique_fields)
-    if not valid_decision_result(data, topic=topic):
+    if not valid_decision_result(data, topic=topic, workflow=workflow):
         raise DecisionUnavailable("Invalid Decision Maker response")
     probabilities = data["probabilities"]
     ordered = sorted(probabilities.values(), reverse=True)
@@ -113,7 +113,11 @@ def _accepted(body: bytes, config: _Config, *, topic: bool) -> str | None:
 async def _classify(
     context: str, config: _Config, *, topic: bool,
     transport: httpx.AsyncBaseTransport | None,
+    workflow: tuple | None = None, rule: str | None = None,
 ) -> str | None:
+    payload = {"schema_version": 1, "context": context}
+    if workflow is not None:
+        payload["rule"] = rule
     try:
         async with asyncio.timeout(config.timeout):
             async with httpx.AsyncClient(
@@ -123,7 +127,7 @@ async def _classify(
                 async with client.stream(
                     "POST", config.url,
                     headers={"Authorization": f"Bearer {config.key}"},
-                    json={"schema_version": 1, "context": context},
+                    json=payload,
                 ) as response:
                     if response.status_code != 200:
                         raise DecisionUnavailable("Decision Maker request failed")
@@ -132,7 +136,7 @@ async def _classify(
                         if len(body) + len(chunk) > 8192:
                             raise DecisionUnavailable("Decision Maker response too large")
                         body.extend(chunk)
-                    return _accepted(bytes(body), config, topic=topic)
+                    return _accepted(bytes(body), config, topic=topic, workflow=workflow)
     except (httpx.HTTPError, TimeoutError, ValueError, UnicodeError, OverflowError, RecursionError):
         raise DecisionUnavailable("Decision Maker request failed") from None
 
@@ -158,3 +162,13 @@ async def classify_conversation_topic(
     if config is None or context is None:
         raise DecisionUnavailable("Decision Maker configuration or input invalid")
     return await _classify(context, config, topic=True, transport=transport)
+
+
+async def classify_workflow_context(
+    context: str, rule: str | None = None, *, transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    config = _config("/v1/workflow-logic")
+    if config is None:
+        raise DecisionUnavailable("Decision Maker configuration unavailable")
+    return await _classify(context, config, topic=False, transport=transport,
+                           workflow=workflow_question(rule), rule=rule)
