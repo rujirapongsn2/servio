@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ChevronDown, Maximize, Play, Plus, Workflow as WorkflowIcon, Trash2 } from "lucide-react";
-import ReactFlow, { Background, Controls, Handle, MarkerType, MiniMap, Position, useNodesInitialized, useReactFlow, type Connection, type NodeProps } from "reactflow";
+import ReactFlow, { Background, Controls, Handle, MarkerType, MiniMap, Position, useNodesInitialized, useReactFlow, type Connection, type NodeDimensionChange, type NodeProps } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -57,12 +57,15 @@ type FocusRequest = { nodeId?: string };
 function CanvasControls({ request, tr }: { request: FocusRequest | null; tr: Translate }) {
   const initialized = useNodesInitialized();
   const { fitView } = useReactFlow();
+  const appliedRequest = useRef<FocusRequest | null>(null);
   useEffect(() => {
-    if (!initialized || !request) return;
-    const frame = requestAnimationFrame(() => fitView({
-      padding: 0.23, duration: 180, maxZoom: request.nodeId ? 1 : undefined,
-      nodes: request.nodeId ? [{ id: request.nodeId }] : undefined,
-    }));
+    if (!initialized || !request || request === appliedRequest.current) return;
+    const frame = requestAnimationFrame(() => {
+      if (fitView({
+        padding: 0.23, duration: 180, maxZoom: request.nodeId ? 1 : undefined,
+        nodes: request.nodeId ? [{ id: request.nodeId }] : undefined,
+      })) appliedRequest.current = request;
+    });
     return () => cancelAnimationFrame(frame);
   }, [fitView, initialized, request]);
   return <Button size="sm" variant="outline" className="absolute right-3 top-3 z-10"
@@ -265,7 +268,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale }: {
   const [saved, setSaved] = useState(initial);
   const [name, setName] = useState(initial?.name ?? "");
   const [definition, setDefinition] = useState(initial?.definition ?? initialDefinition);
-  const [selected, setSelected] = useState<string | null>(definition.nodes.find(step => step.kind === "source")?.id ?? null);
+  const [nodeDimensions, setNodeDimensions] = useState<Partial<Record<string, NonNullable<NodeDimensionChange["dimensions"]>>>>({});
+  const [selected, setSelected] = useState<string | null>(null);
   const [panel, setPanel] = useState<"editor" | "runs" | "files">("editor");
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [leaving, setLeaving] = useState(false);
@@ -382,11 +386,17 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale }: {
   }
 
   function removeSelected() {
+    if (!selected) return;
     setDefinition(previous => ({
       ...previous,
       nodes: previous.nodes.filter(item => item.id !== selected),
       edges: previous.edges.filter(edge => edge.source !== selected && edge.target !== selected),
     }));
+    setNodeDimensions(previous => {
+      const next = { ...previous };
+      delete next[selected];
+      return next;
+    });
     selectNode(null);
   }
 
@@ -428,6 +438,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale }: {
     const issue = issues.find(candidate => candidate.nodeId === item.id);
     return {
       id: item.id, type: "step", position: { x: item.x, y: item.y }, selected: selected === item.id,
+      ...nodeDimensions[item.id],
       data: {
         kind: item.kind, tr, label: stepName(item.kind, tr), issue: issue && issueCopy(issue, tr),
         detail: item.kind === "window" ? tr(`ย้อนหลัง ${item.days} วัน`, `Last ${item.days} days`)
@@ -477,12 +488,6 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale }: {
         </Button>
       </div>
     </div>
-    {dirty && saved && (scheduleStatus === "active" || scheduleStatus === "unavailable" || scheduleStatus === "loading") &&
-      <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
-        {scheduleStatus === "active"
-          ? tr("การบันทึกหรือบันทึกและรันจะพักตารางเวลาที่เปิดอยู่", "Saving or saving and running will pause the active schedule.")
-          : tr("หากตารางเวลาเปิดอยู่ การบันทึกจะพักตารางนั้น", "Saving pauses the schedule if it is active.")}
-      </p>}
     {leaving && <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface p-3">
       <p className="me-auto text-sm">{tr("ต้องการเก็บการแก้ไขก่อนกลับหรือไม่?", "Save your changes before leaving?")}</p>
       <Button size="sm" variant="outline" onClick={() => setLeaving(false)}>{tr("แก้ต่อ", "Keep editing")}</Button>
@@ -554,9 +559,18 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale }: {
               style: { stroke: "var(--text-secondary)" },
             }))}
             nodeTypes={nodeTypes} fitView minZoom={0.25} fitViewOptions={{ padding: 0.2 }}
+            autoPanOnNodeDrag={false}
             nodesDraggable={!busy} nodesConnectable={!busy} isValidConnection={canConnect}
             onNodeClick={(_, node) => selectNode(node.id)}
+            onPaneClick={() => selectNode(null)}
             onNodesChange={changes => {
+              const measured = changes.flatMap(change =>
+                change.type === "dimensions" && change.dimensions ? [[change.id, change.dimensions] as const] : [],
+              );
+              // React Flow 11 uses the supplied dimensions to keep controlled nodes visible.
+              if (measured.length) setNodeDimensions(previous => ({
+                ...previous, ...Object.fromEntries(measured),
+              }));
               for (const change of changes) {
                 if (change.type === "select" && change.selected) selectNode(change.id);
                 if (change.type !== "position" || !change.position || busy) continue;
@@ -583,17 +597,12 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale }: {
           </ReactFlow>
         </div>
       </div>
-      <fieldset disabled={busy} className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-surface p-4 text-sm">
+      <fieldset disabled={busy} aria-labelledby="convoflow-node-settings" className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-surface p-4 text-sm">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="font-semibold">{step ? stepName(step.kind, tr) : tr("ตั้งค่า node", "Node settings")}</h2>
+          <h2 id="convoflow-node-settings" className="font-semibold">{step ? stepName(step.kind, tr) : tr("ตั้งค่าโหนด", "Node settings")}</h2>
           {step && <Button variant="outline" size="sm" onClick={removeSelected} aria-label={tr("ลบ node", "Remove node")} title={tr("ลบ node", "Remove node")}><Trash2 size={14} /></Button>}
         </div>
-        <label className="grid gap-1">{tr("เลือก node", "Select node")}
-          <select className={control} value={selected ?? ""} onChange={event => selectNode(event.target.value || null, true)}>
-            <option value="">—</option>
-            {definition.nodes.map(item => <option key={item.id} value={item.id}>{stepName(item.kind, tr)}</option>)}
-          </select>
-        </label>
+        {!step && <p className="text-fg-2">{tr("เลือกโหนดบน Canvas", "Select a node on the canvas.")}</p>}
         {selectedIssue && <p className="text-xs text-amber-800 dark:text-amber-300">{issueCopy(selectedIssue, tr)}</p>}
         {previous && <span className="text-xs text-fg-2">
           {tr("รับจาก", "Input from")} {stepName(previous.kind, tr)}{incoming?.branch ? ` · ${branchName(incoming.branch, tr)}` : ""}
@@ -720,6 +729,12 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale }: {
         </li>)}
       </ul>
     </section>}
+    {dirty && saved && (scheduleStatus === "active" || scheduleStatus === "unavailable" || scheduleStatus === "loading") &&
+      <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
+        {scheduleStatus === "active"
+          ? tr("การบันทึกหรือบันทึกและรันจะพักตารางเวลาที่เปิดอยู่", "Saving or saving and running will pause the active schedule.")
+          : tr("หากตารางเวลาเปิดอยู่ การบันทึกจะพักตารางนั้น", "Saving pauses the schedule if it is active.")}
+      </p>}
   </>;
 }
 
@@ -731,6 +746,8 @@ export default function ConvoFlowPage() {
   const [active, setActive] = useState<Workflow | "new" | null>(null);
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [deleting, setDeleting] = useState<number | null>(null);
+  const [deleteError, setDeleteError] = useState("");
 
   useEffect(() => {
     const abort = new AbortController();
@@ -746,22 +763,48 @@ export default function ConvoFlowPage() {
     return () => abort.abort();
   }, []);
 
+  async function removeWorkflow(workflow: Workflow) {
+    if (deleting !== null || !window.confirm(tr(
+      `ลบ Workflow “${workflow.name}” หรือไม่?\n\nตารางเวลา ผลรัน และไฟล์ที่สร้างจะถูกลบถาวร`,
+      `Delete workflow “${workflow.name}”?\n\nIts schedule, run history, and generated files will be permanently deleted.`,
+    ))) return;
+    setDeleting(workflow.id);
+    setDeleteError("");
+    try {
+      await workflowRequest(`${base}/workflows/${workflow.id}?revision=${workflow.revision}`, { method: "DELETE" });
+      setWorkflows(previous => previous.filter(item => item.id !== workflow.id));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "";
+      setDeleteError(reason === "Workflow changed. Reload before deleting."
+        ? tr("Workflow ถูกแก้ไข กรุณารีเฟรชแล้วลองใหม่", reason)
+        : reason === "The workflow is running or sending a report. Try again after it finishes."
+          ? tr("Workflow กำลังรันหรือส่งรายงาน ลองอีกครั้งเมื่อเสร็จ", reason)
+          : tr("ลบ Workflow ไม่สำเร็จ โปรดตรวจสิทธิ์แล้วลองอีกครั้ง", "Could not delete the workflow. Check your access and try again."));
+    } finally { setDeleting(null); }
+  }
+
   return <main className="grid min-w-0 gap-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h1 className="flex items-center gap-2 text-2xl font-semibold"><WorkflowIcon aria-hidden />ConvoFlow</h1>
-      {!active && <Button disabled={loading || failed} onClick={() => setActive("new")}><Plus size={16} />{tr("สร้าง Workflow", "Create workflow")}</Button>}
+      {!active && <Button disabled={loading || failed || deleting !== null} onClick={() => setActive("new")}><Plus size={16} />{tr("สร้าง Workflow", "Create workflow")}</Button>}
     </div>
+    {deleteError && !active && <p role="alert" className="text-sm text-danger">{deleteError}</p>}
     {active ? <Editor initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale} onBack={() => setActive(null)}
       onSaved={workflow => setWorkflows(previous => [workflow, ...previous.filter(item => item.id !== workflow.id)])} />
       : failed ? <p role="alert">{tr("เปิด ConvoFlow ไม่สำเร็จ", "Could not open ConvoFlow.")}</p>
       : loading ? <p role="status">{tr("กำลังโหลด", "Loading…")}</p>
       : <ul className="divide-y divide-border rounded-xl border border-border bg-surface">
         {workflows.length === 0 && <li className="p-4 text-sm text-fg-2">{tr("ยังไม่มี Workflow", "No workflows yet")}</li>}
-        {workflows.map(workflow => <li key={workflow.id}>
-          <button className="flex w-full items-center justify-between gap-3 px-4 py-3 text-start hover:bg-hover" onClick={() => setActive(workflow)}>
+        {workflows.map(workflow => <li key={workflow.id} className="flex items-center gap-2 pr-2">
+          <button disabled={deleting !== null} className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-start hover:bg-hover" onClick={() => setActive(workflow)}>
             <span className="min-w-0 break-words font-medium">{workflow.name}</span>
             <span className="shrink-0 text-xs text-fg-2">{tr("ฉบับ", "Revision")} {workflow.revision}</span>
           </button>
+          <Button variant="ghost" size="icon" className="shrink-0 text-danger" data-admin-write="true" disabled={deleting !== null}
+            aria-label={tr(`ลบ Workflow ${workflow.name}`, `Delete workflow ${workflow.name}`)}
+            title={tr("ลบ Workflow", "Delete workflow")} onClick={() => void removeWorkflow(workflow)}>
+            <Trash2 aria-hidden />
+          </Button>
         </li>)}
       </ul>}
   </main>;

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Plus, Settings2 } from "lucide-react";
+import { Plus, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
@@ -68,7 +68,8 @@ export function ChannelRegistry({ onOpen, onOpenLine }: {
       <Button disabled={editor !== null || rows === null} onClick={() => setEditor({ kind: "create" })}><Plus />{tr("สร้างช่องทาง", "Create channel")}</Button>
     </div>
     {editor && <ChannelEditor key={editor.kind === "create" ? "new" : editor.channel.id} editor={editor}
-      onClose={() => setEditor(null)} onSaved={() => { setEditor(null); void load(); }} onSettingsSaved={() => void load()} />}
+      onClose={() => setEditor(null)} onSaved={() => { setEditor(null); void load(); }} onSettingsSaved={() => void load()}
+      onDeleted={id => { setRows(current => current?.filter(channel => channel.id !== id) ?? null); setEditor(null); }} />}
     {failure ? <div role="alert" className="space-y-2 text-sm text-danger"><p>{tr("โหลดช่องทางไม่สำเร็จ", "Could not load channels.")}</p>
       <Button variant="outline" onClick={() => void load()}>{tr("ลองอีกครั้ง", "Retry")}</Button></div>
       : rows === null ? <p role="status" className="text-sm text-fg-2">{tr("กำลังโหลด…", "Loading…")}</p>
@@ -88,8 +89,8 @@ export function ChannelRegistry({ onOpen, onOpenLine }: {
   </section>;
 }
 
-function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved }: {
-  editor: Editor; onClose: () => void; onSaved: () => void; onSettingsSaved: () => void;
+function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }: {
+  editor: Editor; onClose: () => void; onSaved: () => void; onSettingsSaved: () => void; onDeleted: (id: number) => void;
 }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
@@ -150,6 +151,21 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved }: {
     } catch { setError(tr("เปลี่ยนสิทธิ์ไม่ได้ โปรดตรวจชื่อผู้ใช้และสิทธิ์ที่ช่องทางต้นทาง", "Could not change access. Check the username and source permissions.")); }
     finally { setBusy(false); }
   }
+  async function removeChannel() {
+    if (!channel || busy) return;
+    const impact = channel.type === "line"
+      ? tr("ConvoHub จะหยุดรับและตอบข้อความในช่องทางนี้ ประวัติและไฟล์แนบจะยังถูกเก็บไว้", "ConvoHub will stop receiving and replying on this channel. History and attachments will be retained.")
+      : tr("ระบบจะนำช่องทางนี้ออกจาก ConvoHub เท่านั้น", "This removes the channel link from ConvoHub.");
+    if (!window.confirm(tr(`ลบช่องทาง “${channel.name}” หรือไม่?\n\n${impact}`, `Delete “${channel.name}”?\n\n${impact}`))) return;
+    setBusy(true);
+    setError("");
+    try {
+      await workflowRequest(`${path}/${channel.id}`, { method: "DELETE" });
+      onDeleted(channel.id);
+    } catch {
+      setError(tr("ลบช่องทางไม่สำเร็จ โปรดตรวจสิทธิ์แล้วลองอีกครั้ง", "Could not delete the channel. Check your access and try again."));
+    } finally { setBusy(false); }
+  }
   const channelForm = (
     <form className="space-y-3" onSubmit={event => { event.preventDefault(); if (!busy) void save(); }}>
       <fieldset disabled={busy} className="grid gap-3 sm:grid-cols-2">
@@ -189,5 +205,10 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved }: {
         <span>{username}</span><Button variant="ghost" size="sm" disabled={busy} onClick={() => void changeMember(false, username)}>{tr("ถอนสิทธิ์", "Revoke")}</Button>
       </li>)}</ul>
     </SettingsSection>}
+    {channel && <div className="border-t border-hairline pt-3">
+      <Button variant="outline" size="sm" className="text-danger" data-admin-write="true" disabled={busy} onClick={() => void removeChannel()}>
+        <Trash2 aria-hidden />{tr("ลบช่องทาง", "Delete channel")}
+      </Button>
+    </div>}
   </div>;
 }

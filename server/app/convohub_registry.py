@@ -2,14 +2,14 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, String, Text, UniqueConstraint, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.auth import get_current_user
-from app.database import get_accessible_team_ids, has_team_access
+from app.database import get_accessible_team_ids, has_team_access, is_viewer_only_user
 from app.db_config import get_db
 from app.orm_models import Admin, ApiKey, TeamAgent
 
@@ -35,6 +35,7 @@ class HubChannel(RegistryBase):
     name: Mapped[str] = mapped_column(String(255))
     source_id: Mapped[int | None] = mapped_column(ForeignKey(ApiKey.id, ondelete="SET NULL"))
     external_id: Mapped[str | None] = mapped_column(String(128))
+    deleted_at: Mapped[datetime | None]
 
 
 class HubGrant(RegistryBase):
@@ -47,7 +48,7 @@ class HubLineAccount(RegistryBase):
     __tablename__ = "convohub_registry_line_accounts"
 
     channel_id: Mapped[int] = mapped_column(ForeignKey(HubChannel.id, ondelete="CASCADE"), primary_key=True)
-    bot_id: Mapped[str] = mapped_column(String(33), unique=True)
+    bot_id: Mapped[str | None] = mapped_column(String(33), unique=True)
     credentials: Mapped[str] = mapped_column(Text)
     enabled: Mapped[bool] = mapped_column(Boolean)
     last_webhook_at: Mapped[datetime | None]
@@ -126,7 +127,7 @@ def require_source(username, source):
 
 def manage_channel(db, channel_id: int, username: str):
     actor = principal(db, username)
-    row = db.scalar(select(HubChannel).where(HubChannel.id == channel_id).with_for_update())
+    row = db.scalar(select(HubChannel).where(HubChannel.id == channel_id, HubChannel.deleted_at.is_(None)).with_for_update())
     if row is None or (row.owner_id != actor.id and not actor.is_super_admin):
         raise HTTPException(404, "Channel not found")
     source = source_info(db, row.source_id)
@@ -139,7 +140,7 @@ def manage_channel(db, channel_id: int, username: str):
 def list_channels(username: str = Depends(get_current_user)):
     with get_db() as db:
         actor = principal(db, username)
-        query = select(HubChannel, HubLineAccount.enabled).outerjoin(HubLineAccount)
+        query = select(HubChannel, HubLineAccount.enabled).outerjoin(HubLineAccount).where(HubChannel.deleted_at.is_(None))
         if not actor.is_super_admin:
             grants = select(HubGrant.channel_id).where(HubGrant.user_id == actor.id)
             query = query.where((HubChannel.owner_id == actor.id) | HubChannel.id.in_(grants))
@@ -202,6 +203,25 @@ def rename_channel(channel_id: int, action: ChannelName, username: str = Depends
         row.name = action.name
         account = db.get(HubLineAccount, channel_id) if row.kind == "line" else None
         return info(row, source, True, line_enabled=bool(account and account.enabled))
+
+
+@router.delete("/{channel_id}", status_code=204)
+def delete_channel(channel_id: int, username: str = Depends(get_current_user)):
+    if is_viewer_only_user(username):
+        raise HTTPException(403, "Deleting a channel requires write access.")
+    with get_db() as db:
+        row, _ = manage_channel(db, channel_id, username)
+        account = db.get(HubLineAccount, channel_id)
+        if account is None:
+            db.delete(row)
+        else:
+            # Retain the conversation and attachment records, but release the LINE identity.
+            account.enabled = False
+            account.bot_id = None
+            account.credentials = ""
+            row.external_id = None
+            row.deleted_at = datetime.utcnow()
+    return Response(status_code=204)
 
 
 @router.get("/{channel_id}/members")

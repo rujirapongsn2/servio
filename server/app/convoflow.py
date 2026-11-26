@@ -263,7 +263,7 @@ def sources(user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = principal(db, user)
         query = select(HubChannel.id, HubChannel.name).join(HubLineAccount).where(
-            HubChannel.kind == "line", HubLineAccount.enabled.is_(True),
+            HubChannel.kind == "line", HubChannel.deleted_at.is_(None), HubLineAccount.enabled.is_(True),
         )
         if not actor.is_super_admin:
             grants = select(HubGrant.channel_id).where(HubGrant.user_id == actor.id)
@@ -316,6 +316,23 @@ def edit(workflow_id: int, draft: Edit, user: str = Depends(require_editor)):
             schedule.paused_by_edit = True
             schedule.next_at = None
         return workflow_info(row)
+
+
+@router.delete("/workflows/{workflow_id}", status_code=204)
+def delete_workflow(workflow_id: int, revision: Annotated[int, Query(gt=0)], user: str = Depends(require_editor)):
+    with get_db() as db:
+        row = owned(db, user, workflow_id, lock=True)
+        if row.revision != revision:
+            raise HTTPException(409, "Workflow changed. Reload before deleting.")
+        running = db.scalar(select(Job.id).where(Job.workflow_id == row.id, Job.status == "running").limit(1))
+        delivery = db.scalar(select(Delivery.run_id).join(Run, Run.id == Delivery.run_id).where(
+            Run.workflow_id == row.id, Delivery.status == "sending",
+            Delivery.started_at >= now_utc() - timedelta(minutes=2),
+        ).limit(1))
+        if running is not None or delivery is not None:
+            raise HTTPException(409, "The workflow is running or sending a report. Try again after it finishes.")
+        db.delete(row)
+    return Response(status_code=204)
 
 
 def visible_messages(channel_id: int, thread_id: int | None):
@@ -570,7 +587,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
     trace = asyncio.run(execute_logic(logic_root, connections, room_inputs, excerpts, name)) if logic_root is not None else []
     files = build_artifacts(trace, definition, name, now)
     with get_db() as db:
-        owned(db, user, workflow_id)
+        owned(db, user, workflow_id, lock=True)
         verify_sources(db, user, definition)
         row = Run(workflow_id=workflow_key, revision=revision, definition=snapshot,
                   at=now, start_at=start, channel_id=source.channel_id, thread_id=source.thread_id,

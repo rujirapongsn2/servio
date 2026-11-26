@@ -65,6 +65,7 @@ def fixture(monkeypatch):
 
     monkeypatch.setenv("JWT_SECRET_KEY", "temporary-registry-test-key")
     monkeypatch.setattr(registry, "get_db", get_db)
+    monkeypatch.setattr(registry, "is_viewer_only_user", lambda user: False)
     monkeypatch.setattr(line, "get_db", get_db)
     monkeypatch.setattr(line, "has_team_access", lambda user, team, role: (user, team, role) == ("owner", 7, "admin"))
     monkeypatch.setattr(line, "get_accessible_team_ids", lambda user, role: [7] if user == "owner" else [])
@@ -160,6 +161,37 @@ def test_registry_line_webhook_and_operator_push_destinations(fixture):
     assert api.put(f"{REGISTRY}/{another}/line/settings", json={"secret": SECRET, "token": TOKEN, "enabled": True}).status_code == 409
     assert api.put(settings, json={"enabled": False}).status_code == 200
     assert webhook(api, path).status_code == 404
+
+
+def test_delete_line_channel_retains_private_history_and_releases_bot(fixture):
+    api, actor, sent, get_db = fixture
+    key = create(api)
+    path = f"{REGISTRY}/{key}"
+    settings = {"secret": SECRET, "token": TOKEN, "enabled": True}
+    hook = api.put(path + "/line/settings", json=settings).json()["webhook_path"]
+    assert webhook(api, hook, event(1, "Retain this message")).status_code == 200
+    thread = api.get(path + "/line/conversations").json()["items"][0]["id"]
+    item = api.get(f"{path}/line/conversations/{thread}").json()["messages"][0]["id"]
+    with get_db() as db:
+        db.add(line.LineAttachment(message_id=item, kind="file", name="fixture.pdf", size=20,
+                                   status="ready", updated_at=line.now()))
+    assert api.put(path + "/members", json={"username": "operator"}).status_code == 200
+    actor[0] = "operator"
+    assert api.delete(path).status_code == 404
+    actor[0] = "owner"
+    assert api.delete(path).status_code == 204
+    assert api.get(REGISTRY).json() == []
+    for endpoint in ("/line/settings", "/line/conversations", "/members"):
+        assert api.get(path + endpoint).status_code == 404
+    assert webhook(api, hook, event(2, "Reject new messages")).status_code == 404
+    with get_db() as db:
+        assert db.get(line.HubLineMessage, item).text == "Retain this message"
+        assert db.get(line.LineAttachment, item).name == "fixture.pdf"
+        account = db.get(registry.HubLineAccount, key)
+        assert not account.enabled and not account.credentials and account.bot_id is None
+    replacement = create(api)
+    assert api.put(f"{REGISTRY}/{replacement}/line/settings", json=settings).status_code == 200
+    assert sent == []
 
 
 def test_ai_only_replies_with_binding_and_respects_human_takeover(fixture, monkeypatch):

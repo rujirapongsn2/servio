@@ -33,6 +33,7 @@ def client(monkeypatch):
 
     access = {"alice": {7}, "bob": {7}, "eve": {8}}
     monkeypatch.setattr(registry, "get_db", get_db)
+    monkeypatch.setattr(registry, "is_viewer_only_user", lambda user: user == "eve")
     monkeypatch.setattr(registry, "get_accessible_team_ids", lambda user, role: access[user])
     monkeypatch.setattr(registry, "has_team_access", lambda user, team, role: team in access[user])
     app = FastAPI()
@@ -89,3 +90,20 @@ def test_external_drafts_are_independent_and_do_not_accept_credentials(client):
     assert len(api.get(PATH).json()) == 2
     actor[0] = "bob"
     assert api.get(PATH).json() == []
+
+
+def test_delete_team_link_releases_source_without_deleting_native_channel(client):
+    api, actor, _ = client
+    body = {"type": "team_agent", "name": "Store inbox", "source_id": 7}
+    key = api.post(PATH, json=body).json()["id"]
+    path = f"{PATH}/{key}"
+    assert api.put(path + "/members", json={"username": "bob"}).status_code == 200
+    actor[0] = "bob"
+    assert api.delete(path).status_code == 404
+    actor[0] = "eve"
+    assert api.delete(path).status_code == 403
+    actor[0] = "alice"
+    assert api.delete(path).status_code == 204
+    assert api.get(PATH).json() == []
+    assert api.delete(path).status_code == 404
+    assert api.post(PATH, json=body).status_code == 201

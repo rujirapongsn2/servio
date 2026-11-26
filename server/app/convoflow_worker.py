@@ -20,7 +20,8 @@ def enqueue_due(now):
     with get_db() as db:
         db.execute(update(Job).where(Job.status == "running", Job.started_at <= now - LEASE)
                    .values(status="interrupted"))
-        due = db.scalars(select(Schedule).where(Schedule.enabled.is_(True), Schedule.next_at <= now)
+        due = db.scalars(select(Schedule).join(Workflow, Workflow.id == Schedule.workflow_id)
+                         .where(Schedule.enabled.is_(True), Schedule.next_at <= now)
                          .order_by(Schedule.next_at).limit(20).with_for_update(skip_locked=True)).all()
         for schedule in due:
             slot = schedule.next_at

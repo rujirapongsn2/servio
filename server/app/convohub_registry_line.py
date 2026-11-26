@@ -291,7 +291,9 @@ def has_access(db, channel: HubChannel, actor: Admin) -> bool:
 
 def receive_access(db, channel_id: int, username: str, *, lock=False):
     actor = principal(db, username)
-    query = select(HubChannel).where(HubChannel.id == channel_id, HubChannel.kind == "line")
+    query = select(HubChannel).where(
+        HubChannel.id == channel_id, HubChannel.kind == "line", HubChannel.deleted_at.is_(None),
+    )
     channel = db.scalar(query.with_for_update() if lock else query)
     if channel is None or not has_access(db, channel, actor):
         raise HTTPException(404, "LINE channel not found")

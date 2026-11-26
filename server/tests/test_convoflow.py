@@ -107,6 +107,43 @@ def draft(*, channel=1, room=11, days=1):
     }}
 
 
+def test_delete_workflow_checks_access_revision_and_active_work(client):
+    api, actor, get_db = client
+    key = api.post(WORKFLOWS, json=draft()).json()["id"]
+    path = f"{WORKFLOWS}/{key}"
+    run_id = api.post(path + "/runs", json={"revision": 1}).json()["id"]
+    assert api.put(path + "/schedule", json={"revision": 1, "enabled": True}).status_code == 200
+    with get_db() as db:
+        schedule = db.get(Schedule, key)
+        db.add(Job(workflow_id=key, revision=1, generation=schedule.generation, due_at=CLOCK,
+                   deliver=False, status="running", started_at=CLOCK))
+        db.add(ArtifactFile(run_id=run_id, format="md", content=b"fixture"))
+    actor[0] = "other"
+    assert api.delete(path, params={"revision": 1}).status_code == 404
+    actor[0] = "viewer"
+    assert api.delete(path, params={"revision": 1}).status_code == 403
+    actor[0] = "owner"
+    assert api.delete(path, params={"revision": 2}).status_code == 409
+    assert api.delete(path, params={"revision": 1}).status_code == 409
+    with get_db() as db:
+        db.scalar(select(Job).where(Job.workflow_id == key)).status = "queued"
+        db.add(Delivery(run_id=run_id, status="sending", key="fixture", started_at=CLOCK))
+    assert api.delete(path, params={"revision": 1}).status_code == 409
+    with get_db() as db:
+        db.get(Delivery, run_id).status = "accepted"
+    assert api.delete(path, params={"revision": 1}).status_code == 204
+    assert api.get(WORKFLOWS).json() == []
+    assert api.get(path + "/runs/latest").status_code == 404
+    with get_db() as db:
+        assert db.get(HubLineMessage, 1) is not None
+        if db.bind.dialect.name == "postgresql":
+            assert db.get(Schedule, key) is None
+            assert db.get(convoflow.Run, run_id) is None
+            assert db.get(Delivery, run_id) is None
+            assert db.get(ArtifactFile, (run_id, "md")) is None
+            assert db.scalar(select(Job).where(Job.workflow_id == key)) is None
+
+
 def test_run_by_group_and_channel_includes_exact_time_and_keyword_boundaries(client):
     api, _, db_session = client
     assert api.get(f"{URL}/sources").json() == [{"id": 1, "name": "Test OA"}]
