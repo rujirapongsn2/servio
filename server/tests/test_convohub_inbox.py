@@ -1,0 +1,198 @@
+import asyncio
+import base64
+from contextlib import contextmanager
+from datetime import datetime
+from io import BytesIO
+from unittest.mock import AsyncMock
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app import convohub_inbox as inbox
+from app import database
+from app.auth import get_current_user
+from app.convohub_media import image_preview
+from app.orm_models import ApiKey, ChannelConfig, Conversation, ConversationMessage, TeamAgent
+from app.session_manager import SessionInfo, SessionManager
+
+
+@pytest.fixture
+def workspace(monkeypatch):
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    for model in (TeamAgent, ApiKey, ChannelConfig, Conversation, ConversationMessage):
+        model.__table__.create(engine)
+    now = datetime(2026, 11, 25, 12)
+    with Session(engine) as db:
+        for channel, team in ((10, 1), (11, 1), (20, 2)):
+            db.add(ApiKey(id=channel, name=f"Channel {channel}", key=f"secret-{channel}", team_agent_id=team,
+                          channel_type="web_widget", is_active=True))
+            db.add(Conversation(id=channel, session_id=f"live-{channel}", team_agent_id=team,
+                                channel_type="web_widget", api_key_id=channel, started_at=now))
+            db.add(ConversationMessage(conversation_id=channel, role="user", content=f"Hello {channel}", timestamp=now))
+            db.add(ConversationMessage(conversation_id=channel, role="tool", content="private tool output", timestamp=now))
+        db.add_all([
+            ChannelConfig(id=10, team_agent_id=1, name="Tak LINE", type="line", is_active=True,
+                          config={"channel_id": "account", "channel_secret": "secret-line",
+                                  "channel_access_token": "secret-token"}),
+            ChannelConfig(id=12, team_agent_id=1, name="Tak Messenger", type="facebook", is_active=True,
+                          config={"page_id": "account", "app_id": "app", "app_secret": "secret-app",
+                                  "page_access_token": "secret-page", "verify_token": "secret-verify"}),
+            ChannelConfig(id=21, team_agent_id=2, name="Other LINE", type="line", is_active=True,
+                          config={"channel_id": "other-account"}),
+        ])
+        db.commit()
+
+    @contextmanager
+    def get_db():
+        with Session(engine) as db:
+            yield db
+
+    manager = SessionManager()
+    manager.sessions["live-10"] = SessionInfo(
+        session_id="live-10", start_time=0, last_message_time=0,
+        team_agent_id=1, api_key_id=10, channel_type="web_widget",
+    )
+    helper = AsyncMock()
+    manager.active_helpers["live-10"] = helper
+    monkeypatch.setattr(inbox, "get_db", get_db)
+    monkeypatch.setattr(database, "get_db", get_db)
+    monkeypatch.setattr(inbox, "session_manager", manager)
+    monkeypatch.setattr(inbox, "has_team_access",
+                        lambda user, team, role: user in ("alice", "bob") and team == 1 and role == "operator")
+    app = FastAPI()
+    app.include_router(inbox.router)
+    app.dependency_overrides[get_current_user] = lambda: "alice"
+    with TestClient(app) as client:
+        yield client, app, manager, helper
+    engine.dispose()
+
+
+@pytest.fixture
+def image_message(workspace):
+    original = BytesIO()
+    Image.new("RGB", (1200, 720), "#a58563").save(original, format="PNG")
+    data_url = "data:image/png;base64," + base64.b64encode(original.getvalue()).decode("ascii")
+    preview = image_preview(data_url)
+    assert preview
+    with inbox.get_db() as db:
+        row = ConversationMessage(conversation_id=10, role="user", content="[image]",
+                                  timestamp=datetime(2026, 11, 25, 13), tool_calls=preview)
+        db.add(row)
+        db.flush()
+        message_id = row.id
+        db.commit()
+    return message_id
+
+
+CHANNELS = "/team-agents/1/convohub/channels"
+QUEUE = CHANNELS + "/10/conversations"
+CHAT = QUEUE + "/10"
+
+
+def test_photo_thumbnail_is_private_and_kept_with_history(workspace, image_message):
+    client, app, manager, _ = workspace
+    del manager.sessions["live-10"]
+    history = client.get(CHAT)
+    assert history.json()["messages"][-1]["has_image"] is True
+    assert "base64" not in history.text and "convohub_image" not in history.text
+    analytics_rows = database.get_conversation_messages(10)
+    assert next(row for row in analytics_rows if row["id"] == image_message)["tool_calls"] is None
+    path = f"{CHAT}/messages/{image_message}/image"
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "private, no-store"
+    with Image.open(BytesIO(response.content)) as thumbnail:
+        assert thumbnail.size == (960, 576)
+    assert client.get(f"{CHANNELS}/11/conversations/11/messages/{image_message}/image").status_code == 404
+    app.dependency_overrides[get_current_user] = lambda: "outsider"
+    assert client.get(path).status_code == 403
+
+
+def test_preview_rejects_non_image_data():
+    assert image_preview("data:image/svg+xml;base64,PHN2Zz4=") is None
+    assert image_preview("data:image/png;base64,PHN2Zz4=") is None
+
+
+def test_channels_and_history_are_scoped_and_do_not_expose_keys_or_tool_outputs(workspace):
+    client, _, manager, _ = workspace
+    response = client.get(CHANNELS)
+    assert response.json() == [
+        {"id": 10, "name": "Channel 10", "channel_type": "web_widget", "active": True},
+        {"id": 11, "name": "Channel 11", "channel_type": "web_widget", "active": True},
+        {"id": 10, "name": "Tak LINE", "channel_type": "line", "active": True},
+        {"id": 12, "name": "Tak Messenger", "channel_type": "facebook", "active": True},
+    ]
+    assert "secret" not in response.text
+    queue = client.get(QUEUE).json()["items"]
+    assert [(item["id"], item["last_message"]) for item in queue] == [(10, "Hello 10")]
+    assert client.get(QUEUE + "/11").status_code == 404
+    assert client.get(CHANNELS + "/20/conversations").status_code == 404
+    assert client.get(CHANNELS + "/12/conversations").status_code == 404
+    assert client.get("/team-agents/2/convohub/channels").status_code == 403
+    del manager.sessions["live-10"]
+    chat = client.get(CHAT).json()
+    assert chat["mode"] == "OFFLINE"
+    assert not chat["can_reply"]
+    assert [message["text"] for message in chat["messages"]] == ["Hello 10"]
+
+
+def test_takeover_and_reply_use_the_live_session_with_single_operator(workspace):
+    client, app, manager, helper = workspace
+    assert client.post(CHAT + "/replies", json={"text": "First"}).status_code == 409
+    live = manager.sessions["live-10"]
+    live.response_in_progress = True
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 409
+    live.response_in_progress = False
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).json() == {"mode": "MANUAL"}
+    assert client.get(CHAT).json()["can_reply"]
+    app.dependency_overrides[get_current_user] = lambda: "bob"
+    assert not client.get(CHAT).json()["can_reply"]
+    assert client.post(CHAT + "/replies", json={"text": "Other operator"}).status_code == 409
+    assert client.put(CHAT + "/mode", json={"mode": "AI"}).status_code == 409
+    assert client.delete(CHAT + "/operator").status_code == 409
+    helper.send_admin_message.assert_not_awaited()
+    app.dependency_overrides[get_current_user] = lambda: "alice"
+    assert client.post(CHAT + "/replies", json={"text": "  Hello customer  "}).json() == {"status": "sent"}
+    helper.send_admin_message.assert_awaited_once_with("Hello customer")
+    assert client.put(CHAT + "/mode", json={"mode": "AI"}).json() == {"mode": "AI"}
+    assert not client.get(CHAT).json()["can_reply"]
+
+
+def test_release_keeps_manual_mode_and_allows_another_operator_to_take_over(workspace):
+    client, app, _, _ = workspace
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 200
+    assert client.delete(CHAT + "/operator").json() == {"mode": "MANUAL"}
+    assert client.get(CHAT).json()["operator"] is None
+    app.dependency_overrides[get_current_user] = lambda: "bob"
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 200
+    assert client.get(CHAT).json()["operator"] == "bob"
+
+
+def test_failure_clears_send_lock_without_reporting_success_or_leaking_errors(workspace):
+    client, _, manager, helper = workspace
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 200
+    helper.send_admin_message.side_effect = RuntimeError("internal secret")
+    response = client.post(CHAT + "/replies", json={"text": "Hello"})
+    assert response.status_code == 502
+    assert "internal secret" not in response.text
+    assert not manager.sessions["live-10"].operator_reply_in_progress
+
+
+def test_operator_mode_is_sent_to_dashboard_over_existing_live_protocol(workspace):
+    client, _, manager, _ = workspace
+    dashboard = AsyncMock()
+    manager.dashboard_admins = [dashboard]
+    manager.admin_team_context[id(dashboard)] = {1}
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 200
+    async def broadcast():
+        await manager.broadcast_sessions_list()
+    asyncio.run(broadcast())
+    event = dashboard.send_json.await_args.args[0]
+    assert event["type"] == "sessions_list"
+    assert [(item["api_key_id"], item["mode"]) for item in event["sessions"]] == [(10, "MANUAL")]

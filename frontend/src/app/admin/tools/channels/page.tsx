@@ -7,6 +7,7 @@ import Link from "next/link";
 import { CircleAlert, ExternalLink, Globe2, KeyRound, MessageCircle, Pencil, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import ChannelOverviewEditor from "@/components/ChannelOverviewEditor";
+import { LineConnectionSettings } from "@/components/LineConnectionSettings";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { useTeam } from "@/lib/team-context";
 import { workflowRequest } from "@/lib/team-workflow";
@@ -25,6 +26,8 @@ export default function ChannelsPage() {
   const [type, setType] = useState("all");
   const [status, setStatus] = useState("all");
   const [editing, setEditing] = useState<string | null>(null);
+  const [lineOpen, setLineOpen] = useState(false);
+  const [lineTeam, setLineTeam] = useState<number | null>(null);
   const [notice, setNotice] = useState("");
   const editButton = useRef<HTMLButtonElement | null>(null);
   const mounted = useRef(true);
@@ -57,8 +60,14 @@ export default function ChannelsPage() {
   };
   const channelName = (row: OverviewChannel) => row.channel_type === "web_widget" ? "Web Chat" : row.channel_type === "line" ? "LINE" : row.channel_type === "facebook" ? "Facebook" : "API";
   const close = () => { setEditing(null); editButton.current?.focus(); };
+  const openLine = (id: number | null) => { setLineTeam(id); setLineOpen(true); };
   return <div className="mx-auto max-w-7xl space-y-6">
     <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-2xl font-semibold tracking-tight">{tr("ช่องทางสนทนา", "Conversation channels")}</h1><p className="mt-2 text-sm text-fg-2">{tr("สรุปและแก้ไขการตั้งค่าช่องทางของทุกทีม", "Review and edit channel settings across teams")}</p></div><Button asChild variant="outline" className="h-10"><Link href="/admin/teams">{tr("จัดการทีมและเพิ่มช่องทาง", "Manage teams and add channels")}<ExternalLink /></Link></Button></header>
+    <Button variant="outline" disabled={editing !== null || lineOpen} onClick={() => openLine(team === "all" ? null : Number(team))}>
+      <MessageCircle />{tr("ตั้งค่า LINE", "Set up LINE")}
+    </Button>
+    {lineOpen && <LineConnectionSettings teams={accessibleTeams} teamId={lineTeam} onTeamChange={setLineTeam}
+      onClose={() => setLineOpen(false)} onSaved={() => void load()} />}
     {notice && <p role="status" className="text-sm text-success">{notice}</p>}
     <section aria-label={tr("รายการช่องทาง", "Channel inventory")} className="overflow-hidden rounded-xl border border-hairline bg-surface">
       <fieldset disabled={editing !== null} className="grid grid-cols-2 gap-3 border-b border-hairline p-4 lg:grid-cols-[minmax(0,2fr)_1fr_1fr_1fr] disabled:opacity-60">
@@ -79,7 +88,7 @@ export default function ChannelsPage() {
             <div className="hidden min-w-0 text-sm md:block"><span className="mr-2 text-xs text-fg-2 md:hidden">{tr("ทีม", "Team")}</span>{row.team_id === null ? row.team_name : <Link href={`/admin/teams/${row.team_id}/workflow`} className="break-words hover:text-brand hover:underline">{row.team_name}</Link>}{!row.team_active && <p className="mt-1 text-xs text-fg-2">{tr("ทีมปิดใช้งาน", "Team disabled")}</p>}</div>
             <div className="col-span-2 row-start-2 min-w-0 space-y-1 text-xs text-fg-2 md:col-span-1 md:row-auto">{row.kind === "web" ? <><p className="break-words">{row.allowed_domains.length ? row.allowed_domains.join(", ") : tr("ทุกโดเมน", "All domains")}</p><p>{row.voice_response_enabled ? tr("ข้อความและเสียง", "Text and voice") : tr("ข้อความ", "Text only")}{row.expires_at && <> · {tr("หมดอายุ", "Expires")} {channelDate(row.expires_at, locale)}</>}</p></> : <><p>{row.identifier ? `${row.channel_type === "line" ? "Channel" : "Page"} ID: ${row.identifier}` : tr("ยังไม่ระบุบัญชี", "No account ID")}</p><p>{tr(`ตั้งค่าแล้ว ${row.configured_fields.length}/${row.required_fields.length} รายการ`, `${row.configured_fields.length}/${row.required_fields.length} fields configured`)}</p></>}</div>
             <div className="col-start-2 row-start-1 justify-self-end md:col-auto md:row-auto md:justify-self-start"><span className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium ${row.status === "active" ? "bg-success/10 text-success" : row.status === "paused" ? "bg-app text-fg-2" : "bg-danger/10 text-danger"}`}><span className="size-1.5 rounded-full bg-current" aria-hidden="true" />{statuses[row.status]}</span><p className="mt-1.5 text-xs text-fg-2">{channelDate(row.updated_at, locale)}</p></div>
-            <div className="col-span-2 row-start-3 flex w-auto items-center justify-end gap-1 md:col-span-1 md:row-auto md:w-28 md:justify-start"><Button variant="outline" className="h-9" disabled={!row.can_edit || editing !== null} aria-expanded={opened} aria-controls={`editor-${id}`} title={!row.can_edit ? tr("ต้องมีสิทธิ์ผู้ดูแลทีม", "Team admin permission required") : undefined} onClick={e => { editButton.current = e.currentTarget; setNotice(""); setEditing(id); }}><Pencil />{tr("แก้ไข", "Edit")}</Button>{row.kind === "web" && row.slug && row.status === "active" && <Button asChild variant="ghost" size="icon"><a href={`/c/${row.slug}?type=chat`} target="_blank" rel="noopener noreferrer" title={tr("เปิดแชต", "Open chat")} aria-label={tr(`เปิดแชต ${row.name}`, `Open ${row.name} chat`)}><ExternalLink /></a></Button>}</div>
+            <div className="col-span-2 row-start-3 flex w-auto items-center justify-end gap-1 md:col-span-1 md:row-auto md:w-28 md:justify-start"><Button variant="outline" className="h-9" disabled={!row.can_edit || editing !== null || lineOpen} aria-expanded={opened} aria-controls={`editor-${id}`} title={!row.can_edit ? tr("ต้องมีสิทธิ์ผู้ดูแลทีม", "Team admin permission required") : undefined} onClick={e => { editButton.current = e.currentTarget; setNotice(""); setEditing(id); }}><Pencil />{tr("แก้ไข", "Edit")}</Button>{row.kind === "web" && row.slug && row.status === "active" && <Button asChild variant="ghost" size="icon"><a href={`/c/${row.slug}?type=chat`} target="_blank" rel="noopener noreferrer" title={tr("เปิดแชต", "Open chat")} aria-label={tr(`เปิดแชต ${row.name}`, `Open ${row.name} chat`)}><ExternalLink /></a></Button>}</div>
           </div>{opened && <div id={`editor-${id}`} className="border-t border-hairline"><ChannelOverviewEditor row={row} onClose={close} onSaved={() => { close(); setNotice(tr("บันทึกการตั้งค่าแล้ว", "Settings saved")); void load(); }} /></div>}</li>;
         })}</ul></>}
     </section>

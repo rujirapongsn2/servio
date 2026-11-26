@@ -1697,7 +1697,9 @@ def get_conversation_messages(conversation_id: int) -> List[Dict[str, Any]]:
                 "agent_name": message.agent_name,
                 "content": message.content,
                 "timestamp": message.timestamp.isoformat() if message.timestamp else None,
-                "tool_calls": json.dumps(message.tool_calls) if message.tool_calls else None
+                "tool_calls": json.dumps(message.tool_calls) if message.tool_calls and not (
+                    isinstance(message.tool_calls, dict) and "convohub_image" in message.tool_calls
+                ) else None
             }
             for message in messages
         ]

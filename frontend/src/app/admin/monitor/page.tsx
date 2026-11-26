@@ -193,8 +193,6 @@ export default function MonitorPage() {
             session_id: selectedSessionId,
             mode: newMode
         }));
-        // Optimistic update
-        setMode(newMode);
     };
 
     return (

@@ -8,7 +8,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.intent_contract import DECISION_MODEL_SHA256, DECISION_PROFILE, INTENT_COLORS
+from app.intent_contract import (
+    CONVERSATION_TOPICS, DECISION_MODEL_SHA256, DECISION_PROFILE, INTENT_COLORS,
+    TOPIC_DECISION_PROFILE,
+)
 from decision_service.service import MetalEngine, create_app
 
 HEADERS = {'Authorization': 'Bearer test-decision-key'}
@@ -29,6 +32,12 @@ class Engine:
 
     def close(self):
         self.closed = True
+
+    def evaluate_topic(self, context):
+        self.contexts.append(context)
+        return {'schema_version': 1, 'profile': TOPIC_DECISION_PROFILE,
+                'selected_key': 'pricing', 'confidence': .95,
+                'probabilities': {key: .96 if key == 'pricing' else .01 for key in CONVERSATION_TOPICS}}
 
 
 @pytest.fixture
@@ -66,6 +75,19 @@ def test_context_reaches_model_and_returns_fixed_contract(client):
     assert set(response.json()) == {'schema_version', 'profile', 'selected_key', 'confidence', 'probabilities'}
     assert engine.contexts == [PAYLOAD['context']]
     assert 'human_requested' not in response.json()
+
+
+def test_topic_route_uses_separate_profile_and_existing_auth(client):
+    http, engine = client
+    payload = {'schema_version': 1, 'context': 'user: รุ่นนี้ราคาเท่าไร'}
+    assert http.post('/v1/conversation-topic', json=payload).status_code == 401
+    topic = http.post('/v1/conversation-topic', headers=HEADERS, json=payload)
+    monitor = http.post('/v1/intent', headers=HEADERS, json=PAYLOAD)
+    assert topic.status_code == monitor.status_code == 200
+    assert topic.json()['profile'] == TOPIC_DECISION_PROFILE
+    assert topic.json()['selected_key'] == 'pricing'
+    assert monitor.json()['profile'] == DECISION_PROFILE
+    assert engine.contexts == [payload['context'], PAYLOAD['context']]
 
 
 @pytest.mark.parametrize('payload', [

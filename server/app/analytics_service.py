@@ -54,7 +54,9 @@ class AnalyticsService:
         role: str,
         content: str,
         agent_name: Optional[str] = None,
-        tool_calls: Optional[List[Dict]] = None
+        tool_calls: Optional[List[Dict]] = None,
+        *,
+        image_preview: Optional[dict] = None,
     ):
         """Track a message in the conversation"""
         if not self.conversation_id:
@@ -83,7 +85,9 @@ class AnalyticsService:
             content=content,
             timestamp=timestamp,
             agent_name=agent_name,
-            tool_calls=json.dumps(tool_calls) if tool_calls else None
+            # Chat user messages have no tool calls. Reuse the existing
+            # per-message JSON storage so the preview follows message deletion.
+            tool_calls=json.dumps(image_preview or tool_calls) if image_preview or tool_calls else None
         )
 
     def track_event(

@@ -24,6 +24,7 @@ from app.knowledge_image_search import ImageSearchSession, ImageSearchRequest, I
 from app.knowledge_audio_presentations import hydrate_knowledge_media
 from app.local_video_rag import hydrate_knowledge_videos
 from app.carousel_marker import strip_marker, build_carousel_message, MARKER
+from app.convohub_media import image_preview
 
 
 def _sanitize_payload(value):
@@ -158,6 +159,7 @@ class WebsocketHelper:
         self.team_agent_id = team_agent_id
         self.session_id = session_id
         self.voice_response_enabled = voice_response_enabled
+        self.persist_chat_previews = persist_analytics and channel_type == "web_widget"
 
         # Initialize analytics tracking
         self.analytics = AnalyticsService() if persist_analytics else EphemeralAnalytics()
@@ -185,7 +187,7 @@ class WebsocketHelper:
         if session is None or session.mode != "MANUAL":
             return False
         user_input = "ค้นหาสินค้าจากรูปภาพ" + (f"\n{request.query}" if request.query else "")
-        await self.show_user_input(user_input)
+        await self.show_user_input(user_input, image_data_url=f"data:{request.image.mime};base64,{request.image.base64}")
         await session_manager.update_session(self.session_id, {"content": user_input}, is_user=True)
         await self.websocket.send_json({"type": "knowledge.image.error", "request_id": request.request_id,
             "code": "manual_mode", "message": "เจ้าหน้าที่กำลังดูแลการสนทนานี้", "retryable": False})
@@ -258,7 +260,8 @@ class WebsocketHelper:
             from app.session_manager import session_manager
 
             summary = presentation.summary if result.status == "matched" else content
-            self.analytics.track_message(role="user", content=user_input, agent_name=self.latest_agent.name)
+            await self.track_chat_user(user_input, agent_name=self.latest_agent.name,
+                image_data_url=f"data:{request.image.mime};base64,{request.image.base64}" if not surface_id else None)
             self.analytics.track_message(role="assistant", content=summary, agent_name=self.latest_agent.name)
             await session_manager.update_session(self.session_id, {"content": user_input}, is_user=True)
             await session_manager.update_session(self.session_id, {"content": summary}, is_user=False)
@@ -290,8 +293,16 @@ class WebsocketHelper:
                 return product_inquiry(product)
         return None
 
-    async def show_user_input(self, user_input: str):
+    async def track_chat_user(self, user_input, *, agent_name=None, image_data_url=None):
         from app.chat_inputs import display_text
+        if image_data_url is None and isinstance(user_input, list):
+            image_data_url = next((part.get("image_url") for part in user_input
+                                   if isinstance(part, dict) and part.get("type") == "input_image"), None)
+        preview = await asyncio.to_thread(image_preview, image_data_url) if self.persist_chat_previews and image_data_url else None
+        options = {"image_preview": preview} if preview else {}
+        self.analytics.track_message(role="user", content=display_text(user_input), agent_name=agent_name, **options)
+
+    async def show_user_input(self, user_input: str, *, image_data_url=None):
         self.history.append(
             {
                 "type": "message",
@@ -301,11 +312,7 @@ class WebsocketHelper:
         )
 
         # Track user message in analytics
-        self.analytics.track_message(
-            role="user",
-            content=display_text(user_input),
-            agent_name=None
-        )
+        await self.track_chat_user(user_input, image_data_url=image_data_url)
 
         await self.websocket.send_text(
             json.dumps(_sanitize_payload(

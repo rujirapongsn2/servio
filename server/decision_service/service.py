@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
 
 from app.intent_contract import (
+    CONVERSATION_TOPICS, TOPIC_DECISION_INSTRUCTIONS, TOPIC_DECISION_PROFILE,
     DECISION_CRITERIA, DECISION_INSTRUCTIONS, DECISION_MAX_CONTEXT_BYTES,
     DECISION_MODEL_SHA256, DECISION_PROFILE, valid_decision_result,
 )
@@ -51,18 +52,30 @@ class MetalEngine:
             )
             self.maker.prewarm_choice(self.question)
             self.evaluate('user: ทดสอบการจำแนกสถานะบทสนทนา')
+            self.topic_question = decision.ChoiceQuestion(
+                criteria=CONVERSATION_TOPICS, instructions=TOPIC_DECISION_INSTRUCTIONS,
+                normalize_prior=True,
+            )
+            self.maker.prewarm_choice(self.topic_question)
+            self.evaluate_topic('user: มีส่วนลดไหมครับ')
         except BaseException:
             self.maker.close()
             raise
 
     def evaluate(self, context):
-        result = self.maker.evaluate_choice(context, self.question)
+        return self._evaluate(context, self.question, topic=False)
+
+    def evaluate_topic(self, context):
+        return self._evaluate(context, self.topic_question, topic=True)
+
+    def _evaluate(self, context, question, *, topic):
+        result = self.maker.evaluate_choice(context, question)
         payload = {
-            'schema_version': 1, 'profile': DECISION_PROFILE,
+            'schema_version': 1, 'profile': TOPIC_DECISION_PROFILE if topic else DECISION_PROFILE,
             'selected_key': result.selected_key, 'confidence': result.confidence,
             'probabilities': dict(result.probabilities),
         }
-        if not valid_decision_result(payload):
+        if not valid_decision_result(payload, topic=topic):
             raise RuntimeError('Decision model produced invalid scores')
         return payload
 
@@ -111,8 +124,7 @@ def create_app(engine=None, *, api_key=None):
             'max_context_bytes': DECISION_MAX_CONTEXT_BYTES,
         }, status_code=200 if ready else 503)
 
-    @application.post('/v1/intent')
-    async def classify(request: Request):
+    async def classify(request: Request, *, topic: bool):
         authorize(request)
         if not getattr(application.state, 'ready', False):
             raise HTTPException(503, 'Decision service unavailable')
@@ -134,7 +146,9 @@ def create_app(engine=None, *, api_key=None):
 
         def infer():
             try:
-                result = application.state.engine.evaluate(payload.context)
+                engine = application.state.engine
+                evaluate = engine.evaluate_topic if topic else engine.evaluate
+                result = evaluate(payload.context)
                 return JSONResponse(result)
             except Exception:
                 application.state.ready = False
@@ -153,6 +167,14 @@ def create_app(engine=None, *, api_key=None):
             return await asyncio.shield(future)
         except Exception:
             raise HTTPException(503, 'Decision inference failed') from None
+
+    @application.post('/v1/intent')
+    async def classify_status(request: Request):
+        return await classify(request, topic=False)
+
+    @application.post('/v1/conversation-topic')
+    async def classify_topic(request: Request):
+        return await classify(request, topic=True)
 
     return application
 

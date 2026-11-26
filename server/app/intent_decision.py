@@ -23,7 +23,11 @@ class _Config:
     margin: float
 
 
-def _config() -> _Config | None:
+class DecisionUnavailable(Exception):
+    """Decision Maker could not provide a valid inference response."""
+
+
+def _config(path: str = "/v1/intent") -> _Config | None:
     if os.getenv("INTENT_DECISION_ENABLED", "").lower() not in {"true", "1"}:
         return None
     base = os.getenv("INTENT_DECISION_BASE_URL", "")
@@ -52,7 +56,7 @@ def _config() -> _Config | None:
             if not math.isfinite(value) or not minimum <= value <= maximum:
                 return None
             values.append(value)
-        return _Config(base.rstrip("/") + "/v1/intent", key, *values)
+        return _Config(base.rstrip("/") + path, key, *values)
     except (ValueError, httpx.InvalidURL):
         return None
 
@@ -90,10 +94,10 @@ def _unique_fields(pairs: list) -> dict:
     return result
 
 
-def _accepted(body: bytes, config: _Config) -> str | None:
+def _accepted(body: bytes, config: _Config, *, topic: bool) -> str | None:
     data = json.loads(body, object_pairs_hook=_unique_fields)
-    if not valid_decision_result(data):
-        return None
+    if not valid_decision_result(data, topic=topic):
+        raise DecisionUnavailable("Invalid Decision Maker response")
     probabilities = data["probabilities"]
     ordered = sorted(probabilities.values(), reverse=True)
     top, runner_up = ordered[:2]
@@ -106,13 +110,10 @@ def _accepted(body: bytes, config: _Config) -> str | None:
     return data["selected_key"]
 
 
-async def classify_intent(
-    history: list, *, transport: httpx.AsyncBaseTransport | None = None,
+async def _classify(
+    context: str, config: _Config, *, topic: bool,
+    transport: httpx.AsyncBaseTransport | None,
 ) -> str | None:
-    config = _config()
-    context = _context(history)
-    if config is None or context is None:
-        return None
     try:
         async with asyncio.timeout(config.timeout):
             async with httpx.AsyncClient(
@@ -125,12 +126,35 @@ async def classify_intent(
                     json={"schema_version": 1, "context": context},
                 ) as response:
                     if response.status_code != 200:
-                        return None
+                        raise DecisionUnavailable("Decision Maker request failed")
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(body) + len(chunk) > 8192:
-                            return None
+                            raise DecisionUnavailable("Decision Maker response too large")
                         body.extend(chunk)
-                    return _accepted(bytes(body), config)
+                    return _accepted(bytes(body), config, topic=topic)
     except (httpx.HTTPError, TimeoutError, ValueError, UnicodeError, OverflowError, RecursionError):
+        raise DecisionUnavailable("Decision Maker request failed") from None
+
+
+async def classify_intent(
+    history: list, *, transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    config = _config()
+    context = _context(history)
+    if config is None or context is None:
         return None
+    try:
+        return await _classify(context, config, topic=False, transport=transport)
+    except DecisionUnavailable:
+        return None
+
+
+async def classify_conversation_topic(
+    message: str, *, transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    config = _config("/v1/conversation-topic")
+    context = _context([{"role": "user", "content": message}])
+    if config is None or context is None:
+        raise DecisionUnavailable("Decision Maker configuration or input invalid")
+    return await _classify(context, config, topic=True, transport=transport)

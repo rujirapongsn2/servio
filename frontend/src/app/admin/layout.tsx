@@ -9,6 +9,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   LayoutDashboard,
   Activity,
+  Inbox,
   LineChart,
   Puzzle,
   Settings,
@@ -22,7 +23,7 @@ import { AdminLocaleProvider } from "@/lib/admin-locale";
 import { TeamProvider } from "@/lib/team-context";
 import TeamSwitcher from "@/components/TeamSwitcher";
 
-const OPERATOR_ALLOWED_PATHS = ["/admin/monitor", "/admin/account"];
+const OPERATOR_ALLOWED_PATHS = ["/admin/monitor", "/admin/convohub", "/admin/account"];
 
 function shouldShowTeamContextSwitcher(pathname: string) {
   if (pathname.startsWith("/admin/tools/channels") || pathname.startsWith("/admin/tools/widget")) {
@@ -57,7 +58,7 @@ function AdminLayoutInner({
   const [collapsed, setCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const isWorkflow = /^\/admin\/teams\/\d+\/workflow$/.test(pathname);
-  const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels";
+  const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels" || pathname === "/admin/convohub";
 
   useEffect(() => {
     // Skip auth check for login page
@@ -227,6 +228,9 @@ function AdminLayoutInner({
 
           {/* Navigation */}
           <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+            <NavLink href="/admin/convohub" active={pathname === "/admin/convohub"} collapsed={collapsed} icon={Inbox}>
+              ConvoHub
+            </NavLink>
             {isOperatorOnly ? (
               <NavLink
                 href="/admin/monitor"

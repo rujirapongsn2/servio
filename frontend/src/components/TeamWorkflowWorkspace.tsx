@@ -19,6 +19,8 @@ import CreateOKFBundleModal from "@/components/CreateOKFBundleModal";
 
 const AgentFlowGraph = dynamic(() => import("@/components/AgentFlowGraph"), { ssr: false,
   loading: () => <DiagramLoading /> });
+const ConvoHubChoice = dynamic(() => import("@/components/ConvoHubChoice"), { ssr: false,
+  loading: () => <DiagramLoading /> });
 
 function DiagramLoading() { const { copy } = useAdminLocale(); return <div role="status" className="grid min-h-80 place-items-center rounded-2xl border border-slate-200 text-sm text-slate-500">{copy.loadingDiagram}</div>; }
 
@@ -54,7 +56,8 @@ export default function TeamWorkflowWorkspace({ teamId }: { teamId: number }) {
   const [saveState, setSaveState] = useState<SaveState>({ status: "idle" });
   const [resourceEditor, setResourceEditor] = useState<ResourceEditor>({ kind: "closed" });
   const [panel, setPanel] = useState<"closed" | "members" | "library">("closed");
-  const [view, setView] = useState<"design" | "chat" | "channels">("design");
+  const [view, setView] = useState<"design" | "chat" | "channels" | "convohub">("design");
+  const [convohubVisited, setConvohubVisited] = useState(false);
   const [channelsVisited, setChannelsVisited] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<number | null>(null);
@@ -305,7 +308,11 @@ export default function TeamWorkflowWorkspace({ teamId }: { teamId: number }) {
     </div>
     <nav aria-label={copy.teamWorkspace} className="flex gap-1 overflow-x-auto border-b border-slate-200">
       {([{ id: "design", label: copy.design, icon: Network }, { id: "chat", label: copy.privateChat, icon: MessageSquare }, { id: "channels", label: copy.channels, icon: Radio }] satisfies { id: typeof view; label: string; icon: typeof Network }[]).map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-current={view === id ? "page" : undefined} disabled={locked || id === "chat" && (!workflow.can_edit || !workflow.agents.length)} onClick={() => { setView(id); if (id === "channels") setChannelsVisited(true); setPanel("closed"); }} className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-4 py-3 text-sm font-medium disabled:opacity-40 ${view === id ? "border-sky-600 text-sky-700" : "border-transparent text-slate-500"}`}><Icon size={16} />{label}</button>)}
+      {workflow.can_edit && <button type="button" aria-current={view === "convohub" ? "page" : undefined}
+        disabled={locked} onClick={() => { setConvohubVisited(true); setView("convohub"); setPanel("closed"); }}
+        className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-4 py-3 text-sm font-medium disabled:opacity-40 ${view === "convohub" ? "border-sky-600 text-sky-700" : "border-transparent text-slate-500"}`}><Network size={16} />ConvoHub</button>}
     </nav>
+    {workflow.can_edit && convohubVisited && <div hidden={view !== "convohub"}><ConvoHubChoice teamId={teamId} /></div>}
     {panel === "members" && <WorkflowMembersPanel workflow={workflow} busy={locked} onClose={() => setPanel("closed")} onSave={async (memberIds, fallbackId, expectedIds, expectedFallback) => {
       await commitChange(`/team-agents/${teamId}/workflow/members`, "PUT", { member_agent_ids: memberIds, fallback_agent_id: fallbackId, expected_member_agent_ids: expectedIds, expected_fallback_agent_id: expectedFallback }, { kind: "membership" });
     }} />}

@@ -20,6 +20,14 @@ class SessionInfo(BaseModel):
     channel_type: Optional[str] = None  # "web_widget", "line", "facebook", "phone"
     channel_user_id: Optional[str] = None
     api_key_id: Optional[int] = None
+    operator_username: Optional[str] = None
+    response_in_progress: bool = False
+    background_responses: int = 0
+    operator_reply_in_progress: bool = False
+
+    @property
+    def reply_busy(self) -> bool:
+        return self.response_in_progress or self.background_responses > 0 or self.operator_reply_in_progress
 
 class SessionManager:
     def __init__(self):
@@ -173,6 +181,7 @@ class SessionManager:
                         "team_agent_id": s.team_agent_id,
                         "team_agent_name": s.team_agent_name,
                         "channel_type": s.channel_type,
+                        "api_key_id": s.api_key_id,
                     })
                 await admin_ws.send_json({
                     "type": "sessions_list",
@@ -191,9 +200,10 @@ class SessionManager:
             sessions = [session for session in sessions if session.team_agent_id == team_agent_id]
         return sessions
 
-    def set_mode(self, session_id: str, mode: str):
+    def set_mode(self, session_id: str, mode: str, *, operator: str | None = None):
         if session_id in self.sessions:
             self.sessions[session_id].mode = mode
+            self.sessions[session_id].operator_username = operator if mode == "MANUAL" else None
             # Notify admins
             asyncio.create_task(self.broadcast_mode_update(session_id, mode))
 
@@ -207,6 +217,7 @@ class SessionManager:
                     })
                 except:
                     pass
+        await self.broadcast_sessions_list()
 
     async def update_session_intent(self, session_id: str, group: str, color: str):
         if session_id in self.sessions:

@@ -13,6 +13,12 @@ from pathlib import Path
 
 from app import database, model_settings, widget_theme, default_chat_models
 from app.auth import get_current_user, verify_password, create_access_token
+from app.convohub_inbox import router as convohub_inbox_router
+from app.convohub_line import pilot_enabled, receive_webhook, router as convohub_line_router
+from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as convohub_line_setup_router
+from app.convohub_choice import ChoicePreviewRequest, ChoicePreviewResult, preview_choice
+from app.convohub_registry import router as convohub_registry_router
+from app.convohub_registry_line import public_router as convohub_registry_line_public, router as convohub_registry_line_router
 from app.db_config import get_db
 from app.models import (
     LoginRequest,
@@ -84,6 +90,11 @@ from app import knowledge_image_policy
 from app.okf_service import _bundle_available_to_team
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+router.include_router(convohub_inbox_router)
+router.include_router(convohub_line_router)
+router.include_router(convohub_line_setup_router)
+router.include_router(convohub_registry_router)
+router.include_router(convohub_registry_line_router)
 
 MAX_FILE_STORE_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
@@ -590,6 +601,14 @@ async def get_team_workflow(team_id: int, current_user: str = Depends(get_curren
         raise HTTPException(status_code=404, detail="Team Agent not found")
     snapshot["can_edit"] = database.has_team_access(current_user, team_id, "admin")
     return snapshot
+
+
+@router.post("/team-agents/{team_id}/convohub/choice/preview", response_model=ChoicePreviewResult)
+async def preview_convohub_choice(
+    team_id: int, request: ChoicePreviewRequest, current_user: str = Depends(get_current_user),
+):
+    require_team_access(current_user, team_id, "admin")
+    return await preview_choice(request)
 
 
 @router.get("/team-agents/{team_id}/workflow/member-options")
@@ -2942,10 +2961,11 @@ async def update_channel_config(
             detail="Unsupported channel type"
         )
 
+    config = {key: value for key, value in request.config.items() if key not in LINE_OBSERVATIONS} if channel_type == "line" else request.config
     return database.upsert_channel_config(
         channel_type=channel_type,
         name=request.name,
-        config=request.config,
+        config=config,
         is_active=request.is_active,
         team_agent_id=team_agent_id,
     )
@@ -3846,6 +3866,7 @@ async def get_provider_models(
 # ============================================================================
 
 public_router = APIRouter(prefix="/api/public", tags=["public"])
+public_router.include_router(convohub_registry_line_public)
 
 
 @public_router.post("/channels/line/webhook")
@@ -3949,7 +3970,7 @@ async def facebook_messaging_webhook(request: Request):
 
 # Team-scoped channel webhooks
 @public_router.post("/teams/{team_slug}/channels/line/webhook")
-async def team_line_webhook(team_slug: str, request: Request):
+async def team_line_webhook(team_slug: str, request: Request, background: BackgroundTasks):
     """LINE webhook scoped to a specific Team Agent"""
     from app.messaging import get_line_client_from_db, handle_message as run_agent
 
@@ -3957,6 +3978,11 @@ async def team_line_webhook(team_slug: str, request: Request):
     team = database.get_team_agent_by_slug(team_slug)
     if not team:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
+
+    if pilot_enabled(team["id"]):
+        if team.get("status") != "active":
+            raise HTTPException(404, "Team not available")
+        return await receive_webhook(team["id"], request, background)
 
     body = await request.body()
     body_str = body.decode("utf-8")
