@@ -96,3 +96,17 @@ test("Choice validates editable branch names and threshold ranges", () => {
   flow.nodes.at(-1).decision.min_confidence = .8;
   assert.deepEqual(workflowIssues(flow), []);
 });
+
+test("step results keep chain counts and logic branch counts apart", () => {
+  const progress = { node_id: "n", status: "succeeded", branches: [] };
+  const chain = model.parseStepRun({ at: "t", progress, entry: {
+    node_id: "window", kind: "window", input_count: 3, room_count: 2, skipped: false, branches: [] } });
+  assert.deepEqual(chain.output, { kind: "chain", matched: 3, rooms: 2 });
+  const logic = model.parseStepRun({ at: "t", progress, entry: {
+    node_id: "condition", kind: "condition", input_count: 2, skipped: false,
+    branches: [{ key: "true", selected: true, room_count: 2, message_ids: [3, 1] }] } });
+  assert.equal(logic.output.kind, "logic");
+  assert.equal(logic.output.logic.inputCount, 2);
+  assert.deepEqual(logic.output.logic.branches[0].ids, [3, 1]);
+  assert.throws(() => model.parseStepRun({ at: "t", progress, entry: { kind: "window", input_count: 3 } }));
+});

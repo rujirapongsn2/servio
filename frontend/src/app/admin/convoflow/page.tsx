@@ -2,14 +2,14 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, CalendarDays, Check, ChevronDown, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Workflow as WorkflowIcon, X } from "lucide-react";
-import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
+import { ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Workflow as WorkflowIcon, X } from "lucide-react";
+import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, NodeToolbar, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { acceptedInputs, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type RunNodeProgress, type Step, type StepKind, type Workflow, type WorkflowScope } from "./model";
+import { acceptedInputs, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
@@ -18,7 +18,7 @@ import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
 import { workflowIssues } from "./readiness";
-import { streamWorkflowRun } from "./run-stream";
+import { runWorkflowStep, streamWorkflowRun } from "./run-stream";
 
 const base = "/convoflow";
 const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm";
@@ -78,7 +78,10 @@ const stepIcons = {
 
 type DropState = { ok: true } | { ok: false; reason: string };
 
-function FlowStep({ id, data, selected }: NodeProps<{ label: string; detail: string; issue?: string; step: Step; tr: Translate; status?: CanvasStatus; drop?: DropState }>) {
+function FlowStep({ id, data, selected }: NodeProps<{
+  label: string; detail: string; issue?: string; step: Step; tr: Translate; status?: CanvasStatus; drop?: DropState;
+  roomCounts?: Partial<Record<string, number>>;
+}>) {
   const branches = nodeOutputs(data.step);
   const handleIds = branches?.join(",");
   const updateNodeInternals = useUpdateNodeInternals();
@@ -103,7 +106,9 @@ function FlowStep({ id, data, selected }: NodeProps<{ label: string; detail: str
     {data.issue && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">{data.issue}</p>}
     {branches?.length ? <ul className="mt-2 grid list-none gap-1 border-t border-border pt-2 text-end text-xs text-fg-2">
       {branches.map(branch => <li key={branch} className="relative">
-        <span className="block truncate" title={nodeBranchName(data.step, branch, data.tr)}>{nodeBranchName(data.step, branch, data.tr)}</span>
+        <span className="block truncate" title={nodeBranchName(data.step, branch, data.tr)}>
+          {nodeBranchName(data.step, branch, data.tr)}{data.roomCounts?.[branch] !== undefined && ` · ${data.roomCounts[branch]}`}
+        </span>
         <Handle type="source" id={branch} position={Position.Right} style={{ right: -15 }} />
       </li>)}
     </ul> : data.step.kind !== "action" && data.step.kind !== "artifacts" && <Handle type="source" position={Position.Right} />}
@@ -356,6 +361,33 @@ function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
   </div>;
 }
 
+type StepBlock = { code: "unsaved" } | { code: "upstream_required"; nodeId: string } | { code: "error"; detail: string };
+type StepRunState = { phase: "running" } | { phase: "done"; result: StepResult } | { phase: "blocked"; block: StepBlock };
+const noStepRuns = new Map<string, StepRunState>();
+
+function StepResultView({ step, result, tr }: { step: Step; result: StepResult; tr: Translate }) {
+  const { output } = result;
+  const rooms = (count: number) => tr(`${count} ห้อง`, `${count} ${count === 1 ? "conversation" : "conversations"}`);
+  const messages = (count: number) => tr(`${count} ข้อความ`, `${count} ${count === 1 ? "message" : "messages"}`);
+  return <section aria-labelledby="convoflow-step-result" className="grid gap-2 border-t border-border pt-3">
+    <h3 id="convoflow-step-result" className="font-medium">{tr("ผลรันขั้นนี้", "Step result")}
+      <span className="ms-2 text-xs font-normal text-fg-2">{statusCopy(result.progress.status, tr)}</span></h3>
+    {output.kind === "chain" ? <p>{tr(`พบ ${messages(output.matched)} จาก ${rooms(output.rooms)}`, `Found ${messages(output.matched)} in ${rooms(output.rooms)}`)}</p> : <>
+      {output.logic.inputCount !== null && <p>{tr("รับเข้า", "Input")} {rooms(output.logic.inputCount)}</p>}
+      {output.logic.branches.length > 0 && <ul className="grid gap-1">
+        {output.logic.branches.map(branch => <li key={branch.key} className={`flex justify-between gap-2 text-xs ${branch.selected ? "" : "text-fg-2"}`}>
+          <span className="min-w-0 truncate">{branch.label ?? nodeBranchName(step, branch.key, tr)}</span>
+          <span className="shrink-0">{rooms(branch.rooms)} · {messages(branch.ids.length)}</span>
+        </li>)}
+      </ul>}
+      {output.logic.summary && <SummaryOutput result={output.logic.summary} messages={[]} tr={tr} />}
+      {output.logic.action && (output.logic.action.fields
+        ? <pre className="whitespace-pre-wrap break-words rounded-md bg-muted p-2 text-sm">{output.logic.action.fields.report}</pre>
+        : <p role="status" className="text-sm text-fg-2">{tr("ข้อความต้นทางเปิดไม่ได้แล้ว", "Source messages are no longer available.")}</p>)}
+    </>}
+  </section>;
+}
+
 function SourceSettings({ step, update, channels, tr, scope }: {
   step: Extract<Step, { kind: "source" }>;
   update: (step: Step) => void;
@@ -474,6 +506,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     phase: "running" | "completed" | "failed"; nodes: Map<string, RunNodeProgress>;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [stepRuns, setStepRuns] = useState<{ key: string; nodes: Map<string, StepRunState> }>({ key: "", nodes: noStepRuns });
   const [message, setMessage] = useState("");
   const [drag, setDrag] = useState<OnConnectStartParams | null>(null);
   const [connectHint, setConnectHint] = useState("");
@@ -486,6 +519,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const step = definition.nodes.find(node => node.id === selected);
   const dirty = !saved || name !== saved.name || JSON.stringify(definition) !== JSON.stringify(saved.definition);
   const visibleExecution = dirty && execution?.phase !== "running" ? null : execution;
+  // Step results belong to one saved revision; saving an edit leaves them behind.
+  const revisionKey = saved ? `${saved.id}:${saved.revision}` : "";
+  const stepStates = stepRuns.key === revisionKey ? stepRuns.nodes : noStepRuns;
   const issues = useMemo(() => workflowIssues(definition), [definition]);
   const canRun = name.trim().length > 0 && issues.length === 0;
   const choiceInvalid = issues.some(issue => issue.code === "choice_names" || issue.code === "choice_thresholds");
@@ -682,8 +718,47 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     selectNode(null);
   }
 
-  async function submit(run: boolean, leaveAfterSave = false) {
-    if (choiceInvalid || (run && !canRun)) return;
+  function duplicateNode(original: Step) {
+    if (!canAddStep(definition.nodes, original.kind)) return;
+    const copy: Step = { ...original, id: newStep(original.kind, definition.nodes).id, x: original.x + 40, y: original.y + 40 };
+    setDefinition(previous => !canAddStep(previous.nodes, copy.kind) || previous.nodes.some(item => item.id === copy.id) ? previous
+      : { ...previous, nodes: [...previous.nodes, copy] });
+    selectNode(copy.id);
+  }
+
+  function setStepState(key: string, nodeId: string, state: StepRunState) {
+    setStepRuns(current => ({ key, nodes: new Map(current.key === key ? current.nodes : []).set(nodeId, state) }));
+  }
+
+  async function runStep(nodeId: string, workflow: Workflow) {
+    const key = `${workflow.id}:${workflow.revision}`;
+    setBusy(true);
+    setStepState(key, nodeId, { phase: "running" });
+    try {
+      const outcome = await runWorkflowStep(workflow.id, nodeId, workflow.revision);
+      setStepState(key, nodeId, outcome.kind === "done" ? { phase: "done", result: outcome.result }
+        : { phase: "blocked", block: { code: "upstream_required", nodeId: outcome.nodeId } });
+    } catch (failure) {
+      setStepState(key, nodeId, { phase: "blocked", block: {
+        code: "error", detail: failure instanceof Error ? failure.message : tr("รันขั้นนี้ไม่สำเร็จ", "Could not run this step."),
+      } });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function requestStep(nodeId: string) {
+    if (saved && !dirty) void runStep(nodeId, saved);
+    else setStepState(revisionKey, nodeId, { phase: "blocked", block: { code: "unsaved" } });
+  }
+
+  async function saveAndRunStep(nodeId: string) {
+    const workflow = await submit(false);
+    if (workflow) await runStep(nodeId, workflow);
+  }
+
+  async function submit(run: boolean, leaveAfterSave = false): Promise<Workflow | null> {
+    if (choiceInvalid || (run && !canRun)) return null;
     setBusy(true);
     setError("");
     setMessage("");
@@ -702,6 +777,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
       }
       if (run) {
         setBranchFilter(null);
+        setStepRuns({ key: "", nodes: noStepRuns });
         setPanel("editor");
         setExecution({ phase: "running", nodes: new Map() });
         const result = await streamWorkflowRun(workflow.id, workflow.revision, async node => {
@@ -715,11 +791,13 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
         setLastRun(result);
         setExecution({ phase: "completed", nodes: new Map(result.progress.map(node => [node.id, node])) });
       }
-      if (leaveAfterSave) { onBack(); return; }
+      if (leaveAfterSave) { onBack(); return null; }
       if (!run) setMessage(tr("บันทึกฉบับร่างแล้ว", "Draft saved"));
+      return workflow;
     } catch (error) {
       if (run) setExecution(current => current?.phase === "running" ? { ...current, phase: "failed" } : current);
       setError(error instanceof Error ? error.message : tr("ทำรายการไม่สำเร็จ", "Request failed."));
+      return null;
     } finally {
       setBusy(false);
     }
@@ -733,12 +811,17 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
       ok: false, reason: blockerCopy(dropResult.blocker, definition.nodes.find(node => node.id === dropResult.connection.source),
         definition.nodes.find(node => node.id === dropResult.connection.target), dropResult.connection.sourceHandle, tr),
     } : { ok: true };
+    const stepState = stepStates.get(item.id);
+    const stepResult = stepState?.phase === "done" && !dirty ? stepState.result : null;
+    const stepLogic = stepResult?.output.kind === "logic" ? stepResult.output.logic : null;
     return {
       id: item.id, type: "step", position: { x: item.x, y: item.y }, selected: selected === item.id,
       ...nodeDimensions[item.id],
       data: {
         step: item, tr, label: stepTitle(item, tr), issue: issue && issueCopy(issue, tr), drop,
-        status: visibleExecution?.nodes.get(item.id)?.status ?? (visibleExecution ? "pending" : undefined),
+        status: stepState?.phase === "running" ? "running" : stepResult?.progress.status
+          ?? visibleExecution?.nodes.get(item.id)?.status ?? (visibleExecution ? "pending" : undefined),
+        roomCounts: stepLogic ? Object.fromEntries(stepLogic.branches.map(branch => [branch.key, branch.rooms])) : undefined,
         detail: item.kind === "window" ? tr(`ย้อนหลัง ${item.days} วัน`, `Last ${item.days} ${item.days === 1 ? "day" : "days"}`)
           : item.kind === "source" ? channels.find(channel => channel.id === item.channel_id)?.name ?? ""
           : item.kind === "keyword" ? item.words.join(", ")
@@ -784,6 +867,12 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
         `Nothing can connect from ${stepTitle(dragSource, tr)}. It needs ${kindList(acceptedOutputs(dragSource, drag?.handleId ?? null), tr)}.`))
     : connectHint;
   const selectedIssue = issues.find(issue => issue.nodeId === selected);
+  const selectedStep = step ? stepStates.get(step.id) : undefined;
+  const stepBlock = selectedStep?.phase === "blocked" ? selectedStep.block : null;
+  const blockingNode = stepBlock?.code === "upstream_required" ? definition.nodes.find(node => node.id === stepBlock.nodeId) : undefined;
+  const duplicateBlocked = step && !canAddStep(definition.nodes, step.kind) ? (definition.nodes.length >= maxWorkflowNodes
+    ? tr(`Workflow รองรับสูงสุด ${maxWorkflowNodes} โหนด`, `A workflow supports up to ${maxWorkflowNodes} nodes.`)
+    : tr("มีได้ node เดียวต่อ workflow", "Only one per workflow")) : "";
   const oldRun = lastRun && (dirty || lastRun.revision !== saved?.revision);
   const shownMessages = lastRun?.messages.filter(message => !branchFilter || branchFilter.ids.includes(message.id));
   const runningNodes = visibleExecution ? definition.nodes.filter(node => visibleExecution.nodes.get(node.id)?.status === "running") : [];
@@ -962,11 +1051,38 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               style={{ width: 148, height: 94, backgroundColor: "var(--bg-surface)" }}
               nodeColor="var(--text-secondary)" maskColor="color-mix(in srgb, var(--bg-app) 72%, transparent)"
               ariaLabel={tr("แผนที่กราฟ", "Workflow minimap")} />}
+            {step && <NodeToolbar nodeId={step.id} isVisible position={Position.Top}
+              className="nodrag nopan flex items-center gap-1 rounded-xl border border-border bg-surface p-1 shadow-md">
+              <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy} onClick={removeSelected}
+                aria-label={tr("ลบ node", "Delete node")} title={tr("ลบ node", "Delete node")}><Trash2 aria-hidden /></Button>
+              <span title={duplicateBlocked || undefined}>
+                <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy || !!duplicateBlocked}
+                  onClick={() => duplicateNode(step)} aria-label={tr("ทำสำเนา", "Duplicate")} title={tr("ทำสำเนา", "Duplicate")}><Copy aria-hidden /></Button>
+              </span>
+              <span title={step.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
+                <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || step.kind === "artifacts"}
+                  onClick={() => requestStep(step.id)} aria-label={tr("รันขั้นนี้", "Run step")} title={tr("รันขั้นนี้", "Run step")}>
+                  {selectedStep?.phase === "running" ? <LoaderCircle className="motion-safe:animate-spin" aria-hidden /> : <Play aria-hidden />}
+                  {tr("รันขั้นนี้", "Run step")}
+                </Button>
+              </span>
+            </NodeToolbar>}
 
           </ReactFlow>
           <p role="status" aria-live="polite" className={canvasHint ? `pointer-events-none absolute left-1/2 top-2 z-10 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-lg border px-3 py-1.5 text-sm shadow-sm ${dragSource && dragOpen ? "border-emerald-500/50 bg-surface text-fg" : "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"}` : "sr-only"}>
             {canvasHint}
           </p>
+          {!canvasHint && stepBlock && <div role="status" className="absolute left-1/2 top-2 z-10 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-sm text-amber-900 shadow-sm dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
+            {stepBlock.code === "unsaved" ? <>
+              <span>{tr("บันทึกก่อนรันขั้นนี้", "Save before running this step")}</span>
+              <Button size="sm" data-viewer-action-bypass={!!scope} disabled={busy || !name.trim() || choiceInvalid}
+                onClick={() => step && void saveAndRunStep(step.id)}>{tr("บันทึกแล้วรัน", "Save and run")}</Button>
+            </> : stepBlock.code === "upstream_required" && blockingNode ? <>
+              <span>{tr(`ต้องรัน ${stepTitle(blockingNode, tr)} ก่อน`, `Run ${stepTitle(blockingNode, tr)} first`)}</span>
+              <Button size="sm" variant="outline" onClick={() => selectNode(blockingNode.id, true)}>
+                {tr(`ไปที่ ${stepTitle(blockingNode, tr)}`, `Go to ${stepTitle(blockingNode, tr)}`)}</Button>
+            </> : <span>{stepBlock.code === "error" ? stepBlock.detail : tr("รันขั้นนี้ไม่สำเร็จ", "Could not run this step.")}</span>}
+          </div>}
         </div>
       </div>
       {step && <aside aria-labelledby="convoflow-node-settings"
@@ -1048,6 +1164,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
             : scope ? tr("ช่องทางนี้ยังไม่มีปลายทางที่อนุมัติ", "This channel has no approved report destinations.")
             : tr("เลือกได้เฉพาะ Custom API ที่รองรับการส่งรายงาน", "Only report-compatible Custom APIs are available.")}</p>}
         </>}
+        {step && selectedStep?.phase === "done" && !dirty && <StepResultView step={step} result={selectedStep.result} tr={tr} />}
         {step && step.kind !== "choice" && <StepRoutes step={step} routing={routingFor(step.id)} tr={tr}
           required={step.kind === "manual" || step.kind === "source"
             || (step.kind === "window" && definition.nodes.some(node => node.kind === "keyword"))} />}

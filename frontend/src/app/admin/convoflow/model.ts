@@ -307,9 +307,26 @@ function parseLogic(value: unknown) {
   });
   const kind: Extract<StepKind, "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
   return { id: value.node_id, kind, skipped: value.skipped, branches, conditionGroup: value.condition_group === true,
+    inputCount: typeof value.input_count === "number" ? value.input_count : null,
     summary: value.summary == null ? null : parseSummary(value.summary),
     action: value.action == null ? null : parseAction(value.action),
     artifacts: value.artifacts == null ? null : parseArtifacts(value.artifacts) };
+}
+
+export type StepResult = {
+  progress: RunNodeProgress;
+  output: { kind: "chain"; matched: number; rooms: number } | { kind: "logic"; logic: ReturnType<typeof parseLogic> };
+};
+
+export function parseStepRun(value: unknown): StepResult {
+  if (!isRow(value) || !isRow(value.entry)) throw new Error("Invalid step result");
+  const { entry } = value;
+  const progress = parseNodeProgress(value.progress);
+  if (entry.kind === "manual" || entry.kind === "source" || entry.kind === "window" || entry.kind === "keyword") {
+    if (typeof entry.input_count !== "number" || typeof entry.room_count !== "number") throw new Error("Invalid step result");
+    return { progress, output: { kind: "chain", matched: entry.input_count, rooms: entry.room_count } };
+  }
+  return { progress, output: { kind: "logic", logic: parseLogic(entry) } };
 }
 
 export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "summary", "action", "artifacts"];
