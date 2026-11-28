@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, CalendarDays, Check, ChevronDown, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Workflow as WorkflowIcon, X } from "lucide-react";
-import ReactFlow, { Background, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
+import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -23,6 +23,27 @@ import { streamWorkflowRun } from "./run-stream";
 const base = "/convoflow";
 const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm";
 const nodeTypes = { step: FlowStep };
+const edgeTypes = { removable: RemovableEdge };
+
+type RemovableEdgeData = { onRemove: () => void; label: string; disabled: boolean };
+
+/** A selected line shows a remove button at its middle, sized for a fingertip as well as a mouse. */
+function RemovableEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, markerEnd, style, selected, data }: EdgeProps<RemovableEdgeData>) {
+  const [path, labelX, labelY] = getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition });
+  return <>
+    <BaseEdge path={path} markerEnd={markerEnd} interactionWidth={24}
+      style={selected ? { ...style, stroke: "var(--color-brand)", strokeWidth: 3 } : style} />
+    {selected && data && !data.disabled && <EdgeLabelRenderer>
+      <button type="button" aria-label={data.label} title={data.label} onClick={data.onRemove}
+        style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
+        className="nodrag nopan pointer-events-auto absolute grid size-9 place-items-center rounded-full">
+        <span className="grid size-6 place-items-center rounded-full border border-border bg-surface text-fg shadow-md hover:border-danger hover:text-danger">
+          <X size={14} aria-hidden />
+        </span>
+      </button>
+    </EdgeLabelRenderer>}
+  </>;
+}
 const minimumNodeHighlightMs = 320;
 
 type CanvasStatus = RunNodeProgress["status"] | "pending";
@@ -420,6 +441,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const [panel, setPanel] = useState<"editor" | "runs" | "files">("editor");
   const [showMap, setShowMap] = useState(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
+  const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   // Survives the canvas remounting when switching to run results and back.
   const viewport = useRef<Viewport | null>(null);
   const [leaving, setLeaving] = useState(false);
@@ -590,6 +612,12 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
       connect(result.connection);
       setConnectHint("");
     }
+  }
+
+  function removeEdge(id: string) {
+    if (busy) return;
+    setSelectedEdge(null);
+    setDefinition(previous => ({ ...previous, edges: previous.edges.filter(edge => `${edge.source}:${edge.target}` !== id) }));
   }
 
   function withoutBranch(graph: Definition, source: string, branch: string | null): Definition {
@@ -860,22 +888,23 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               const traversed = source && target && target.status !== "skipped"
                 && (edge.branch === null || source.branches.includes(edge.branch));
               const color = traversed ? "var(--color-brand)" : "var(--text-secondary)";
+              const id = `${edge.source}:${edge.target}`;
               return {
-                source: edge.source, target: edge.target, sourceHandle: edge.branch,
-                id: `${edge.source}:${edge.target}`,
+                source: edge.source, target: edge.target, sourceHandle: edge.branch, id, type: "removable", selected: id === selectedEdge,
+                data: { label: tr("ลบเส้นนี้", "Remove this line"), disabled: busy, onRemove: () => removeEdge(id) },
                 animated: !!traversed && target?.status === "running",
-                markerEnd: { type: MarkerType.ArrowClosed, color },
+                markerEnd: { type: MarkerType.ArrowClosed, color: id === selectedEdge ? "var(--color-brand)" : color },
                 style: { stroke: color, strokeWidth: traversed ? 2 : undefined },
               };
             })}
-            nodeTypes={nodeTypes} fitView={!viewport.current} defaultViewport={viewport.current ?? undefined}
+            nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView={!viewport.current} defaultViewport={viewport.current ?? undefined}
             onMoveEnd={(_, next) => { viewport.current = next; }} minZoom={0.25} fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
             autoPanOnNodeDrag={false} selectNodesOnDrag={false}
             nodesDraggable={!busy} nodesConnectable={!busy} isValidConnection={canConnect}
             onConnectStart={(_, params) => { setDrag(params); setConnectHint(""); }}
             onConnectEnd={finishDrag}
-            onNodeClick={(_, node) => selectNode(node.id)}
-            onPaneClick={() => selectNode(null)}
+            onNodeClick={(_, node) => { setSelectedEdge(null); selectNode(node.id); }}
+            onPaneClick={() => { setSelectedEdge(null); selectNode(null); }}
             onNodesChange={changes => {
               const measured = changes.flatMap(change =>
                 change.type === "dimensions" && change.dimensions ? [[change.id, change.dimensions] as const] : [],
@@ -892,7 +921,11 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               }
             }}
             onEdgesChange={changes => {
+              for (const change of changes) {
+                if (change.type === "select") setSelectedEdge(current => change.selected ? change.id : current === change.id ? null : current);
+              }
               const removed = new Set(changes.filter(change => change.type === "remove").map(change => change.id));
+              if (removed.size) setSelectedEdge(current => current && removed.has(current) ? null : current);
               if (removed.size && !busy) setDefinition(previous => ({
                 ...previous, edges: previous.edges.filter(edge => !removed.has(`${edge.source}:${edge.target}`)),
               }));
