@@ -6,12 +6,12 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from app.convoflow import Run, Workflow, WorkspaceWorkflow
+from app.convoflow import Run, StepRun, Workflow, WorkspaceWorkflow
 from app.convoflow_action import WorkspaceDestination
 from app.convoflow_artifacts import ArtifactFile
 from app.convoflow_schedule_types import Delivery, Job, Schedule
 
-TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, Schedule.__table__, Job.__table__,
+TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, StepRun.__table__, Schedule.__table__, Job.__table__,
           Delivery.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__]
 SCHEDULE_ACTOR_UPGRADE = (
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS run_as_id INTEGER REFERENCES admins(id) ON DELETE SET NULL"

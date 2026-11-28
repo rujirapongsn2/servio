@@ -43,7 +43,7 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, Schedule, Job, Delivery, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
+        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, Delivery, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
             model.__table__.create(engine)
         RegistryBase.metadata.create_all(engine)
 
@@ -979,3 +979,162 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
         assert (db.scalar(select(convoflow.Run.id).where(convoflow.Run.workflow_id == workflow_id)) is not None) == expected_run
         assert (db.scalar(select(Delivery.status)) == "sent") == (revoked is None)
     assert calls == (["Synthetic report"] if revoked is None else [])
+
+
+def step_draft(*extra):
+    payload = draft(room=None)
+    graph = payload["definition"]
+    graph["nodes"].extend([
+        {"kind": "semantic", "id": "semantic", "x": 0, "y": 0, "rule": "ลูกค้าแจ้งปัญหา"},
+        {"kind": "condition", "id": "condition", "x": 0, "y": 0, "minimum": 1},
+        {"kind": "summary", "id": "summary", "x": 0, "y": 0},
+        *extra,
+    ])
+    graph["edges"].extend([
+        {"source": "keyword", "target": "semantic"},
+        {"source": "semantic", "target": "condition", "branch": "match"},
+        {"source": "condition", "target": "summary", "branch": "true"},
+    ])
+    return payload
+
+
+def step_path(key, node):
+    return f"{WORKFLOWS}/{key}/steps/{node}/runs"
+
+
+def test_step_on_chain_and_fresh_logic_reads_the_filtered_query(client):
+    api, _, _ = client
+    payload = draft(room=None)
+    payload["definition"]["nodes"].append({"kind": "condition", "id": "condition", "x": 0, "y": 0, "minimum": 2})
+    payload["definition"]["edges"].append({"source": "keyword", "target": "condition"})
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    window = api.post(step_path(key, "window"), json={"revision": 1})
+    assert window.status_code == 201, window.text
+    assert window.json()["entry"] == {
+        "node_id": "window", "kind": "window", "input_count": 3, "room_count": 2, "skipped": False, "branches": []}
+    assert api.post(step_path(key, "keyword"), json={"revision": 1}).json()["entry"]["input_count"] == 2
+    result = api.post(step_path(key, "condition"), json={"revision": 1})
+    assert result.status_code == 201, result.text
+    body = result.json()
+    assert body["progress"] == {"node_id": "condition", "status": "succeeded", "branches": ["true"]}
+    assert body["entry"]["branches"][0] == {"key": "true", "selected": True, "room_count": 2, "message_ids": [3, 1]}
+
+
+def test_step_uses_the_newest_parent_output(client, monkeypatch):
+    api, _, db_session = client
+    moments = iter(CLOCK + timedelta(minutes=1, seconds=second) for second in range(100))
+    monkeypatch.setattr(convoflow, "now_utc", lambda: next(moments))
+    answer = {11: "match", 12: "match"}
+
+    async def decide(context, rule):
+        return answer[12 if "ผู้ช่วย" in context else 11]
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    key = api.post(WORKFLOWS, json=step_draft()).json()["id"]
+    with db_session() as db:
+        db.add(message(9, 12, CLOCK - timedelta(minutes=30), "case 50% ตอบแล้ว", status="accepted", role="assistant"))
+    assert api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).status_code == 201
+    answer[12] = "no_match"
+    assert api.post(step_path(key, "semantic"), json={"revision": 1}).status_code == 201
+    narrowed = api.post(step_path(key, "condition"), json={"revision": 1}).json()["entry"]
+    assert (narrowed["input_count"], narrowed["branches"][0]["message_ids"]) == (1, [5])
+    answer[12] = "match"
+    assert api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).status_code == 201
+    widened = api.post(step_path(key, "condition"), json={"revision": 1}).json()["entry"]
+    assert widened["input_count"] == 2
+
+
+def test_step_names_the_topmost_upstream_node_to_run(client, monkeypatch):
+    api, _, _ = client
+
+    async def decide(context, rule):
+        return "match"
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    key = api.post(WORKFLOWS, json=step_draft()).json()["id"]
+    blocked = api.post(step_path(key, "summary"), json={"revision": 1})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"] == {"code": "upstream_required", "node_id": "semantic"}
+    assert api.post(step_path(key, "semantic"), json={"revision": 1}).status_code == 201
+    assert api.post(step_path(key, "summary"), json={"revision": 1}).json()["detail"]["node_id"] == "condition"
+
+
+def test_step_condition_sees_the_branches_on_its_path(client, monkeypatch):
+    api, _, _ = client
+
+    async def decide(context, rule):
+        return "match"
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    payload = step_draft()
+    condition = next(node for node in payload["definition"]["nodes"] if node["id"] == "condition")
+    condition["conditions"] = {"operator": "all", "rules": [{"kind": "branch", "node_id": "semantic", "branch": "match"}]}
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    assert api.post(step_path(key, "semantic"), json={"revision": 1}).status_code == 201
+    result = api.post(step_path(key, "condition"), json={"revision": 1}).json()
+    assert result["progress"]["branches"] == ["true"]
+
+
+def test_skipped_parent_counts_as_missing_output(client, monkeypatch):
+    api, _, _ = client
+
+    async def decide(context, rule):
+        return None
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    key = api.post(WORKFLOWS, json=step_draft()).json()["id"]
+    trace = api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).json()["logic"]
+    assert next(entry for entry in trace if entry["node_id"] == "condition")["skipped"] is True
+    blocked = api.post(step_path(key, "summary"), json={"revision": 1})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"] == {"code": "upstream_required", "node_id": "condition"}
+
+
+def test_full_run_feeds_steps_of_its_own_revision_only(client, monkeypatch):
+    api, _, _ = client
+
+    async def decide(context, rule):
+        return "match"
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    payload = step_draft()
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    assert api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).status_code == 201
+    assert api.post(step_path(key, "condition"), json={"revision": 1}).status_code == 201
+    assert api.put(f"{WORKFLOWS}/{key}", json={**payload, "revision": 1}).status_code == 200
+    blocked = api.post(step_path(key, "condition"), json={"revision": 2})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"] == {"code": "upstream_required", "node_id": "semantic"}
+
+
+def test_step_checks_revision_access_and_artifacts(client):
+    api, actor, get_db = client
+    payload = step_draft({"kind": "artifacts", "id": "artifacts", "x": 0, "y": 0, "formats": ["md"]})
+    payload["definition"]["edges"].append({"source": "summary", "target": "artifacts", "branch": "artifacts"})
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    stale = api.post(step_path(key, "keyword"), json={"revision": 2})
+    assert (stale.status_code, stale.json()["detail"]) == (409, "Workflow changed. Reload before running.")
+    actor[0] = "viewer"
+    assert api.post(step_path(key, "keyword"), json={"revision": 1}).status_code == 403
+    actor[0] = "other"
+    assert api.post(step_path(key, "keyword"), json={"revision": 1}).status_code == 404
+    actor[0] = "owner"
+    files = api.post(step_path(key, "artifacts"), json={"revision": 1})
+    assert (files.status_code, files.json()["detail"]) == (422, "Run the whole workflow to build files.")
+    with get_db() as db:
+        assert db.scalar(select(convoflow.StepRun.id)) is None
+
+
+def test_action_step_previews_the_latest_ready_summary(client, monkeypatch):
+    api, _, db_session = client
+    key = api.post(WORKFLOWS, json=action_draft(api, db_session, monkeypatch)).json()["id"]
+    blocked = api.post(step_path(key, "action"), json={"revision": 1})
+    assert blocked.json()["detail"] == {"code": "upstream_required", "node_id": "summary"}
+    summary = api.post(step_path(key, "summary"), json={"revision": 1}).json()
+    assert summary["entry"]["summary"]["points"][0]["text"] == "Synthetic report"
+    assert "input_ids" not in summary["entry"]["summary"]
+    preview = api.post(step_path(key, "action"), json={"revision": 1})
+    assert preview.status_code == 201, preview.text
+    assert preview.json()["entry"]["action"] == {"status": "preview", "arguments": {
+        "workflow_name": "Find complaints", "message_count": 1, "report": "Synthetic report"}}
+    assert preview.json()["progress"]["status"] == "preview"

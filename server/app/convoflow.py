@@ -4,6 +4,7 @@ import json
 import logging
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -241,6 +242,17 @@ class Run(Base):
     matched_count: Mapped[int]
     message_ids: Mapped[list[int]] = mapped_column(JSON)
     logic: Mapped[list[dict]] = mapped_column(JSON, default=list, server_default=text("'[]'"))
+
+
+class StepRun(Base):
+    __tablename__ = "convoflow_step_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workflow_id: Mapped[int] = mapped_column(ForeignKey(Workflow.id, ondelete="CASCADE"), index=True)
+    revision: Mapped[int]
+    node_id: Mapped[str] = mapped_column(String(64))
+    at: Mapped[datetime]
+    entry: Mapped[dict] = mapped_column(JSON)
 
 
 def require_editor(user: str = Depends(get_current_user)) -> str:
@@ -615,7 +627,15 @@ def condition_matches(node: Condition, selected_ids: set[int], texts: dict[int, 
     return evaluate(matches(rule) for rule in node.conditions.rules)
 
 
-async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], workflow_name, progress: NodeProgress):
+def action_preview(report: dict, workflow_name: str) -> dict:
+    return {"status": "preview", "arguments": {
+        "workflow_name": workflow_name, "message_count": len(report["input_ids"]),
+        "report": "\n".join(point["text"] for point in report["points"]),
+    }, "input_ids": report["input_ids"]}
+
+
+async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], workflow_name, progress: NodeProgress,
+                        outcomes: dict[str, str] | None = None):
     trace = []
     texts = {item["id"]: item["text"].casefold() for item in excerpts}
     deadline = asyncio.get_running_loop().time() + 18
@@ -666,10 +686,7 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                                 "skipped": not report or report["status"] != "ready", "branches": []}
                 if not action_entry["skipped"]:
                     progress(action.id, "running", [])
-                    action_entry["action"] = {"status": "preview", "arguments": {
-                        "workflow_name": workflow_name, "message_count": len(report["input_ids"]),
-                        "report": "\n".join(point["text"] for point in report["points"]),
-                    }, "input_ids": report["input_ids"]}
+                    action_entry["action"] = action_preview(report, workflow_name)
                 trace.append(action_entry)
                 progress(action.id, *completed_node(action_entry))
             return
@@ -702,7 +719,7 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
             if child is not None:
                 await visit(child, keys, {**outcomes, node.id: branch}, skipped=skipped or (branch != taken and not keys))
 
-    await visit(root, list(rooms), {})
+    await visit(root, list(rooms), outcomes or {})
     return trace
 
 
@@ -751,29 +768,37 @@ def artifact_result(row: Run, visible_ids: set[int]) -> dict | None:
     }
 
 
+def visible_entry(node: dict, visible_ids: set[int], delivery_status: str | None = None) -> dict:
+    public = {**node, "branches": [
+        {**branch, "message_ids": [key for key in branch["message_ids"] if key in visible_ids]}
+        for branch in node["branches"]
+    ]}
+    if summary := node.get("summary"):
+        # A removed input could have contributed to uncited details in the prose.
+        # Suppress the whole report rather than exposing any of that input.
+        if not set(summary["input_ids"]) <= visible_ids:
+            public["summary"] = {"status": "source_unavailable", "points": [], "limited": summary["limited"]}
+        else:
+            public["summary"] = {key: value for key, value in summary.items() if key != "input_ids"}
+    if action := node.get("action"):
+        if set(action["input_ids"]) <= visible_ids:
+            public["action"] = {"status": delivery_status or "preview", "arguments": action["arguments"]}
+        else:
+            public["action"] = {"status": "source_unavailable"}
+    return public
+
+
+def entry_message_ids(node: dict) -> set[int]:
+    ids = {key for branch in node["branches"] for key in branch["message_ids"]}
+    for part in ("summary", "action"):
+        if part in node:
+            ids.update(node[part]["input_ids"])
+    return ids
+
+
 def visible_node_results(row: Run, visible_ids: set[int], delivery_status: str | None):
-    results = []
-    for node in row.logic:
-        public = {**node, "branches": [
-            {**branch, "message_ids": [key for key in branch["message_ids"] if key in visible_ids]}
-            for branch in node["branches"]
-        ]}
-        if summary := node.get("summary"):
-            # A removed input could have contributed to uncited details in the prose.
-            # Suppress the whole report rather than exposing any of that input.
-            if not set(summary["input_ids"]) <= visible_ids:
-                public["summary"] = {"status": "source_unavailable", "points": [], "limited": summary["limited"]}
-            else:
-                public["summary"] = {key: value for key, value in summary.items() if key != "input_ids"}
-        if action := node.get("action"):
-            if set(action["input_ids"]) <= visible_ids:
-                public["action"] = {"status": delivery_status or "preview", "arguments": action["arguments"]}
-            else:
-                public["action"] = {"status": "source_unavailable"}
-        if "artifacts" in node:
-            public["artifacts"] = artifact_result(row, visible_ids)
-        results.append(public)
-    return results
+    return [{**visible_entry(node, visible_ids, delivery_status),
+             **({"artifacts": artifact_result(row, visible_ids)} if "artifacts" in node else {})} for node in row.logic]
 
 
 def run_info(db: Session, user: str, row: Run) -> dict:
@@ -868,6 +893,27 @@ def require_current_schedule(db: Session, workflow: Workflow, generation: str, a
         raise HTTPException(409, "Scheduled run is no longer authorized.")
 
 
+def needs_excerpts(node) -> bool:
+    return isinstance(node, Summary) or (
+        isinstance(node, Condition) and node.conditions is not None
+        and any(isinstance(rule, KeywordRule) for rule in node.conditions.rules)
+    )
+
+
+def load_rooms(db: Session, source: Source, ids: list[int], with_excerpts: bool):
+    allowed = visible_messages(source.channel_id, source.thread_id).where(HubLineMessage.id.in_(ids))
+    selected = db.scalars(select(HubLineMessage).where(HubLineMessage.id.in_(allowed))
+                          .order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())).all()
+    by_room = defaultdict(list)
+    excerpts: list[SourceExcerpt] = []
+    for message in selected:
+        by_room[message.thread_id].append(message)
+        if with_excerpts:
+            excerpts.append({"id": message.id, "role": message.role, "text": message.text})
+    rooms = {key: ([message.id for message in messages], decision_context(messages)) for key, messages in by_room.items()}
+    return rooms, excerpts
+
+
 def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime, progress: NodeProgress = ignore_progress,
               *, schedule_generation: str | None = None, actor_id: int | None = None):
     with get_db() as db:
@@ -900,19 +946,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         if logic_root is not None:
             if count > RESULT_LIMIT:
                 raise HTTPException(422, "Logic supports up to 50 matched messages. Narrow the room, date range, or keywords.")
-            allowed = visible_messages(source.channel_id, source.thread_id).where(HubLineMessage.id.in_(ids))
-            selected = db.scalars(select(HubLineMessage).where(HubLineMessage.id.in_(allowed))
-                                  .order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())).all()
-            by_room = defaultdict(list)
-            needs_excerpts = any(isinstance(node, Summary) or (
-                isinstance(node, Condition) and node.conditions and any(isinstance(rule, KeywordRule) for rule in node.conditions.rules)
-            ) for node in definition.nodes)
-            for message in selected:
-                by_room[message.thread_id].append(message)
-                if needs_excerpts:
-                    excerpts.append({"id": message.id, "role": message.role, "text": message.text})
-            room_inputs = {key: ([message.id for message in messages], decision_context(messages))
-                           for key, messages in by_room.items()}
+            room_inputs, excerpts = load_rooms(db, source, ids, any(map(needs_excerpts, definition.nodes)))
         progress(keyword.id if keyword else window.id, "succeeded", [])
 
     trace = asyncio.run(execute_logic(logic_root, connections, room_inputs, excerpts, name, progress)) if logic_root is not None else []
@@ -934,6 +968,137 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         db.flush()
         db.add_all(ArtifactFile(run_id=row.id, format=fmt, content=content) for fmt, content in files.items())
         return run_info(db, user, row)
+
+
+@dataclass(frozen=True)
+class Fresh:
+    """The node reads the fixed chain's query directly."""
+
+
+@dataclass(frozen=True)
+class Upstream:
+    entry: dict
+    branch: str
+
+
+@dataclass(frozen=True)
+class Missing:
+    node_id: str
+
+
+StepInput = Fresh | Upstream | Missing
+
+
+def latest_entry(db: Session, workflow_id: int, revision: int, node_id: str) -> dict | None:
+    step = db.execute(select(StepRun.at, StepRun.entry).where(
+        StepRun.workflow_id == workflow_id, StepRun.revision == revision, StepRun.node_id == node_id,
+    ).order_by(StepRun.at.desc(), StepRun.id.desc()).limit(1)).first()
+    # Every run of one revision traces every logic node, skipped ones included, so the newest run is enough.
+    run = db.execute(select(Run.at, Run.logic).where(Run.workflow_id == workflow_id, Run.revision == revision)
+                     .order_by(Run.at.desc(), Run.id.desc()).limit(1)).first()
+    candidates = []
+    if run and (entry := next((item for item in run.logic if item["node_id"] == node_id), None)):
+        candidates.append((run.at, 0, entry))
+    if step:
+        candidates.append((step.at, 1, step.entry))
+    return max(candidates, key=lambda candidate: candidate[:2])[2] if candidates else None
+
+
+def usable(entry: dict, branch: str) -> bool:
+    if entry["skipped"]:
+        return False
+    if branch == "success":
+        return entry.get("summary", {}).get("status") == "ready"
+    return any(item["key"] == branch for item in entry["branches"])
+
+
+def step_input(db: Session, workflow: Workflow, parents: dict[str, tuple[str, str]], node_id: str) -> StepInput:
+    if node_id not in parents:
+        return Fresh()
+    parent_id, branch = parents[node_id]
+    entry = latest_entry(db, workflow.id, workflow.revision, parent_id)
+    if entry is not None and usable(entry, branch):
+        return Upstream(entry, branch)
+    above = step_input(db, workflow, parents, parent_id)
+    return above if isinstance(above, Missing) else Missing(parent_id)
+
+
+def path_outcomes(parents: dict[str, tuple[str, str]], node_id: str) -> dict[str, str]:
+    outcomes = {}
+    while node_id in parents:
+        parent_id, branch = parents[node_id]
+        outcomes[parent_id] = branch
+        node_id = parent_id
+    return outcomes
+
+
+@router.post("/workflows/{workflow_id}/steps/{node_id}/runs", status_code=201)
+def run_step(workflow_id: int, node_id: NodeId, request: RunRequest, user: str = Depends(get_current_user)):
+    return build_step(workflow_id, node_id, request.revision, user, now_utc())
+
+
+def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str, now: datetime):
+    with get_db() as db:
+        workflow = owned(db, user, workflow_id, write=True)
+        scope = db.get(WorkspaceWorkflow, workflow.id)
+        if workflow.revision != expected_revision:
+            raise HTTPException(409, "Workflow changed. Reload before running.")
+        definition = Definition.model_validate(workflow.definition)
+        source, window, keyword, _, children = graph_steps(definition)
+        by_id = {node.id: node for node in definition.nodes}
+        node = by_id.get(node_id)
+        if node is None:
+            raise HTTPException(404, "Node not found.")
+        if isinstance(node, Artifacts):
+            raise HTTPException(422, "Run the whole workflow to build files.")
+        verify_sources(db, user, definition, scope)
+        if isinstance(node, Action):
+            verify_action(db, user, definition, scope)
+        parents = {child.id: (parent_id, branch) for (parent_id, branch), child in children.items()
+                   if isinstance(by_id[parent_id], LOGIC_TYPES)}
+        found = step_input(db, workflow, parents, node.id)
+        if isinstance(found, Missing):
+            raise HTTPException(409, {"code": "upstream_required", "node_id": found.node_id})
+        revision, name = workflow.revision, workflow.name
+        start = now - timedelta(days=window.days)
+        entry = None
+        if not isinstance(node, LOGIC_TYPES):
+            filters = keyword if isinstance(node, Keywords) else None
+            count, ids = read_matches(db, source, start, now, filters)
+            room_count = len(set(db.scalars(select(HubLineMessage.thread_id).where(HubLineMessage.id.in_(ids)))))
+            entry = {"node_id": node.id, "kind": node.kind, "input_count": count, "room_count": room_count,
+                     "skipped": False, "branches": []}
+        elif isinstance(node, Action):
+            assert isinstance(found, Upstream)
+            entry = {"node_id": node.id, "kind": "action", "input_count": found.entry["input_count"], "skipped": False,
+                     "branches": [], "action": action_preview(found.entry["summary"], name)}
+        else:
+            if isinstance(found, Upstream):
+                ids = next(item["message_ids"] for item in found.entry["branches"] if item["key"] == found.branch)
+            else:
+                count, ids = read_matches(db, source, start, now, keyword)
+                if count > RESULT_LIMIT:
+                    raise HTTPException(422, "Logic supports up to 50 matched messages. Narrow the room, date range, or keywords.")
+            rooms, excerpts = load_rooms(db, source, ids, needs_excerpts(node))
+
+    if entry is None:
+        trace = asyncio.run(execute_logic(node, {}, rooms, excerpts, name, ignore_progress, path_outcomes(parents, node.id)))
+        entry = trace[0]
+    with get_db() as db:
+        current = owned(db, user, workflow_id, lock=True, write=True)
+        if current.revision != revision:
+            raise HTTPException(409, "Workflow changed while running. Run the latest revision.")
+        scope = db.get(WorkspaceWorkflow, current.id)
+        verify_sources(db, user, definition, scope)
+        if isinstance(node, Action):
+            verify_action(db, user, definition, scope)
+        db.add(StepRun(workflow_id=current.id, revision=revision, node_id=node.id, at=now, entry=entry))
+        visible = set(db.scalars(visible_messages(source.channel_id, source.thread_id).where(
+            HubLineMessage.id.in_(entry_message_ids(entry)),
+        )))
+        status, branches = completed_node(entry)
+        return {"node_id": node.id, "at": utc_string(now), "entry": visible_entry(entry, visible),
+                "progress": {"node_id": node.id, "status": status, "branches": branches}}
 
 
 @router.get("/workflows/{workflow_id}/runs")
