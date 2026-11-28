@@ -291,7 +291,7 @@ def graph_steps(definition: Definition):
         if not isinstance(node, LOGIC_TYPES) or node.id in visited:
             raise HTTPException(422, "Connect logic nodes after the time or keyword filter. Cycles are not supported.")
         if isinstance(node, Semantic) and not node.rule:
-            raise HTTPException(422, "Enter a condition for Semantic Rule.")
+            raise HTTPException(422, "Enter a question for Ask AI.")
         if isinstance(node, Condition) and node.conditions:
             for rule in node.conditions.rules:
                 if isinstance(rule, KeywordRule) and not rule.term:

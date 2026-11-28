@@ -118,7 +118,7 @@ function stepName(kind: StepKind, tr: Translate) {
     case "source": return tr("แหล่งบทสนทนา", "Channel source");
     case "window": return tr("ช่วงเวลา", "Time range");
     case "keyword": return tr("คำค้น", "Keyword");
-    case "semantic": return "Semantic Rule";
+    case "semantic": return tr("ถาม AI", "Ask AI");
     case "choice": return "Choice";
     case "condition": return "If/Else";
     case "summary": return "LLM Summary";
