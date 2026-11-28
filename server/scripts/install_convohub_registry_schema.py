@@ -9,6 +9,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from app.convohub_registry_line import RegistryBase
 
 UPGRADES = (
+    "ALTER TABLE convohub_registry_line_messages ADD COLUMN IF NOT EXISTS sender_provider_id VARCHAR(33)",
     "ALTER TABLE convohub_channels ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP WITHOUT TIME ZONE",
     "ALTER TABLE convohub_registry_line_accounts ALTER COLUMN bot_id DROP NOT NULL",
 )

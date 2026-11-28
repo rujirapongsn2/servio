@@ -69,6 +69,31 @@ test('renders source cards, image fallback, details and selected product action'
   await act(async () => renderer.unmount());
 });
 
+test('ConvoHub history parses and displays a carousel without a customer inquiry action', async () => {
+  const { parseConversation } = load('src/lib/convohub-inbox.ts', { './product-presentations': parsing });
+  const { ProductCarousel } = load('src/components/ProductCarousel.tsx', { '@/lib/api': { buildApiUrl: (value) => value } });
+  const asset = 'a'.repeat(64);
+  const carousel = { type: 'knowledge_product_carousel', version: 1, summary: 'โซฟาที่พบ', products: [
+    { id: 'a'.repeat(32), asset_id: asset, title: 'KLIPPAN', source_label: 'KLIPPAN.jpg', description: '',
+      image_url: `/api/knowledge-images/${asset}?token=example` },
+  ] };
+  const { messages } = parseConversation({ mode: 'OFFLINE', can_reply: false, operator: null, next_before: null,
+    messages: [{ id: 1, role: 'assistant', sender: 'Sale', text: 'โซฟาที่พบ', at: '2026-11-28', carousel }] });
+  let opened = false;
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(ProductCarousel, { presentation: messages[0].carousel }), {
+      createNodeMock: (node) => node.type === 'dialog' ? { showModal() { opened = true; } } : null,
+    });
+  });
+  assert.equal(renderer.root.findByType('img').props.alt, 'KLIPPAN');
+  const details = renderer.root.findAllByType('button').find((node) => node.props['aria-label'] === 'ดูรายละเอียด KLIPPAN');
+  await act(async () => details.props.onClick({ currentTarget: {} }));
+  assert.equal(opened, true);
+  assert.ok(renderer.root.findAllByType('button').every((node) => !node.props['aria-label']?.startsWith('สอบถาม')));
+  await act(async () => renderer.unmount());
+});
+
 test('WebSocket sidecars persist across snapshots, actions send IDs only and reset clears state', async () => {
   const original = globalThis.WebSocket;
   const sockets = [];

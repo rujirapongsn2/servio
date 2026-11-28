@@ -2,20 +2,47 @@ import { isRow } from "@/lib/convohub-inbox";
 
 export type StepKind = "manual" | "source" | "window" | "keyword" | "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts";
 type StepBase = { id: string; x: number; y: number };
+export type ChoiceOption = { key: string; label: string; criterion: string };
+export type ChoiceDecision = {
+  options: ChoiceOption[];
+  instructions: string;
+  min_confidence: number | null;
+  min_probability: number | null;
+  min_margin: number | null;
+};
+export type ConditionRule =
+  | { kind: "count"; minimum: number }
+  | { kind: "keyword"; term: string; match: "contains" | "not_contains" }
+  | { kind: "branch"; node_id: string | null; branch: string | null };
+export type ConditionGroup = { operator: "all" | "any"; rules: ConditionRule[] };
 export type Step = StepBase & (
   | { kind: "manual" }
   | { kind: "source"; channel_id: number | null; thread_id: number | null }
   | { kind: "window"; days: 1 | 7 }
   | { kind: "keyword"; words: string[]; match: "any" | "all" }
   | { kind: "semantic"; rule: string }
-  | { kind: "choice" }
-  | { kind: "condition"; minimum: number }
+  | { kind: "choice"; decision: ChoiceDecision | null }
+  | { kind: "condition"; minimum: number; conditions: ConditionGroup | null }
   | { kind: "summary"; language: "th" | "en"; focus: string }
   | { kind: "action"; integration_id: number | null; integration_version: string }
   | { kind: "artifacts"; formats: ArtifactFormat[] }
 );
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
-export type Workflow = { id: number; name: string; revision: number; definition: Definition };
+export type WorkflowScope = { workspaceId: number; channelId: number };
+export type Workflow = { id: number; name: string; revision: number; definition: Definition; scope?: WorkflowScope };
+export type RunNodeStatus = "running" | "succeeded" | "skipped" | "failed" | "partial" | "preview";
+export type RunNodeProgress = { id: string; status: RunNodeStatus; branches: string[] };
+
+export function parseNodeProgress(value: unknown): RunNodeProgress {
+  if (!isRow(value) || typeof value.node_id !== "string" || !Array.isArray(value.branches)
+    || !value.branches.every((branch: unknown): branch is string => typeof branch === "string")) {
+    throw new Error("Invalid execution status");
+  }
+  const status = value.status;
+  if (status !== "running" && status !== "succeeded" && status !== "skipped"
+    && status !== "failed" && status !== "partial" && status !== "preview") throw new Error("Invalid execution status");
+  return { id: value.node_id, status, branches: value.branches };
+}
 
 export const artifactFormats = ["md", "docx", "pdf", "html", "xlsx"] as const;
 export type ArtifactFormat = typeof artifactFormats[number];
@@ -53,6 +80,60 @@ export function id(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+function parseThreshold(value: unknown) {
+  if (value == null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) throw new Error("Invalid Choice threshold");
+  return value;
+}
+
+function parseChoiceDecision(value: unknown): ChoiceDecision | null {
+  if (value == null) return null;
+  if (!isRow(value) || !Array.isArray(value.options) || typeof value.instructions !== "string") {
+    throw new Error("Invalid Choice settings");
+  }
+  const options = value.options.map((option: unknown) => {
+    if (!isRow(option) || typeof option.key !== "string" || typeof option.label !== "string" || typeof option.criterion !== "string") {
+      throw new Error("Invalid Choice option");
+    }
+    return { key: option.key, label: option.label, criterion: option.criterion };
+  });
+  return {
+    options, instructions: value.instructions,
+    min_confidence: parseThreshold(value.min_confidence),
+    min_probability: parseThreshold(value.min_probability), min_margin: parseThreshold(value.min_margin),
+  };
+}
+
+function parseConditionRule(value: unknown): ConditionRule {
+  if (isRow(value)) {
+    if (value.kind === "count" && id(value.minimum) && value.minimum <= 50) return { kind: "count", minimum: value.minimum };
+    if (value.kind === "keyword" && typeof value.term === "string" && (value.match === "contains" || value.match === "not_contains")) {
+      return { kind: "keyword", term: value.term, match: value.match };
+    }
+    if (value.kind === "branch" && (value.node_id === null || typeof value.node_id === "string") &&
+        (value.branch === null || typeof value.branch === "string")) {
+      return { kind: "branch", node_id: value.node_id, branch: value.branch };
+    }
+  }
+  throw new Error("Invalid If/Else condition");
+}
+
+function parseConditionGroup(value: unknown): ConditionGroup | null {
+  if (value == null) return null;
+  if (!isRow(value) || (value.operator !== "all" && value.operator !== "any") ||
+      !Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > 8) {
+    throw new Error("Invalid If/Else conditions");
+  }
+  return { operator: value.operator, rules: value.rules.map(parseConditionRule) };
+}
+export function parseChoiceDefaults(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid Choice defaults");
+  return value.map((option: unknown) => {
+    if (!isRow(option) || typeof option.key !== "string" || typeof option.criterion !== "string") throw new Error("Invalid Choice default");
+    return { key: option.key, criterion: option.criterion };
+  });
+}
+
 function parseStep(value: unknown): Step {
   if (!isRow(value) || typeof value.id !== "string" || typeof value.x !== "number" || typeof value.y !== "number") {
     throw new Error("Invalid workflow node");
@@ -60,8 +141,8 @@ function parseStep(value: unknown): Step {
   const { id: key, x, y, kind } = value;
   const base = { id: key, x, y };
   switch (kind) {
-    case "manual":
-    case "choice": return { ...base, kind };
+    case "manual": return { ...base, kind };
+    case "choice": return { ...base, kind, decision: parseChoiceDecision(value.decision) };
     case "semantic":
       if (typeof value.rule === "string") return { ...base, kind, rule: value.rule };
       break;
@@ -79,7 +160,7 @@ function parseStep(value: unknown): Step {
       }
       break;
     case "condition":
-      if (id(value.minimum)) return { ...base, kind, minimum: value.minimum };
+      if (id(value.minimum)) return { ...base, kind, minimum: value.minimum, conditions: parseConditionGroup(value.conditions) };
       break;
     case "source":
       if ((value.channel_id === null || id(value.channel_id)) && (value.thread_id === null || id(value.thread_id))) {
@@ -104,7 +185,12 @@ export function parseWorkflow(value: unknown): Workflow {
     if (!isRow(edge) || typeof edge.source !== "string" || typeof edge.target !== "string") throw new Error("Invalid connection");
     return { source: edge.source, target: edge.target, branch: typeof edge.branch === "string" ? edge.branch : null };
   });
-  return { id: value.id, name: value.name, revision: value.revision, definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges } };
+  const scoped = value.workspace_id !== undefined || value.channel_id !== undefined;
+  if (scoped && (!id(value.workspace_id) || !id(value.channel_id))) throw new Error("Invalid workflow scope");
+  const scope = id(value.workspace_id) && id(value.channel_id)
+    ? { workspaceId: value.workspace_id, channelId: value.channel_id } : undefined;
+  return { id: value.id, name: value.name, revision: value.revision,
+    definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges }, ...(scope && { scope }) };
 }
 
 export function parseChannels(value: unknown) {
@@ -112,6 +198,25 @@ export function parseChannels(value: unknown) {
   return value.map((row: unknown) => {
     if (!isRow(row) || !id(row.id) || typeof row.name !== "string") throw new Error("Invalid source");
     return { id: row.id, name: row.name };
+  });
+}
+
+export function parseScopes(value: unknown) {
+  if (!isRow(value) || typeof value.personal !== "boolean" || !Array.isArray(value.workspaces)) {
+    throw new Error("Invalid workflow scopes");
+  }
+  const workspaces = value.workspaces.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.name !== "string") throw new Error("Invalid workspace");
+    return { id: row.id, name: row.name, canManageDestinations: row.can_manage_destinations === true };
+  });
+  return { personal: value.personal, workspaces };
+}
+
+export function parseRecentRuns(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid run list");
+  return value.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || !id(row.revision) || typeof row.at !== "string") throw new Error("Invalid run");
+    return { id: row.id, revision: row.revision, at: row.at };
   });
 }
 
@@ -140,7 +245,9 @@ export function parseRun(value: unknown) {
     return { id: row.id, text: row.text, at: row.at, room: row.room, kind: row.kind, href: row.href };
   });
   const logic = Array.isArray(value.logic) ? value.logic.map(parseLogic) : [];
-  return { logic, id: value.id, revision: value.revision, count: value.matched_count, at: value.at, startAt: value.start_at, channel: value.channel, messages };
+  const progress = Array.isArray(value.node_progress) ? value.node_progress.map(parseNodeProgress) : [];
+  return { logic, progress, id: value.id, revision: value.revision, count: value.matched_count,
+    at: value.at, startAt: value.start_at, channel: value.channel, messages };
 }
 
 type SummaryStatus = "ready" | "no_evidence" | "unavailable" | "invalid_response" | "source_unavailable";
@@ -195,17 +302,33 @@ function parseLogic(value: unknown) {
     if (!isRow(branch) || typeof branch.key !== "string" || typeof branch.selected !== "boolean"
       || typeof branch.room_count !== "number" || !Array.isArray(branch.message_ids)
       || !branch.message_ids.every(id)) throw new Error("Invalid branch result");
-    return { key: branch.key, selected: branch.selected, rooms: branch.room_count, ids: branch.message_ids };
+    return { key: branch.key, label: typeof branch.label === "string" ? branch.label : null,
+      selected: branch.selected, rooms: branch.room_count, ids: branch.message_ids };
   });
   const kind: Extract<StepKind, "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
-  return { id: value.node_id, kind, skipped: value.skipped, branches, summary: value.summary == null ? null : parseSummary(value.summary),
+  return { id: value.node_id, kind, skipped: value.skipped, branches, conditionGroup: value.condition_group === true,
+    summary: value.summary == null ? null : parseSummary(value.summary),
     action: value.action == null ? null : parseAction(value.action),
     artifacts: value.artifacts == null ? null : parseArtifacts(value.artifacts) };
 }
 
 export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "summary", "action", "artifacts"];
+export const maxWorkflowNodes = 30;
+const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "summary"]);
 
-export const outputs: Partial<Record<StepKind, string[]>> = {
+export function canAddStep(nodes: Step[], kind: StepKind) {
+  return nodes.length < maxWorkflowNodes && (repeatableKinds.has(kind) || !nodes.some(node => node.kind === kind));
+}
+
+export function stepNumber({ id, kind }: Pick<Step, "id" | "kind">) {
+  const prefix = `${kind}-`;
+  if (!id.startsWith(prefix)) return 1;
+  const suffix = id.slice(prefix.length);
+  const number = Number(suffix);
+  return /^\d{1,9}$/.test(suffix) && number >= 2 ? number : 1;
+}
+
+const outputs: Partial<Record<StepKind, string[]>> = {
   semantic: ["match", "no_match", "uncertain", "error"],
   choice: ["complaint", "product_info", "product_usage", "other", "uncertain", "error"],
   condition: ["true", "false"],
@@ -216,10 +339,47 @@ export const outputs: Partial<Record<StepKind, string[]>> = {
 
 type Translate = (thai: string, english: string) => string;
 
+export function nodeOutputs(step: Step) {
+  if (step.kind === "choice" && step.decision) {
+    return [...step.decision.options.map(option => option.key), "uncertain", "error"];
+  }
+  return outputs[step.kind];
+}
+
+export function nodeBranchName(step: Step, key: string, tr: Translate) {
+  if (step.kind === "condition" && conditionMinimum(step) === null) return conditionOutcomeName(key, tr);
+  return (step.kind === "choice" && step.decision?.options.find(option => option.key === key)?.label) || branchName(key, tr);
+}
+
+export function conditionMinimum(step: Extract<Step, { kind: "condition" }>) {
+  if (!step.conditions) return step.minimum;
+  const { rules } = step.conditions;
+  return rules.length === 1 && rules[0].kind === "count" ? rules[0].minimum : null;
+}
+
+export function conditionOutcomeName(key: string, tr: Translate) {
+  return key === "true" ? tr("ผ่านเงื่อนไข", "Conditions met") : tr("ไม่ผ่านเงื่อนไข", "Conditions not met");
+}
+
+export function upstreamBranchNodes(definition: Definition, nodeId: string) {
+  const byId = new Map(definition.nodes.map(node => [node.id, node]));
+  const incoming = new Map(definition.edges.map(edge => [edge.target, edge.source]));
+  const seen = new Set([nodeId]);
+  const sources: Step[] = [];
+  let id = incoming.get(nodeId);
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const node = byId.get(id);
+    if (node?.kind === "choice" || node?.kind === "semantic" || node?.kind === "condition") sources.push(node);
+    id = incoming.get(id);
+  }
+  return sources;
+}
+
 export function branchName(key: string, tr: Translate) {
   switch (key) {
     case "artifacts": return tr("เก็บไฟล์", "Save files");
-    case "success": return tr("สรุปสำเร็จ", "Summary ready");
+    case "success": return tr("ส่งรายงาน", "Send report");
     case "match": return tr("ตรงเงื่อนไข", "Match");
     case "no_match": return tr("ไม่ตรงเงื่อนไข", "No match");
     case "uncertain": return tr("ยังตัดสินไม่ได้", "Uncertain");
@@ -228,22 +388,30 @@ export function branchName(key: string, tr: Translate) {
     case "product_info": return tr("ขอข้อมูลสินค้า", "Product information");
     case "product_usage": return tr("ถามวิธีใช้สินค้า", "Product usage");
     case "other": return tr("เรื่องอื่น", "Other");
-    case "true": return tr("จริง", "True");
-    case "false": return tr("เท็จ", "False");
+    case "true": return tr("ถึงจำนวนขั้นต่ำ", "Meets minimum");
+    case "false": return tr("ต่ำกว่าจำนวนขั้นต่ำ", "Below minimum");
     default: return key;
   }
 }
 
-export function newStep(kind: StepKind): Step {
-  const base = { id: kind, x: order.indexOf(kind) * 205, y: 50 };
+export function newStep(kind: StepKind, nodes: Step[] = []): Step {
+  const peers = nodes.filter(node => node.kind === kind);
+  const number = peers.length ? Math.max(...peers.map(stepNumber)) + 1 : 1;
+  const ids = new Set(nodes.map(node => node.id));
+  let next = number;
+  while (ids.has(next === 1 ? kind : `${kind}-${next}`)) next++;
+  const x = order.indexOf(kind) * 205;
+  let y = 50;
+  while (nodes.some(node => Math.abs(node.x - x) < 190 && Math.abs(node.y - y) < 300)) y += 320;
+  const base = { id: next === 1 ? kind : `${kind}-${next}`, x, y };
   switch (kind) {
     case "manual": return { ...base, kind };
     case "source": return { ...base, kind, channel_id: null, thread_id: null };
     case "window": return { ...base, kind, days: 1 };
     case "keyword": return { ...base, kind, words: [], match: "any" };
     case "semantic": return { ...base, kind, rule: "" };
-    case "choice": return { ...base, kind };
-    case "condition": return { ...base, kind, minimum: 1 };
+    case "choice": return { ...base, kind, decision: null };
+    case "condition": return { ...base, kind, minimum: 1, conditions: null };
     case "summary": return { ...base, kind, language: "th", focus: "" };
     case "action": return { ...base, kind, integration_id: null, integration_version: "" };
     case "artifacts": return { ...base, kind, formats: ["md"] };
@@ -253,7 +421,7 @@ export function newStep(kind: StepKind): Step {
 export function initialDefinition(): Definition {
   return {
     version: 1,
-    nodes: order.slice(0, 3).map(newStep),
+    nodes: order.slice(0, 3).map(kind => newStep(kind)),
     edges: [{ source: "manual", target: "source", branch: null }, { source: "source", target: "window", branch: null }],
   };
 }

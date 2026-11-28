@@ -5,13 +5,37 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import ForeignKey, String, or_, select
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.custom_api import _bind, api_result, validate_custom_api_config
 from app.database import get_accessible_team_ids
-from app.orm_models import TeamToolAssignment, Tool
+from app.orm_models import Base, TeamToolAssignment, Tool
 
 ARGUMENTS = frozenset({"report", "message_count", "workflow_name"})
+
+
+class WorkspaceDestination(Base):
+    __tablename__ = "convoflow_workspace_destinations"
+
+    workspace_id: Mapped[int] = mapped_column(primary_key=True)
+    channel_id: Mapped[int] = mapped_column(primary_key=True)
+    tool_id: Mapped[int] = mapped_column(ForeignKey("tools.id", ondelete="CASCADE"), primary_key=True)
+    tool_version: Mapped[str] = mapped_column(String(32))
+
+
+def workspace_integrations(workspace_id: int, channel_id: int):
+    return select(Tool, WorkspaceDestination.tool_version).join(
+        WorkspaceDestination, WorkspaceDestination.tool_id == Tool.id,
+    ).where(WorkspaceDestination.workspace_id == workspace_id, WorkspaceDestination.channel_id == channel_id)
+
+
+def workspace_integration(db, workspace_id: int, channel_id: int, tool_id: int, expected: str) -> Tool:
+    row = db.execute(workspace_integrations(workspace_id, channel_id)
+                     .where(Tool.id == tool_id).with_for_update(of=Tool)).one_or_none()
+    if row is None or row.tool_version != expected or version(row.Tool) != expected or not eligible(row.Tool):
+        raise HTTPException(409, "Workspace report destination is unavailable or changed.")
+    return row.Tool
 
 
 def version(tool: Tool) -> str:

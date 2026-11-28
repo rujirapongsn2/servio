@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.intent_contract import (
-    DECISION_MAX_CONTEXT_BYTES,
+    DECISION_MAX_CONTEXT_BYTES, WorkflowChoiceSettings,
     valid_decision_result, workflow_question,
 )
 
@@ -113,11 +113,13 @@ def _accepted(body: bytes, config: _Config, *, topic: bool, workflow: tuple | No
 async def _classify(
     context: str, config: _Config, *, topic: bool,
     transport: httpx.AsyncBaseTransport | None,
-    workflow: tuple | None = None, rule: str | None = None,
+    workflow: tuple | None = None, rule: str | None = None, choice: WorkflowChoiceSettings | None = None,
 ) -> str | None:
     payload = {"schema_version": 1, "context": context}
     if workflow is not None:
         payload["rule"] = rule
+    if choice is not None:
+        payload["choice"] = choice.model_dump(exclude_none=True, exclude={"min_confidence", "min_probability", "min_margin"})
     try:
         async with asyncio.timeout(config.timeout):
             async with httpx.AsyncClient(
@@ -165,10 +167,20 @@ async def classify_conversation_topic(
 
 
 async def classify_workflow_context(
-    context: str, rule: str | None = None, *, transport: httpx.AsyncBaseTransport | None = None,
+    context: str, rule: str | None = None, *, choice: WorkflowChoiceSettings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> str | None:
     config = _config("/v1/workflow-logic")
     if config is None:
         raise DecisionUnavailable("Decision Maker configuration unavailable")
+    if choice is not None:
+        if rule is not None:
+            raise DecisionUnavailable("A workflow decision uses either a rule or choices")
+        config = replace(
+            config,
+            confidence=config.confidence if choice.min_confidence is None else choice.min_confidence,
+            probability=config.probability if choice.min_probability is None else choice.min_probability,
+            margin=config.margin if choice.min_margin is None else choice.min_margin,
+        )
     return await _classify(context, config, topic=False, transport=transport,
-                           workflow=workflow_question(rule), rule=rule)
+                           workflow=workflow_question(rule, choice), rule=rule, choice=choice)

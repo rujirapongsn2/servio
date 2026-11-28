@@ -1,11 +1,14 @@
 "use client";
 
 import { useEffect, useState, useRef, useMemo } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { getApiBaseUrl, getWebsocketBaseUrl } from "@/lib/api";
 import { useTeam } from "@/lib/team-context";
+import { useAdminLocale } from "@/lib/admin-locale";
+import { useLiveSessionAccess } from "@/lib/use-live-session-access";
 import ReactMarkdown from "react-markdown";
 
 function formatTimeAgo(timestamp: number) {
@@ -60,6 +63,20 @@ interface Session {
 }
 
 export default function MonitorPage() {
+    const allowed = useLiveSessionAccess();
+    const router = useRouter();
+    const { copy } = useAdminLocale();
+    useEffect(() => {
+        if (allowed === false) router.replace("/admin/convohub");
+    }, [allowed, router]);
+    if (!allowed) return null;
+    return <div className="space-y-4">
+        <h1 className="text-2xl font-semibold">{copy.liveSessions}</h1>
+        <LiveSessions />
+    </div>;
+}
+
+function LiveSessions() {
     const { selectedTeamId, selectedTeam, loading: teamsLoading } = useTeam();
     const [sessions, setSessions] = useState<Session[]>([]);
     const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);

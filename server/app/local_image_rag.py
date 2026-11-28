@@ -198,10 +198,10 @@ def try_index_bundle(bundle_id, *, on_progress: Callable[[int, int, str | None],
         return {"status": "failed", "images": 0}
 
 
-def _grant(bundle_id, concept_id, asset_id, source_hash, team_id):
+def _grant(bundle_id, concept_id, asset_id, source_hash, team_id, *, expires_at=None):
     from app.auth import SECRET_KEY, ALGORITHM
     return jwt.encode({"purpose": "knowledge-image", "bundle": bundle_id, "concept": concept_id, "asset": asset_id,
-                       "source": source_hash, "team": team_id, "exp": int(time.time()) + 900}, SECRET_KEY, algorithm=ALGORITHM)
+                       "source": source_hash, "team": team_id, "exp": expires_at or int(time.time()) + 900}, SECRET_KEY, algorithm=ALGORITHM)
 
 
 def _resolve_asset(claims):

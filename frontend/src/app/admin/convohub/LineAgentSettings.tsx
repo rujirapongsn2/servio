@@ -15,10 +15,15 @@ function parseBinding(value: unknown) {
     if (!isRow(team) || typeof team.id !== "number" || typeof team.name !== "string") throw new Error("Invalid team");
     return { id: team.id, name: team.name };
   });
-  return { ready: value.ready, restricted: value.restricted, team: value.team_id, teams };
+  return { ready: value.ready, restricted: value.restricted, team: value.team_id, teams,
+    retainedName: typeof value.retained_team_name === "string" ? value.retained_team_name : null };
 }
 
-export function LineAgentSettings({ channelId }: { channelId: number }) {
+function selectedTeam(binding: ReturnType<typeof parseBinding>) {
+  return binding.retainedName ? "retained" : binding.restricted ? "restricted" : String(binding.team ?? "");
+}
+
+export function LineAgentSettings({ channelId, workspaceManaged }: { channelId: number; workspaceManaged: boolean }) {
   const { locale } = useAdminLocale();
   const thai = locale === "th";
   const path = `/convohub/registry/${channelId}/line/agent`;
@@ -33,13 +38,13 @@ export function LineAgentSettings({ channelId }: { channelId: number }) {
       if (controller.signal.aborted) return;
       const next = parseBinding(value);
       setBinding(next);
-      setSelected(next.restricted ? "restricted" : String(next.team ?? ""));
+      setSelected(selectedTeam(next));
     }).catch(() => { if (!controller.signal.aborted) setStatus("error"); });
     return () => controller.abort();
   }, [path]);
 
   async function save() {
-    if (busy || selected === "restricted") return;
+    if (busy || !binding || selected === selectedTeam(binding)) return;
     setBusy(true);
     setStatus(null);
     try {
@@ -47,6 +52,7 @@ export function LineAgentSettings({ channelId }: { channelId: number }) {
         method: "PUT", body: JSON.stringify({ team_id: selected ? Number(selected) : null }),
       }));
       setBinding(next);
+      setSelected(selectedTeam(next));
       setStatus("saved");
     } catch {
       setStatus("error");
@@ -55,19 +61,20 @@ export function LineAgentSettings({ channelId }: { channelId: number }) {
     }
   }
 
-  const unchanged = binding && selected === (binding.restricted ? "restricted" : String(binding.team ?? ""));
+  const unchanged = binding && selected === selectedTeam(binding);
   return <div className="space-y-2">
     {binding && <form className="space-y-2" onSubmit={event => { event.preventDefault(); void save(); }}>
       <div className="flex flex-wrap items-end gap-2">
         <label className="min-w-0 flex-1 text-sm">Team Agent
           <select className="mt-1 block w-full rounded-lg border border-control bg-surface px-3 py-2 text-sm text-fg"
             disabled={!binding.ready || busy} value={selected} onChange={event => setSelected(event.target.value)}>
-            {binding.restricted && <option value="restricted" disabled>{thai ? "ทีมที่คุณไม่มีสิทธิ์ตั้งค่า" : "Restricted team"}</option>}
+            {binding.restricted && <option value="restricted" disabled>{workspaceManaged ? (thai ? "ทีมเดิมใช้งานไม่ได้" : "Previous team unavailable") : (thai ? "ทีมที่คุณไม่มีสิทธิ์ตั้งค่า" : "Restricted team")}</option>}
+            {binding.retainedName && <option value="retained">{binding.retainedName} · {thai ? "ทีมเดิม" : "Existing team"}</option>}
             <option value="">{thai ? "เจ้าหน้าที่ตอบเท่านั้น" : "Human replies only"}</option>
             {binding.teams.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}
           </select>
         </label>
-        <Button type="submit" variant="outline" disabled={!binding.ready || busy || !!unchanged || selected === "restricted"}>
+        <Button type="submit" variant="outline" data-viewer-action-bypass={workspaceManaged} disabled={!binding.ready || busy || !!unchanged || selected === "restricted"}>
           {thai ? "บันทึกทีม" : "Save team"}
         </Button>
       </div>

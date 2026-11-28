@@ -15,8 +15,11 @@ from sqlalchemy.pool import StaticPool
 
 from app import convohub_inbox as inbox
 from app import database
+from app.analytics_service import AnalyticsService
 from app.auth import get_current_user
 from app.convohub_media import image_preview
+from app.convohub_products import snapshot_carousel
+from app.knowledge_image_search import KnowledgeCardRef
 from app.orm_models import ApiKey, ChannelConfig, Conversation, ConversationMessage, TeamAgent
 from app.session_manager import SessionInfo, SessionManager
 
@@ -119,6 +122,48 @@ def test_preview_rejects_non_image_data():
     assert image_preview("data:image/png;base64,PHN2Zz4=") is None
 
 
+def test_offline_history_restores_the_cards_sent_to_web_chat(workspace, monkeypatch):
+    client, app, manager, _ = workspace
+    del manager.sessions["live-10"]
+    cards = [
+        {"id": digit * 32, "asset_id": digit * 64, "title": title,
+         "description": "", "source_label": f"{title}.png", "image_url": "expired"}
+        for digit, title in (("a", "KLIPPAN"), ("b", "HYLTARP"))
+    ]
+    shown = {"type": "knowledge_product_carousel", "version": 1, "summary": "Two sofas", "products": cards}
+    refs = {card["id"]: KnowledgeCardRef(1, card["title"], "c" * 64, card["asset_id"]) for card in cards}
+    snapshot = snapshot_carousel(shown, refs)
+    assert snapshot is not None and "image_url" not in snapshot["products"][0]["product"]
+    with inbox.get_db() as db:
+        db.add(ConversationMessage(conversation_id=10, role="assistant", content="Old reply [[carousel]]",
+                                   timestamp=datetime(2026, 11, 25, 13)))
+        db.commit()
+
+    @contextmanager
+    def write_db():
+        with inbox.get_db() as db:
+            yield db
+            db.commit()
+
+    monkeypatch.setattr(database, "get_db", write_db)
+    analytics = AnalyticsService()
+    analytics.conversation_id = 10
+    analytics.track_message(role="assistant", content="Two sofas", agent_name="Sale", product_carousel=snapshot)
+
+    response = client.get(CHAT)
+    old, new = response.json()["messages"][-2:]
+    assert old["text"] == "Old reply" and old["carousel"] is None
+    assert new["text"] == "Two sofas"
+    restored = new["carousel"]["products"]
+    assert [item["id"] for item in restored] == [card["id"] for card in cards]
+    assert all(item["image_url"].startswith(f'/api/knowledge-images/{item["asset_id"]}?token=') for item in restored)
+    assert "convohub_carousel" not in response.text
+    assert database.get_conversation_messages(10)[-1]["tool_calls"] is None
+    assert "[[carousel]]" not in client.get(QUEUE).json()["items"][0]["last_message"]
+    app.dependency_overrides[get_current_user] = lambda: "outsider"
+    assert client.get(CHAT).status_code == 403
+
+
 def test_channels_and_history_are_scoped_and_do_not_expose_keys_or_tool_outputs(workspace):
     client, _, manager, _ = workspace
     response = client.get(CHANNELS)
@@ -140,6 +185,24 @@ def test_channels_and_history_are_scoped_and_do_not_expose_keys_or_tool_outputs(
     assert chat["mode"] == "OFFLINE"
     assert not chat["can_reply"]
     assert [message["text"] for message in chat["messages"]] == ["Hello 10"]
+
+
+def test_connected_web_queue_uses_live_session_identity_and_leaves_history_intact(workspace):
+    client, _, manager, helper = workspace
+    manager.sessions["live-11"] = SessionInfo(
+        session_id="live-11", start_time=0, last_message_time=0,
+        team_agent_id=1, api_key_id=11, channel_type="web_widget",
+    )
+    assert [row["id"] for row in client.get(QUEUE, params={"active_only": True}).json()["items"]] == [10]
+    other_queue = CHANNELS + "/11/conversations"
+    assert client.get(other_queue, params={"active_only": True}).json() == {"items": [], "next_before": None}
+    manager.active_helpers["live-11"] = helper
+    assert [row["id"] for row in client.get(other_queue, params={"active_only": True}).json()["items"]] == [11]
+    del manager.active_helpers["live-10"]
+    assert client.get(QUEUE, params={"active_only": True}).json() == {"items": [], "next_before": None}
+    assert client.get(QUEUE).json()["items"][0]["mode"] == "OFFLINE"
+    assert client.get("/team-agents/2/convohub/channels/20/conversations",
+                      params={"active_only": True}).status_code == 403
 
 
 def test_takeover_and_reply_use_the_live_session_with_single_operator(workspace):

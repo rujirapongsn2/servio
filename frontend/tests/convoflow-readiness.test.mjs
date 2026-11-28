@@ -3,10 +3,15 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 
+const modelSource = readFileSync(new URL("../src/app/admin/convoflow/model.ts", import.meta.url), "utf8");
+const model = {};
+new Function("exports", "require", ts.transpileModule(modelSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText)(
+  model, () => ({ isRow: value => typeof value === "object" && value !== null }),
+);
 const source = readFileSync(new URL("../src/app/admin/convoflow/readiness.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2017 } });
 const exported = {};
-new Function("exports", outputText)(exported);
+new Function("exports", "require", outputText)(exported, () => model);
 const { workflowIssues } = exported;
 
 const step = (kind, settings = {}) => ({ id: kind, kind, x: 0, y: 0, ...settings });
@@ -15,6 +20,41 @@ const valid = () => ({
   version: 1,
   nodes: [step("manual"), step("source", { channel_id: 2, thread_id: null }), step("window", { days: 1 })],
   edges: [edge("manual", "source"), edge("source", "window")],
+});
+
+test("repeatable nodes get distinct IDs, positions and settings", () => {
+  const flow = valid();
+  const first = model.newStep("condition", flow.nodes);
+  first.minimum = 8;
+  flow.nodes.push(first);
+  assert.equal(model.canAddStep(flow.nodes, "condition"), true);
+  assert.equal(model.canAddStep(flow.nodes, "window"), false);
+  const second = model.newStep("condition", flow.nodes);
+  assert.equal(second.id, "condition-2");
+  assert.equal(second.minimum, 1);
+  assert.notEqual(second.y, first.y);
+  flow.nodes.push(second);
+  flow.edges.push(edge("window", first.id), edge(first.id, second.id, "true"));
+  assert.deepEqual(workflowIssues(flow), []);
+});
+
+test("If/Else validates keywords and branch references against its upstream path", () => {
+  const flow = valid();
+  const before = model.newStep("condition", flow.nodes);
+  flow.nodes.push(before);
+  const after = model.newStep("condition", flow.nodes);
+  after.conditions = { operator: "any", rules: [
+    { kind: "keyword", term: "  ", match: "contains" },
+    { kind: "branch", node_id: before.id, branch: "missing" },
+  ] };
+  flow.nodes.push(after);
+  flow.edges.push(edge("window", before.id), edge(before.id, after.id, "true"));
+  assert.deepEqual(workflowIssues(flow).map(issue => issue.code), ["condition_keyword", "condition_branch"]);
+  after.conditions.rules[0].term = "delivery";
+  after.conditions.rules[1].branch = "true";
+  assert.deepEqual(workflowIssues(flow), []);
+  flow.edges.pop();
+  assert.deepEqual(workflowIssues(flow).map(issue => issue.code), ["connect", "condition_branch"]);
 });
 
 test("empty keyword filtering permits a connected workflow", () => {
@@ -39,4 +79,20 @@ test("a connected export still needs at least one file format", () => {
   flow.nodes.push(step("summary"), step("artifacts", { formats: [] }));
   flow.edges.push(edge("window", "summary"), edge("summary", "artifacts", "artifacts"));
   assert.deepEqual(workflowIssues(flow), [{ code: "formats", kind: "artifacts", nodeId: "artifacts" }]);
+});
+
+test("Choice validates editable branch names and threshold ranges", () => {
+  const flow = valid();
+  flow.nodes.push(step("choice", { decision: {
+    options: [{ key: "shipping", label: "Shipping" }, { key: "returns", label: " shipping " }],
+    min_confidence: 1.2, min_probability: null, min_margin: 0,
+  } }));
+  flow.edges.push(edge("window", "choice"));
+  assert.deepEqual(workflowIssues(flow), [
+    { code: "choice_names", kind: "choice", nodeId: "choice" },
+    { code: "choice_thresholds", kind: "choice", nodeId: "choice" },
+  ]);
+  flow.nodes.at(-1).decision.options[1].label = "Returns";
+  flow.nodes.at(-1).decision.min_confidence = .8;
+  assert.deepEqual(workflowIssues(flow), []);
 });

@@ -173,6 +173,7 @@ class WebsocketHelper:
 
     def reset_presentations(self):
         self.presentations.clear()
+        self._last_carousel_message_id = None
         self._knowledge_calls.clear()
         self._knowledge_image_refs.clear()
         self.image_search_session.reset()
@@ -262,7 +263,8 @@ class WebsocketHelper:
             summary = presentation.summary if result.status == "matched" else content
             await self.track_chat_user(user_input, agent_name=self.latest_agent.name,
                 image_data_url=f"data:{request.image.mime};base64,{request.image.base64}" if not surface_id else None)
-            self.analytics.track_message(role="assistant", content=summary, agent_name=self.latest_agent.name)
+            self.analytics.track_message(role="assistant", content=summary, agent_name=self.latest_agent.name,
+                **self._carousel_analytics(message_id))
             await session_manager.update_session(self.session_id, {"content": user_input}, is_user=True)
             await session_manager.update_session(self.session_id, {"content": summary}, is_user=False)
             if generation != self.image_search_session.generation:
@@ -303,6 +305,7 @@ class WebsocketHelper:
         self.analytics.track_message(role="user", content=display_text(user_input), agent_name=agent_name, **options)
 
     async def show_user_input(self, user_input: str, *, image_data_url=None):
+        self._last_carousel_message_id = None
         self.history.append(
             {
                 "type": "message",
@@ -408,6 +411,17 @@ class WebsocketHelper:
         self._last_carousel_message_id = message_id
         item["id"] = message_id
 
+    def _carousel_analytics(self, message_id):
+        if not self.persist_chat_previews or not message_id:
+            return {}
+        presentation = self.presentations.get(message_id)
+        entry = self.image_search_session.refs.get(message_id)
+        if presentation is None or entry is None:
+            return {}
+        from app.convohub_products import snapshot_carousel
+        carousel = snapshot_carousel(presentation, entry[1])
+        return {"product_carousel": carousel} if carousel else {}
+
     @staticmethod
     def _marker_summary(item):
         content = item.get("content")
@@ -510,11 +524,13 @@ class WebsocketHelper:
             )
         else:
             # Track agent response in analytics before clearing partial_response
-            if self.partial_response:
+            carousel = self._carousel_analytics(self._last_carousel_message_id)
+            if self.partial_response or carousel:
                 self.analytics.track_message(
                     role="assistant",
-                    content=self.partial_response,
-                    agent_name=self.latest_agent.name
+                    content=self.partial_response.replace(MARKER, "").rstrip(),
+                    agent_name=self.latest_agent.name,
+                    **carousel
                 )
 
             self.partial_response = ""

@@ -34,6 +34,7 @@ class Schedule(Base):
     __tablename__ = "convoflow_schedules"
 
     workflow_id: Mapped[int] = mapped_column(ForeignKey("convoflow_workflows.id", ondelete="CASCADE"), primary_key=True)
+    run_as_id: Mapped[int | None] = mapped_column(ForeignKey("admins.id", ondelete="SET NULL"))
     revision: Mapped[int]
     generation: Mapped[str] = mapped_column(String(32))
     enabled: Mapped[bool]

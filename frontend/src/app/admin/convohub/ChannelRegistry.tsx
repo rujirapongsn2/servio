@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -20,7 +21,7 @@ function parseSource(value: unknown) {
   return { id: value.id, name: value.name, teamId: value.team_id, teamName: value.team_name };
 }
 
-function parseChannels(value: unknown) {
+export function parseRegistryChannels(value: unknown) {
   if (!Array.isArray(value)) throw new Error("Invalid channel list");
   return value.map((row: unknown) => {
     if (!isRow(row) || typeof row.id !== "number" || typeof row.name !== "string" || typeof row.can_manage !== "boolean"
@@ -29,12 +30,14 @@ function parseChannels(value: unknown) {
       || !(row.external_id === null || typeof row.external_id === "string")) throw new Error("Invalid channel");
     const type: Kind = row.type;
     return { id: row.id, name: row.name, type, status: row.status, manage: row.can_manage, externalId: row.external_id,
+      workspaceId: typeof row.workspace_id === "number" ? row.workspace_id : null,
+      canDelete: typeof row.can_delete === "boolean" ? row.can_delete : row.can_manage,
       source: row.source === null ? null : parseSource(row.source) };
   });
 }
 
 type Source = ReturnType<typeof parseSource>;
-type Channel = ReturnType<typeof parseChannels>[number];
+type Channel = ReturnType<typeof parseRegistryChannels>[number];
 type Editor = { kind: "create" } | { kind: "edit"; channel: Channel };
 
 export function ChannelRegistry({ onOpen, onOpenLine }: {
@@ -48,7 +51,7 @@ export function ChannelRegistry({ onOpen, onOpenLine }: {
   const [editor, setEditor] = useState<Editor | null>(null);
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = parseChannels(await workflowRequest(path, { signal }));
+      const data = parseRegistryChannels(await workflowRequest(path, { signal }));
       if (!signal?.aborted) {
         setRows(data);
         setFailure(false);
@@ -65,7 +68,7 @@ export function ChannelRegistry({ onOpen, onOpenLine }: {
   return <section className="space-y-4" aria-labelledby="hub-registry-heading">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 id="hub-registry-heading" className="font-semibold">{tr("ช่องทาง ConvoHub", "ConvoHub channels")}</h2>
-      <Button disabled={editor !== null || rows === null} onClick={() => setEditor({ kind: "create" })}><Plus />{tr("สร้างช่องทาง", "Create channel")}</Button>
+      <Button className="[[data-workspace-only=1]_&]:hidden" disabled={editor !== null || rows === null} onClick={() => setEditor({ kind: "create" })}><Plus />{tr("สร้างช่องทาง", "Create channel")}</Button>
     </div>
     {editor && <ChannelEditor key={editor.kind === "create" ? "new" : editor.channel.id} editor={editor}
       onClose={() => setEditor(null)} onSaved={() => { setEditor(null); void load(); }} onSettingsSaved={() => void load()}
@@ -105,7 +108,7 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
   const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const memberPath = channel ? `${path}/${channel.id}/members` : null;
+  const memberPath = channel && channel.workspaceId === null ? `${path}/${channel.id}/members` : null;
   const loadMembers = useCallback(async (signal?: AbortSignal) => {
     if (!memberPath) return;
     const value = await workflowRequest(memberPath, { signal });
@@ -184,7 +187,7 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
         </label>}
       </fieldset>
       {!channel && type !== "team_agent" && <p className="text-xs text-fg-2">{tr("บันทึกบัญชีเป็นฉบับร่าง การรับข้อความจะเปิดได้เมื่อเชื่อมบัญชี", "Save an account draft. Incoming messages require a connected account.")}</p>}
-      <div className="flex gap-2"><Button type="submit" disabled={busy || !name.trim()}>{!channel && type !== "team_agent" ? tr("บันทึกฉบับร่าง", "Save draft") : tr("บันทึก", "Save")}</Button>
+      <div className="flex gap-2"><Button type="submit" data-viewer-action-bypass={channel?.workspaceId != null} disabled={busy || !name.trim()}>{!channel && type !== "team_agent" ? tr("บันทึกฉบับร่าง", "Save draft") : tr("บันทึก", "Save")}</Button>
         {!channel && <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{tr("ปิด", "Close")}</Button>}</div>
     </form>
   );
@@ -193,10 +196,13 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
       <h3 className="min-w-0 break-words font-semibold">{channel ? channel.name : tr("สร้างช่องทาง", "Create channel")}</h3>
       {channel && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>{tr("ปิด", "Close")}</Button>}
     </div>
-    {channel?.type === "line" && <RegistryLineSettings channelId={channel.id} onSaved={onSettingsSaved} />}
+    {channel?.type === "line" && <RegistryLineSettings channelId={channel.id} workspaceId={channel.workspaceId} onSaved={onSettingsSaved} />}
     {channel ? <SettingsSection title={tr("ข้อมูลช่องทาง", "Channel details")}>{channelForm}</SettingsSection> : channelForm}
     {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-    {channel && <SettingsSection title={tr("ผู้เข้าถึงช่องทาง", "Channel access")}>
+    {channel?.workspaceId != null && <Link className="text-sm text-brand underline" href={`/admin/people-access?workspace=${channel.workspaceId}`}>
+      {tr("จัดการสิทธิ์ในผู้ใช้และสิทธิ์", "Manage in People & Access")}
+    </Link>}
+    {channel?.workspaceId === null && <SettingsSection title={tr("ผู้เข้าถึงช่องทาง", "Channel access")}>
       <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); void changeMember(true, member); }}>
         <label className="text-sm">{tr("ชื่อผู้ใช้ Servio", "Servio username")}<input className={input} value={member} maxLength={255} onChange={event => setMember(event.target.value)} required /></label>
         <Button type="submit" variant="outline" disabled={busy || !member.trim()}>{tr("เพิ่มสิทธิ์", "Grant access")}</Button>
@@ -205,8 +211,8 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
         <span>{username}</span><Button variant="ghost" size="sm" disabled={busy} onClick={() => void changeMember(false, username)}>{tr("ถอนสิทธิ์", "Revoke")}</Button>
       </li>)}</ul>
     </SettingsSection>}
-    {channel && <div className="border-t border-hairline pt-3">
-      <Button variant="outline" size="sm" className="text-danger" data-admin-write="true" disabled={busy} onClick={() => void removeChannel()}>
+    {channel?.canDelete && <div className="border-t border-hairline pt-3">
+      <Button variant="outline" size="sm" className="text-danger" data-admin-write="true" data-viewer-action-bypass={channel.workspaceId !== null} disabled={busy} onClick={() => void removeChannel()}>
         <Trash2 aria-hidden />{tr("ลบช่องทาง", "Delete channel")}
       </Button>
     </div>}

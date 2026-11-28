@@ -1,37 +1,75 @@
 """Persist ConvoFlow definitions and run read-only LINE workflows."""
 import asyncio
+import json
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints
 from sqlalchemy import ForeignKey, JSON, String, and_, func, or_, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth import get_current_user
 from app.convoflow_artifacts import ArtifactFile, ArtifactFormat, FILENAME, MAX_FILE_BYTES, MIME_TYPES, RENDERERS, make_report
-from app.convoflow_action import action_integration, available_integrations, send_report, version
+from app.convoflow_action import (
+    WorkspaceDestination, action_integration, available_integrations, eligible, send_report, version,
+    workspace_integration, workspace_integrations,
+)
 from app.convoflow_schedule_types import Delivery, Job, Schedule, ScheduleInput, next_occurrence
 from app.convoflow_summary import SourceExcerpt, summarize
-from app.convohub_registry import HubChannel, HubGrant, HubLineAccount, principal
+from app.convohub_registry import (
+    HubChannel, HubGrant, HubLineAccount, Workspace, WorkspaceAccess, WorkspaceChannel,
+    channel_role, principal, workspace_only_request,
+)
 from app.convohub_registry_line import HubLineMessage, HubLineThread, receive_access, require_thread
 from app.database import is_viewer_only_user
 from app.db_config import get_db
-from app.intent_contract import DECISION_MAX_CONTEXT_BYTES, WORKFLOW_TOPICS
+from app.intent_contract import DECISION_MAX_CONTEXT_BYTES, WORKFLOW_TOPICS, WorkflowChoiceSettings
 from app.intent_decision import DecisionUnavailable, classify_workflow_context
-from app.orm_models import Admin, Base
+from app.orm_models import Admin, Base, Tool
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/convoflow", tags=["convoflow"])
+
+
+def private_response(response: Response) -> None:
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+router = APIRouter(prefix="/convoflow", tags=["convoflow"], dependencies=[Depends(private_response)])
 RESULT_LIMIT = 50
 DECISION_CALL_LIMIT = 12
+MAX_WORKFLOW_NODES = 30
+SINGLE_INSTANCE_KINDS = ("manual", "source", "window", "keyword", "action", "artifacts")
 NodeId = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Keyword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 PositiveId = Annotated[int, Field(gt=0)]
+NodeProgress = Callable[[str, str, list[str]], None]
+
+
+def ignore_progress(node_id: str, status: str, branches: list[str]) -> None:
+    pass
+
+
+def completed_node(entry: dict) -> tuple[str, list[str]]:
+    branches = [branch["key"] for branch in entry["branches"] if branch["selected"]]
+    if entry["skipped"]:
+        return "skipped", branches
+    if "summary" in entry:
+        status = {"ready": "succeeded", "no_evidence": "skipped"}.get(entry["summary"]["status"], "failed")
+        return status, branches
+    if "artifacts" in entry:
+        files = entry["artifacts"]
+        status = "succeeded" if not files["failed"] else "partial" if files["files"] else "failed"
+        return status, branches
+    if "action" in entry:
+        return "preview", branches
+    return ("partial" if len(branches) > 1 else "failed") if "error" in branches else "succeeded", branches
 
 
 class StrictModel(BaseModel):
@@ -72,11 +110,38 @@ class Semantic(Step):
 
 class Choice(Step):
     kind: Literal["choice"]
+    decision: WorkflowChoiceSettings | None = None
+
+
+class MessageCountRule(StrictModel):
+    kind: Literal["count"]
+    minimum: Annotated[int, Field(ge=1, le=50)] = 1
+
+
+class KeywordRule(StrictModel):
+    kind: Literal["keyword"]
+    term: Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)] = ""
+    match: Literal["contains", "not_contains"] = "contains"
+
+
+class BranchRule(StrictModel):
+    kind: Literal["branch"]
+    node_id: NodeId | None = None
+    branch: NodeId | None = None
+
+
+ConditionRule = Annotated[MessageCountRule | KeywordRule | BranchRule, Field(discriminator="kind")]
+
+
+class ConditionGroup(StrictModel):
+    operator: Literal["all", "any"] = "all"
+    rules: list[ConditionRule] = Field(min_length=1, max_length=8)
 
 
 class Condition(Step):
     kind: Literal["condition"]
     minimum: Annotated[int, Field(ge=1, le=50)] = 1
+    conditions: ConditionGroup | None = None
 
 
 class Summary(Step):
@@ -109,6 +174,12 @@ BRANCHES = {
 }
 
 
+def branches_for(node: Logic) -> tuple[str, ...]:
+    if isinstance(node, Choice) and node.decision is not None:
+        return (*(option.key for option in node.decision.options), "uncertain", "error")
+    return BRANCHES[node.kind]
+
+
 class Edge(StrictModel):
     source: NodeId
     target: NodeId
@@ -117,13 +188,17 @@ class Edge(StrictModel):
 
 class Definition(StrictModel):
     version: Literal[1] = 1
-    nodes: list[Node] = Field(max_length=10)
-    edges: list[Edge] = Field(max_length=9)
+    nodes: list[Node] = Field(max_length=MAX_WORKFLOW_NODES)
+    edges: list[Edge] = Field(max_length=MAX_WORKFLOW_NODES - 1)
 
 
 class Draft(StrictModel):
     name: Name
     definition: Definition
+
+
+class CreateDraft(Draft):
+    workspace_id: PositiveId | None = None
 
 
 class Edit(Draft):
@@ -142,6 +217,14 @@ class Workflow(Base):
     name: Mapped[str] = mapped_column(String(120))
     revision: Mapped[int] = mapped_column(default=1)
     definition: Mapped[dict] = mapped_column(JSON)
+
+
+class WorkspaceWorkflow(Base):
+    __tablename__ = "convoflow_workspace_workflows"
+
+    workflow_id: Mapped[int] = mapped_column(ForeignKey(Workflow.id, ondelete="CASCADE"), primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(index=True)
+    channel_id: Mapped[int] = mapped_column(index=True)
 
 
 class Run(Base):
@@ -168,11 +251,16 @@ def require_editor(user: str = Depends(get_current_user)) -> str:
 
 def graph_steps(definition: Definition):
     by_id = {node.id: node for node in definition.nodes}
-    by_kind = {node.kind: node for node in definition.nodes}
+    single_nodes = [node for node in definition.nodes if node.kind in SINGLE_INSTANCE_KINDS]
+    by_kind = {node.kind: node for node in single_nodes}
+    if len(by_id) != len(definition.nodes):
+        raise HTTPException(422, "Each node must have a unique ID.")
+    if len(by_kind) != len(single_nodes):
+        raise HTTPException(422, "Use at most one Manual trigger, Channel Source, Time Range, Keyword, Action, and Artifacts node.")
     expected = ["manual", "source", "window"]
     if "keyword" in by_kind:
         expected.append("keyword")
-    if len(by_id) != len(definition.nodes) or len(by_kind) != len(definition.nodes) or not set(expected) <= by_kind.keys():
+    if not set(expected) <= by_kind.keys():
         raise HTTPException(422, "Add one Run now, Channel Source, and Time Range node.")
 
     chain = [by_kind[kind].id for kind in expected]
@@ -183,7 +271,7 @@ def graph_steps(definition: Definition):
         key = edge.source, edge.branch
         if parent is None or child is None or key in children or edge.target in targets:
             raise HTTPException(422, "Each input and branch can have one connection.")
-        if isinstance(parent, LOGIC_TYPES) and edge.branch not in BRANCHES[parent.kind]:
+        if isinstance(parent, LOGIC_TYPES) and edge.branch not in branches_for(parent):
             raise HTTPException(422, "Select a valid logic branch.")
         if not isinstance(parent, LOGIC_TYPES) and edge.branch is not None:
             raise HTTPException(422, "Only logic nodes have branches.")
@@ -198,29 +286,33 @@ def graph_steps(definition: Definition):
 
     visited = set(chain)
     logic_root = children.get((chain[-1], None))
-    summary = by_kind.get("summary")
-    allowed_action = children.get((summary.id, "success")) if summary else None
-    allowed_artifacts = children.get((summary.id, "artifacts")) if summary else None
-
-    def visit(node):
+    def visit(node, parent=None, branch=None, upstream=None):
+        upstream = {**(upstream or {}), parent.id: parent} if parent is not None else {}
         if not isinstance(node, LOGIC_TYPES) or node.id in visited:
             raise HTTPException(422, "Connect logic nodes after the time or keyword filter. Cycles are not supported.")
         if isinstance(node, Semantic) and not node.rule:
             raise HTTPException(422, "Enter a condition for Semantic Rule.")
-        if isinstance(node, Action) and (node != allowed_action or node.integration_id is None or not node.integration_version):
-            raise HTTPException(422, "Connect a configured Action to LLM Summary's success output.")
-        if isinstance(node, Artifacts) and (node != allowed_artifacts or not node.formats):
-            raise HTTPException(422, "Connect Artifacts to the LLM Summary export output and select a format.")
-        if isinstance(node, Summary) and (
-            (allowed_action is not None and not isinstance(allowed_action, Action))
-            or (allowed_artifacts is not None and not isinstance(allowed_artifacts, Artifacts))
+        if isinstance(node, Condition) and node.conditions:
+            for rule in node.conditions.rules:
+                if isinstance(rule, KeywordRule) and not rule.term:
+                    raise HTTPException(422, "Enter a keyword for each If/Else keyword condition.")
+                if isinstance(rule, BranchRule):
+                    source = upstream.get(rule.node_id)
+                    if not isinstance(source, (Condition, Semantic, Choice)) or rule.branch not in branches_for(source):
+                        raise HTTPException(422, "Select a valid output from an upstream node on the same path.")
+        if isinstance(node, Action) and (
+            not isinstance(parent, Summary) or branch != "success" or node.integration_id is None or not node.integration_version
         ):
-            raise HTTPException(422, "Connect Summary output to its matching Action or Artifacts node.")
+            raise HTTPException(422, "Connect a configured Action to LLM Summary's success output.")
+        if isinstance(node, Artifacts) and (not isinstance(parent, Summary) or branch != "artifacts" or not node.formats):
+            raise HTTPException(422, "Connect Artifacts to the LLM Summary export output and select a format.")
         visited.add(node.id)
-        for branch in BRANCHES[node.kind]:
+        for branch in branches_for(node):
             child = children.get((node.id, branch))
             if child is not None:
-                visit(child)
+                if isinstance(node, Summary) and not isinstance(child, Action if branch == "success" else Artifacts):
+                    raise HTTPException(422, "Connect Summary output to its matching Action or Artifacts node.")
+                visit(child, node, branch, upstream)
 
     if logic_root is not None:
         visit(logic_root)
@@ -232,38 +324,121 @@ def graph_steps(definition: Definition):
     return source, by_kind["window"], by_kind.get("keyword"), logic_root, children
 
 
-def workflow_info(row: Workflow) -> dict:
-    return {"id": row.id, "name": row.name, "revision": row.revision, "definition": row.definition}
+def workflow_info(row: Workflow, scope: WorkspaceWorkflow | None = None) -> dict:
+    info = {"id": row.id, "name": row.name, "revision": row.revision, "definition": row.definition}
+    if scope:
+        info.update(workspace_id=scope.workspace_id, channel_id=scope.channel_id)
+    return info
 
 
-def owned(db: Session, username: str, workflow_id: int, *, lock: bool = False) -> Workflow:
+def managed_channels(actor_id: int, workspace_id: int | None = None):
+    query = (select(HubChannel.id, HubChannel.name, WorkspaceChannel.workspace_id)
+             .join(WorkspaceChannel, WorkspaceChannel.channel_id == HubChannel.id)
+             .join(Workspace, Workspace.id == WorkspaceChannel.workspace_id)
+             .outerjoin(WorkspaceAccess, and_(WorkspaceAccess.channel_id == HubChannel.id,
+                                             WorkspaceAccess.user_id == actor_id))
+             .where(HubChannel.kind == "line", HubChannel.deleted_at.is_(None),
+                    or_(Workspace.owner_id == actor_id, WorkspaceAccess.role == "manager")))
+    return query if workspace_id is None else query.where(WorkspaceChannel.workspace_id == workspace_id)
+
+
+def eligible_workspaces(actor_id: int):
+    managed = managed_channels(actor_id).subquery()
+    return select(Workspace.id, Workspace.name, Workspace.owner_id).where(or_(
+        Workspace.owner_id == actor_id, Workspace.id.in_(select(managed.c.workspace_id)),
+    ))
+
+
+def can_view_workspace_flows(username: str) -> bool:
+    with get_db() as db:
+        actor = principal(db, username)
+        return db.execute(eligible_workspaces(actor.id).limit(1)).first() is not None
+
+
+def owned(db: Session, username: str, workflow_id: int, *, lock: bool = False, write: bool = False) -> Workflow:
     actor = principal(db, username)
-    query = select(Workflow).where(Workflow.id == workflow_id, Workflow.owner_id == actor.id)
+    query = select(Workflow).where(Workflow.id == workflow_id)
     row = db.scalar(query.with_for_update() if lock else query)
-    if row is None:
-        raise HTTPException(404, "Workflow not found.")
-    return row
+    if row:
+        scope = db.get(WorkspaceWorkflow, row.id)
+        if scope:
+            if lock:
+                db.scalar(select(HubChannel.id).where(HubChannel.id == scope.channel_id).with_for_update())
+            if db.execute(managed_channels(actor.id, scope.workspace_id).where(HubChannel.id == scope.channel_id)).first():
+                return row
+        elif not workspace_only_request.get() and row.owner_id == actor.id:
+            if write:
+                require_editor(username)
+            return row
+    raise HTTPException(404, "Workflow not found.")
 
 
-def verify_sources(db: Session, username: str, definition: Definition) -> None:
+def source_channel(db: Session, username: str, channel_id: int, scope: WorkspaceWorkflow | None, *, lock=False):
+    if scope and scope.channel_id != channel_id:
+        raise HTTPException(404, "LINE channel not found")
+    actor, channel, _ = receive_access(db, channel_id, username, lock=lock)
+    link = db.get(WorkspaceChannel, channel.id)
+    if scope:
+        if not link or link.workspace_id != scope.workspace_id or channel_role(db, channel, actor) not in ("owner", "manager"):
+            raise HTTPException(404, "LINE channel not found")
+    elif link:
+        raise HTTPException(404, "LINE channel not found")
+    return channel
+
+
+def verify_sources(db: Session, username: str, definition: Definition, scope: WorkspaceWorkflow | None = None) -> None:
     for node in definition.nodes:
         if not isinstance(node, Source):
             continue
         if node.channel_id is None:
+            if scope:
+                raise HTTPException(422, "Select the pinned Workspace LINE channel.")
             if node.thread_id is not None:
                 raise HTTPException(422, "Select the channel before selecting a conversation.")
             continue
-        receive_access(db, node.channel_id, username)
+        source_channel(db, username, node.channel_id, scope, lock=True)
         if node.thread_id is not None:
             require_thread(db, node.channel_id, node.thread_id)
+    if scope and not any(isinstance(node, Source) and node.channel_id == scope.channel_id for node in definition.nodes):
+        # Preserve the authorization lock even when a draft temporarily omits its Source node.
+        source_channel(db, username, scope.channel_id, scope, lock=True)
+
+
+def verify_action(db: Session, user: str, definition: Definition, scope: WorkspaceWorkflow | None, *, draft=False):
+    action = next((node for node in definition.nodes if isinstance(node, Action)), None)
+    if action is None or (draft and action.integration_id is None):
+        return None
+    if scope:
+        return workspace_integration(db, scope.workspace_id, scope.channel_id, action.integration_id, action.integration_version)
+    return action_integration(db, user, action.integration_id, action.integration_version)
+
+
+@router.get("/scopes")
+def scopes(user: str = Depends(get_current_user)):
+    with get_db() as db:
+        actor = principal(db, user)
+        rows = db.execute(eligible_workspaces(actor.id).order_by(Workspace.name, Workspace.id))
+        return {"personal": not workspace_only_request.get() and not is_viewer_only_user(user),
+                "workspaces": [{"id": row.id, "name": row.name,
+                                **({"can_manage_destinations": True} if row.owner_id == actor.id else {})} for row in rows]}
 
 
 @router.get("/sources")
-def sources(user: str = Depends(get_current_user)):
+def sources(workspace_id: int | None = Query(None, gt=0), user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = principal(db, user)
+        if workspace_id is not None:
+            if not db.execute(eligible_workspaces(actor.id).where(Workspace.id == workspace_id)).first():
+                raise HTTPException(404, "Workspace not found")
+            query = managed_channels(actor.id, workspace_id).join(HubLineAccount, HubLineAccount.channel_id == HubChannel.id).where(
+                HubLineAccount.enabled.is_(True),
+            )
+            return [{"id": row.id, "name": row.name} for row in db.execute(query.order_by(HubChannel.name, HubChannel.id))]
+        if workspace_only_request.get():
+            return []
         query = select(HubChannel.id, HubChannel.name).join(HubLineAccount).where(
             HubChannel.kind == "line", HubChannel.deleted_at.is_(None), HubLineAccount.enabled.is_(True),
+            HubChannel.id.not_in(select(WorkspaceChannel.channel_id)),
         )
         if not actor.is_super_admin:
             grants = select(HubGrant.channel_id).where(HubGrant.user_id == actor.id)
@@ -272,9 +447,11 @@ def sources(user: str = Depends(get_current_user)):
 
 
 @router.get("/sources/{channel_id}/rooms")
-def rooms(channel_id: int, after: int = Query(0, ge=0), user: str = Depends(get_current_user)):
+def rooms(channel_id: int, after: int = Query(0, ge=0), workspace_id: int | None = Query(None, gt=0),
+          user: str = Depends(get_current_user)):
     with get_db() as db:
-        receive_access(db, channel_id, user)
+        scope = WorkspaceWorkflow(workspace_id=workspace_id, channel_id=channel_id) if workspace_id is not None else None
+        source_channel(db, user, channel_id, scope)
         records = db.scalars(select(HubLineThread).where(
             HubLineThread.channel_id == channel_id, HubLineThread.id > after,
         ).order_by(HubLineThread.id).limit(101)).all()
@@ -283,31 +460,71 @@ def rooms(channel_id: int, after: int = Query(0, ge=0), user: str = Depends(get_
 
 
 @router.get("/workflows")
-def workflows(user: str = Depends(get_current_user)):
+def workflows(workspace_id: int | None = Query(None, gt=0), user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = principal(db, user)
-        rows = db.scalars(select(Workflow).where(Workflow.owner_id == actor.id).order_by(Workflow.id.desc()))
+        if workspace_id is not None:
+            if not db.execute(eligible_workspaces(actor.id).where(Workspace.id == workspace_id)).first():
+                raise HTTPException(404, "Workspace not found")
+            managed = managed_channels(actor.id, workspace_id).subquery()
+            rows = db.execute(select(Workflow, WorkspaceWorkflow).join(WorkspaceWorkflow).join(
+                managed, managed.c.id == WorkspaceWorkflow.channel_id,
+            ).where(WorkspaceWorkflow.workspace_id == workspace_id).order_by(Workflow.id.desc()))
+            return [workflow_info(row, scope) for row, scope in rows]
+        if workspace_only_request.get():
+            return []
+        rows = db.scalars(select(Workflow).where(
+            Workflow.owner_id == actor.id, Workflow.id.not_in(select(WorkspaceWorkflow.workflow_id)),
+        ).order_by(Workflow.id.desc()))
         return [workflow_info(row) for row in rows]
 
 
+@router.get("/choice-defaults")
+def choice_defaults(user: str = Depends(get_current_user)):
+    return [{"key": key, "criterion": criterion} for key, criterion in WORKFLOW_TOPICS.items()]
+
+
 @router.post("/workflows", status_code=201)
-def create(draft: Draft, user: str = Depends(require_editor)):
+def create(draft: CreateDraft, user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = principal(db, user)
-        verify_sources(db, user, draft.definition)
-        row = Workflow(owner_id=actor.id, name=draft.name, definition=draft.definition.model_dump())
+        scope = None
+        owner_id = actor.id
+        if draft.workspace_id is not None:
+            source = next((node for node in draft.definition.nodes if isinstance(node, Source) and node.channel_id), None)
+            if source is None:
+                raise HTTPException(422, "Select a Workspace LINE channel.")
+            workspace = db.get(Workspace, draft.workspace_id)
+            if workspace is None:
+                raise HTTPException(404, "Workspace not found")
+            scope = WorkspaceWorkflow(workspace_id=workspace.id, channel_id=source.channel_id)
+            owner_id = workspace.owner_id
+        else:
+            if workspace_only_request.get():
+                raise HTTPException(404, "Workspace workflow required.")
+            require_editor(user)
+        verify_sources(db, user, draft.definition, scope)
+        if scope:
+            verify_action(db, user, draft.definition, scope, draft=True)
+        row = Workflow(owner_id=owner_id, name=draft.name, definition=draft.definition.model_dump())
         db.add(row)
         db.flush()
-        return workflow_info(row)
+        if scope:
+            scope.workflow_id = row.id
+            db.add(scope)
+        return workflow_info(row, scope)
 
 
 @router.put("/workflows/{workflow_id}")
-def edit(workflow_id: int, draft: Edit, user: str = Depends(require_editor)):
+def edit(workflow_id: int, draft: Edit, user: str = Depends(get_current_user)):
     with get_db() as db:
-        row = owned(db, user, workflow_id, lock=True)
+        row = owned(db, user, workflow_id, lock=True, write=True)
         if row.revision != draft.revision:
             raise HTTPException(409, "Workflow changed. Reload before saving.")
-        verify_sources(db, user, draft.definition)
+        scope = db.get(WorkspaceWorkflow, row.id)
+        verify_sources(db, user, draft.definition, scope)
+        if scope:
+            verify_action(db, user, draft.definition, scope, draft=True)
         row.name = draft.name
         row.definition = draft.definition.model_dump()
         row.revision += 1
@@ -315,13 +532,13 @@ def edit(workflow_id: int, draft: Edit, user: str = Depends(require_editor)):
             schedule.enabled = False
             schedule.paused_by_edit = True
             schedule.next_at = None
-        return workflow_info(row)
+        return workflow_info(row, scope)
 
 
 @router.delete("/workflows/{workflow_id}", status_code=204)
-def delete_workflow(workflow_id: int, revision: Annotated[int, Query(gt=0)], user: str = Depends(require_editor)):
+def delete_workflow(workflow_id: int, revision: Annotated[int, Query(gt=0)], user: str = Depends(get_current_user)):
     with get_db() as db:
-        row = owned(db, user, workflow_id, lock=True)
+        row = owned(db, user, workflow_id, lock=True, write=True)
         if row.revision != revision:
             raise HTTPException(409, "Workflow changed. Reload before deleting.")
         running = db.scalar(select(Job.id).where(Job.workflow_id == row.id, Job.status == "running").limit(1))
@@ -381,12 +598,30 @@ def decision_context(messages: list[HubLineMessage]) -> str:
     return "\n".join(reversed(context)) if customer_text else ""
 
 
-async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], workflow_name):
+def condition_matches(node: Condition, selected_ids: set[int], texts: dict[int, str], outcomes: dict[str, str]) -> bool:
+    if node.conditions is None:
+        return len(selected_ids) >= node.minimum
+
+    def matches(rule: ConditionRule) -> bool:
+        if isinstance(rule, MessageCountRule):
+            return len(selected_ids) >= rule.minimum
+        if isinstance(rule, KeywordRule):
+            term = rule.term.casefold()
+            found = any(term in texts.get(key, "") for key in selected_ids)
+            return found if rule.match == "contains" else not found
+        return outcomes.get(rule.node_id) == rule.branch
+
+    evaluate = all if node.conditions.operator == "all" else any
+    return evaluate(matches(rule) for rule in node.conditions.rules)
+
+
+async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], workflow_name, progress: NodeProgress):
     trace = []
+    texts = {item["id"]: item["text"].casefold() for item in excerpts}
     deadline = asyncio.get_running_loop().time() + 18
     decisions = 0
 
-    async def classify(context, rule):
+    async def classify(context, node: Choice | Semantic):
         nonlocal decisions
         if not context:
             return "uncertain"
@@ -396,11 +631,16 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
         decisions += 1
         try:
             async with asyncio.timeout(budget):
+                if isinstance(node, Choice) and node.decision is not None:
+                    return await classify_workflow_context(context, choice=node.decision) or "uncertain"
+                rule = node.rule if isinstance(node, Semantic) else None
                 return await classify_workflow_context(context, rule) or "uncertain"
         except (DecisionUnavailable, TimeoutError):
             return "error"
 
-    async def visit(node, selected, *, skipped=False):
+    async def visit(node, selected, outcomes, *, skipped=False):
+        if not skipped:
+            progress(node.id, "running", [])
         if isinstance(node, Summary):
             entry = {"node_id": node.id, "kind": node.kind, "input_count": len(selected), "skipped": skipped, "branches": []}
             if not skipped:
@@ -409,6 +649,7 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                     [item for item in excerpts if item["id"] in selected_ids], language=node.language, focus=node.focus,
                 )
             trace.append(entry)
+            progress(node.id, *completed_node(entry))
             report = entry.get("summary")
             files = children.get((node.id, "artifacts"))
             if isinstance(files, Artifacts):
@@ -416,42 +657,52 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                               "skipped": not report or report["status"] != "ready", "branches": []}
                 if not file_entry["skipped"]:
                     file_entry["artifacts"] = {"input_ids": report["input_ids"], "formats": files.formats}
+                else:
+                    progress(files.id, "skipped", [])
                 trace.append(file_entry)
             action = children.get((node.id, "success"))
             if action is not None:
                 action_entry = {"node_id": action.id, "kind": "action", "input_count": len(selected),
                                 "skipped": not report or report["status"] != "ready", "branches": []}
                 if not action_entry["skipped"]:
+                    progress(action.id, "running", [])
                     action_entry["action"] = {"status": "preview", "arguments": {
                         "workflow_name": workflow_name, "message_count": len(report["input_ids"]),
                         "report": "\n".join(point["text"] for point in report["points"]),
                     }, "input_ids": report["input_ids"]}
                 trace.append(action_entry)
+                progress(action.id, *completed_node(action_entry))
             return
 
-        branches = {branch: [] for branch in BRANCHES[node.kind]}
+        branches = {branch: [] for branch in branches_for(node)}
+        labels = {option.key: option.label for option in node.decision.options} if isinstance(node, Choice) and node.decision else {}
         taken = None
         if not skipped:
             if isinstance(node, Condition):
-                taken = "true" if sum(len(rooms[key][0]) for key in selected) >= node.minimum else "false"
+                selected_ids = {key for room in selected for key in rooms[room][0]}
+                taken = "true" if condition_matches(node, selected_ids, texts, outcomes) else "false"
                 branches[taken] = selected
             else:
                 for key in selected:
-                    rule = node.rule if isinstance(node, Semantic) else None
-                    outcome = await classify(rooms[key][1], rule)
+                    outcome = await classify(rooms[key][1], node)
                     branches[outcome if outcome in branches else "error"].append(key)
         trace.append({
             "node_id": node.id, "kind": node.kind, "input_count": len(selected), "skipped": skipped,
+            **({"condition_group": True} if isinstance(node, Condition) and node.conditions and (
+                len(node.conditions.rules) != 1 or not isinstance(node.conditions.rules[0], MessageCountRule)
+            ) else {}),
             "branches": [{"key": branch, "selected": branch == taken or bool(keys),
+                          **({"label": labels[branch]} if branch in labels else {}),
                           "room_count": len(keys), "message_ids": [key for room in keys for key in rooms[room][0]]}
                          for branch, keys in branches.items()],
         })
+        progress(node.id, *completed_node(trace[-1]))
         for branch, keys in branches.items():
             child = children.get((node.id, branch))
             if child is not None:
-                await visit(child, keys, skipped=skipped or (branch != taken and not keys))
+                await visit(child, keys, {**outcomes, node.id: branch}, skipped=skipped or (branch != taken and not keys))
 
-    await visit(root, list(rooms))
+    await visit(root, list(rooms), {})
     return trace
 
 
@@ -459,12 +710,15 @@ def utc_string(value: datetime) -> str:
     return value.replace(tzinfo=timezone.utc).isoformat()
 
 
-def build_artifacts(trace: list[dict], definition: Definition, name: str, at: datetime) -> dict[str, bytes]:
-    entry = next((node.get("artifacts") for node in trace if node.get("artifacts")), None)
-    if entry is None:
+def build_artifacts(trace: list[dict], definition: Definition, name: str, at: datetime, progress: NodeProgress) -> dict[str, bytes]:
+    node_result = next((node for node in trace if node.get("artifacts")), None)
+    if node_result is None:
         return {}
-    summary = next(node for node in definition.nodes if isinstance(node, Summary))
-    points = next(node["summary"]["points"] for node in trace if "summary" in node)
+    progress(node_result["node_id"], "running", [])
+    entry = node_result["artifacts"]
+    summary_id = next(edge.source for edge in definition.edges if edge.target == node_result["node_id"])
+    summary = next(node for node in definition.nodes if node.id == summary_id and isinstance(node, Summary))
+    points = next(node["summary"]["points"] for node in trace if node["node_id"] == summary_id)
     report = make_report(name, at, summary.language, points)
     files = {}
     errors = []
@@ -480,6 +734,7 @@ def build_artifacts(trace: list[dict], definition: Definition, name: str, at: da
             errors.append(fmt)
     entry["files"] = [{"format": fmt, "size": len(content)} for fmt, content in files.items()]
     entry["failed"] = errors
+    progress(node_result["node_id"], *completed_node(node_result))
     return files
 
 
@@ -522,7 +777,7 @@ def visible_node_results(row: Run, visible_ids: set[int], delivery_status: str |
 
 
 def run_info(db: Session, user: str, row: Run) -> dict:
-    _, channel, _ = receive_access(db, row.channel_id, user)
+    channel = source_channel(db, user, row.channel_id, db.get(WorkspaceWorkflow, row.workflow_id))
     if row.thread_id is not None:
         require_thread(db, row.channel_id, row.thread_id)
     query = visible_messages(row.channel_id, row.thread_id).where(
@@ -531,10 +786,17 @@ def run_info(db: Session, user: str, row: Run) -> dict:
     messages = {record[0]: record for record in db.execute(query)}
     receipt = db.get(Delivery, row.id)
     receipt_status = current_delivery_status(receipt) if receipt else None
+    completed = {node["node_id"]: completed_node(node) for node in row.logic}
     return {
         "id": row.id, "revision": row.revision, "at": utc_string(row.at), "start_at": utc_string(row.start_at),
         "matched_count": row.matched_count, "channel": channel.name,
         "logic": visible_node_results(row, set(messages), receipt_status),
+        "node_progress": [
+            {"node_id": node["id"], "status": status, "branches": branches}
+            for node in row.definition["nodes"]
+            for status, branches in [completed.get(node["id"], ("succeeded", []) if node["kind"] in
+                                                  {"manual", "source", "window", "keyword"} else ("skipped", []))]
+        ],
         "messages": [{"id": key, "text": text[:600], "at": utc_string(at),
                       "room": name, "kind": kind,
                       "href": f"/admin/convohub?line_channel_id={channel.id}&thread_id={thread_id}&message_id={key}"}
@@ -548,23 +810,89 @@ def now_utc() -> datetime:
 
 
 @router.post("/workflows/{workflow_id}/runs", status_code=201)
-def run(workflow_id: int, request: RunRequest, user: str = Depends(require_editor)):
+def run(workflow_id: int, request: RunRequest, user: str = Depends(get_current_user)):
     return build_run(workflow_id, request.revision, user, now_utc())
 
 
-def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime):
+@router.post("/workflows/{workflow_id}/runs/stream")
+async def run_stream(workflow_id: int, request: RunRequest, user: str = Depends(get_current_user)):
+    async def events():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict] = asyncio.Queue()
+        active: set[str] = set()
+
+        def emit(event):
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+
+        def progress(node_id, status, branches):
+            if status == "running":
+                active.add(node_id)
+            else:
+                active.discard(node_id)
+            emit({"type": "node", "node_id": node_id, "status": status, "branches": branches})
+
+        def execute():
+            try:
+                result = build_run(workflow_id, request.revision, user, now_utc(), progress)
+            except Exception as error:
+                for node_id in tuple(active):
+                    progress(node_id, "failed", [])
+                detail = "Workflow execution failed."
+                if isinstance(error, HTTPException) and isinstance(error.detail, str):
+                    detail = error.detail
+                else:
+                    logger.error("ConvoFlow execution failed: %s", type(error).__name__)
+                emit({"type": "error", "detail": detail})
+            else:
+                emit({"type": "result", "run": result})
+
+        worker = asyncio.create_task(asyncio.to_thread(execute))
+        try:
+            while True:
+                event = await queue.get()
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+                if event["type"] != "node":
+                    break
+        finally:
+            # The run saves its normal result even if the browser closes the stream.
+            await asyncio.shield(worker)
+
+    return StreamingResponse(events(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
+
+
+def require_current_schedule(db: Session, workflow: Workflow, generation: str, actor_id: int | None, *, deliver=False):
+    schedule = db.get(Schedule, workflow.id)
+    if (not schedule or not schedule.enabled or schedule.revision != workflow.revision or schedule.generation != generation
+            or (actor_id is not None and schedule.run_as_id != actor_id) or (deliver and not schedule.deliver)):
+        raise HTTPException(409, "Scheduled run is no longer authorized.")
+
+
+def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime, progress: NodeProgress = ignore_progress,
+              *, schedule_generation: str | None = None, actor_id: int | None = None):
     with get_db() as db:
-        workflow = owned(db, user, workflow_id)
+        workflow = owned(db, user, workflow_id, lock=actor_id is not None, write=True)
+        scope = db.get(WorkspaceWorkflow, workflow.id)
         if workflow.revision != expected_revision:
             raise HTTPException(409, "Workflow changed. Reload before running.")
         definition = Definition.model_validate(workflow.definition)
         source, window, keyword, logic_root, connections = graph_steps(definition)
+        if schedule_generation is not None:
+            require_current_schedule(db, workflow, schedule_generation, actor_id)
+        verify_sources(db, user, definition, scope)
+        verify_action(db, user, definition, scope)
+        trigger = next(node for node in definition.nodes if isinstance(node, Manual))
+        progress(trigger.id, "running", [])
+        progress(trigger.id, "succeeded", [])
         assert source.channel_id is not None
-        verify_sources(db, user, definition)
-        for node in definition.nodes:
-            if isinstance(node, Action):
-                action_integration(db, user, node.integration_id, node.integration_version)
+        progress(source.id, "running", [])
+        progress(source.id, "succeeded", [])
+        progress(window.id, "running", [])
         start = now - timedelta(days=window.days)
+        if keyword:
+            # The query applies both filters together. With a keyword node, it owns the query.
+            progress(window.id, "succeeded", [])
+            progress(keyword.id, "running", [])
         count, ids = read_matches(db, source, start, now, keyword)
         workflow_key, revision, snapshot, name = workflow.id, workflow.revision, workflow.definition, workflow.name
         room_inputs = {}
@@ -576,19 +904,29 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             selected = db.scalars(select(HubLineMessage).where(HubLineMessage.id.in_(allowed))
                                   .order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())).all()
             by_room = defaultdict(list)
-            has_summary = any(isinstance(node, Summary) for node in definition.nodes)
+            needs_excerpts = any(isinstance(node, Summary) or (
+                isinstance(node, Condition) and node.conditions and any(isinstance(rule, KeywordRule) for rule in node.conditions.rules)
+            ) for node in definition.nodes)
             for message in selected:
                 by_room[message.thread_id].append(message)
-                if has_summary:
+                if needs_excerpts:
                     excerpts.append({"id": message.id, "role": message.role, "text": message.text})
             room_inputs = {key: ([message.id for message in messages], decision_context(messages))
                            for key, messages in by_room.items()}
+        progress(keyword.id if keyword else window.id, "succeeded", [])
 
-    trace = asyncio.run(execute_logic(logic_root, connections, room_inputs, excerpts, name)) if logic_root is not None else []
-    files = build_artifacts(trace, definition, name, now)
+    trace = asyncio.run(execute_logic(logic_root, connections, room_inputs, excerpts, name, progress)) if logic_root is not None else []
+    files = build_artifacts(trace, definition, name, now, progress)
     with get_db() as db:
-        owned(db, user, workflow_id, lock=True)
-        verify_sources(db, user, definition)
+        current = owned(db, user, workflow_id, lock=True, write=True)
+        scope = db.get(WorkspaceWorkflow, current.id)
+        if scope and current.revision != revision:
+            raise HTTPException(409, "Workflow changed while running. Run the latest revision.")
+        if schedule_generation is not None:
+            require_current_schedule(db, current, schedule_generation, actor_id)
+        verify_sources(db, user, definition, scope)
+        if scope:
+            verify_action(db, user, definition, scope)
         row = Run(workflow_id=workflow_key, revision=revision, definition=snapshot,
                   at=now, start_at=start, channel_id=source.channel_id, thread_id=source.thread_id,
                   matched_count=count, message_ids=ids, logic=trace)
@@ -596,6 +934,20 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         db.flush()
         db.add_all(ArtifactFile(run_id=row.id, format=fmt, content=content) for fmt, content in files.items())
         return run_info(db, user, row)
+
+
+@router.get("/workflows/{workflow_id}/runs")
+def recent_runs(workflow_id: int, user: str = Depends(get_current_user)):
+    with get_db() as db:
+        workflow = owned(db, user, workflow_id)
+        scope = db.get(WorkspaceWorkflow, workflow.id)
+        query = select(Run.id, Run.at, Run.revision).where(Run.workflow_id == workflow.id)
+        if not scope:
+            raise HTTPException(404, "Workspace workflow required.")
+        source_channel(db, user, scope.channel_id, scope)
+        query = query.where(Run.channel_id == scope.channel_id)
+        return [{"id": row.id, "at": utc_string(row.at), "revision": row.revision}
+                for row in db.execute(query.order_by(Run.id.desc()).limit(20))]
 
 
 @router.get("/workflows/{workflow_id}/runs/latest")
@@ -607,10 +959,75 @@ def latest_run(workflow_id: int, user: str = Depends(get_current_user)):
 
 
 @router.get("/integrations")
-def integrations(user: str = Depends(require_editor)):
+def integrations(workspace_id: Annotated[int | None, Query(gt=0)] = None,
+                 channel_id: Annotated[int | None, Query(gt=0)] = None, user: str = Depends(get_current_user)):
     with get_db() as db:
-        principal(db, user)
-        return [{"id": tool.id, "name": tool.name, "version": version(tool)} for tool in available_integrations(db, user)]
+        if workspace_id is not None and channel_id is not None:
+            source_channel(db, user, channel_id, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=channel_id))
+            tools = [tool for tool, approved_version in db.execute(workspace_integrations(workspace_id, channel_id)
+                     .order_by(Tool.name, Tool.id)) if version(tool) == approved_version and eligible(tool)]
+        elif workspace_id is not None or channel_id is not None:
+            raise HTTPException(422, "Select a Workspace and LINE channel.")
+        elif workspace_only_request.get():
+            return []
+        else:
+            require_editor(user)
+            principal(db, user)
+            tools = available_integrations(db, user)
+        return [{"id": tool.id, "name": tool.name, "version": version(tool)} for tool in tools]
+
+
+DESTINATIONS = "/workspaces/{workspace_id}/channels/{channel_id}/destinations"
+
+
+def destination_admin(db: Session, user: str, workspace_id: int, channel_id: int, *, lock=False):
+    actor = principal(db, user)
+    query = select(HubChannel.id).join(WorkspaceChannel, WorkspaceChannel.channel_id == HubChannel.id).join(
+        Workspace, Workspace.id == WorkspaceChannel.workspace_id,
+    ).where(HubChannel.id == channel_id, Workspace.id == workspace_id,
+            HubChannel.kind == "line", HubChannel.deleted_at.is_(None))
+    if not (actor.is_super_admin and not workspace_only_request.get()):
+        query = query.where(Workspace.owner_id == actor.id)
+    if db.scalar(query.with_for_update(of=HubChannel) if lock else query) is None:
+        raise HTTPException(404, "LINE channel not found")
+    return actor
+
+
+@router.get(DESTINATIONS)
+def report_destinations(workspace_id: int, channel_id: int, user: str = Depends(get_current_user)):
+    with get_db() as db:
+        actor = destination_admin(db, user, workspace_id, channel_id)
+        result = {tool.id: {"id": tool.id, "name": tool.name, "granted": True,
+                            "current": version(tool) == approved_version and eligible(tool), "can_grant": False}
+                  for tool, approved_version in db.execute(workspace_integrations(workspace_id, channel_id))}
+        for tool in db.scalars(select(Tool).where(Tool.type == "custom_api", Tool.created_by_admin_id == actor.id)):
+            if eligible(tool):
+                result.setdefault(tool.id, {"id": tool.id, "name": tool.name, "granted": False, "current": False})
+                result[tool.id]["can_grant"] = True
+        return sorted(result.values(), key=lambda item: (item["name"].casefold(), item["id"]))
+
+
+@router.put(DESTINATIONS + "/{tool_id}", status_code=204)
+def allow_report_destination(workspace_id: int, channel_id: int, tool_id: int, user: str = Depends(get_current_user)):
+    with get_db() as db:
+        actor = destination_admin(db, user, workspace_id, channel_id, lock=True)
+        tool = db.scalar(select(Tool).where(Tool.id == tool_id, Tool.created_by_admin_id == actor.id).with_for_update())
+        if tool is None or not eligible(tool):
+            raise HTTPException(404, "Report destination not found.")
+        key = (workspace_id, channel_id, tool_id)
+        grant = db.get(WorkspaceDestination, key)
+        if grant is None:
+            grant = WorkspaceDestination(workspace_id=workspace_id, channel_id=channel_id, tool_id=tool_id)
+            db.add(grant)
+        grant.tool_version = version(tool)
+
+
+@router.delete(DESTINATIONS + "/{tool_id}", status_code=204)
+def revoke_report_destination(workspace_id: int, channel_id: int, tool_id: int, user: str = Depends(get_current_user)):
+    with get_db() as db:
+        destination_admin(db, user, workspace_id, channel_id, lock=True)
+        if (grant := db.get(WorkspaceDestination, (workspace_id, channel_id, tool_id))) is not None:
+            db.delete(grant)
 
 
 def schedule_info(schedule: Schedule | None, job: Job | None):
@@ -633,20 +1050,19 @@ def read_schedule(workflow_id: int, user: str = Depends(get_current_user)):
 
 
 @router.put("/workflows/{workflow_id}/schedule")
-def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(require_editor)):
+def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(get_current_user)):
     with get_db() as db:
-        workflow = owned(db, user, workflow_id, lock=True)
+        workflow = owned(db, user, workflow_id, lock=True, write=True)
+        scope = db.get(WorkspaceWorkflow, workflow.id)
         if workflow.revision != request.revision:
             raise HTTPException(409, "Workflow changed. Reload before scheduling.")
         if request.enabled:
             definition = Definition.model_validate(workflow.definition)
             graph_steps(definition)
-            verify_sources(db, user, definition)
-            action = next((node for node in definition.nodes if isinstance(node, Action)), None)
-            if request.deliver and action is None:
+            verify_sources(db, user, definition, scope)
+            if request.deliver and not any(isinstance(node, Action) for node in definition.nodes):
                 raise HTTPException(422, "Schedule delivery requires an Action node.")
-            if action is not None:
-                action_integration(db, user, action.integration_id, action.integration_version)
+            verify_action(db, user, definition, scope)
         schedule = db.get(Schedule, workflow_id, with_for_update=True)
         if schedule is None:
             schedule = Schedule(workflow_id=workflow_id)
@@ -655,6 +1071,7 @@ def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(
             setattr(schedule, key, value)
         schedule.paused_by_edit = False
         schedule.generation = uuid4().hex
+        schedule.run_as_id = principal(db, user).id if scope and request.enabled else None
         schedule.next_at = next_occurrence(request, now_utc()) if request.enabled else None
         last = db.scalar(select(Job).where(Job.workflow_id == workflow_id).order_by(Job.id.desc()).limit(1))
         return schedule_info(schedule, last)
@@ -667,42 +1084,54 @@ def current_delivery_status(row: Delivery):
 
 
 @router.post("/workflows/{workflow_id}/runs/{run_id}/deliver")
-def deliver(workflow_id: int, run_id: int, user: str = Depends(require_editor)):
+def deliver(workflow_id: int, run_id: int, user: str = Depends(get_current_user)):
     return deliver_run(workflow_id, run_id, user)
 
 
-def deliver_run(workflow_id: int, run_id: int, user: str, *, schedule_generation: str | None = None):
+def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_id):
+    workflow = owned(db, user, workflow_id, lock=True, write=True)
+    scope = db.get(WorkspaceWorkflow, workflow.id)
+    row = db.scalar(select(Run).where(Run.id == run_id, Run.workflow_id == workflow_id).with_for_update())
+    if row is None:
+        raise HTTPException(404, "Run not found.")
+    if row.revision != workflow.revision:
+        raise HTTPException(409, "Workflow changed. Run a new preview before sending.")
+    if schedule_generation is not None:
+        require_current_schedule(db, workflow, schedule_generation, actor_id, deliver=True)
+    definition = Definition.model_validate(row.definition)
+    verify_sources(db, user, definition, scope)
+    preview = next((node["action"] for node in row.logic if "action" in node), None)
+    if preview is None or (tool := verify_action(db, user, definition, scope)) is None:
+        raise HTTPException(422, "This run has no report to send.")
+    visible = set(db.scalars(visible_messages(row.channel_id, row.thread_id).where(
+        HubLineMessage.id.in_(preview["input_ids"]),
+    )))
+    if not set(preview["input_ids"]) <= visible:
+        raise HTTPException(409, "Source messages changed. Run a new preview before sending.")
+    return scope is not None, tool.config, preview["arguments"]
+
+
+def deliver_run(workflow_id: int, run_id: int, user: str, *, schedule_generation: str | None = None, actor_id: int | None = None):
     with get_db() as db:
-        workflow = owned(db, user, workflow_id, lock=True)
-        row = db.scalar(select(Run).where(Run.id == run_id, Run.workflow_id == workflow_id).with_for_update())
-        if row is None:
-            raise HTTPException(404, "Run not found.")
-        if row.revision != workflow.revision:
-            raise HTTPException(409, "Workflow changed. Run a new preview before sending.")
-        if schedule_generation is not None:
-            schedule = db.get(Schedule, workflow_id)
-            if (not schedule or not schedule.enabled or not schedule.deliver
-                    or schedule.revision != row.revision or schedule.generation != schedule_generation):
-                raise HTTPException(409, "Scheduled delivery is disabled.")
-        definition = Definition.model_validate(row.definition)
-        verify_sources(db, user, definition)
-        action = next((node for node in definition.nodes if isinstance(node, Action)), None)
-        preview = next((node["action"] for node in row.logic if "action" in node), None)
-        if action is None or preview is None:
-            raise HTTPException(422, "This run has no report to send.")
-        tool = action_integration(db, user, action.integration_id, action.integration_version)
-        visible = set(db.scalars(visible_messages(row.channel_id, row.thread_id).where(
-            HubLineMessage.id.in_(preview["input_ids"]),
-        )))
-        if not set(preview["input_ids"]) <= visible:
-            raise HTTPException(409, "Source messages changed. Run a new preview before sending.")
+        scoped, config, arguments = authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_id)
         existing = db.get(Delivery, run_id)
         if existing is not None:
             return {"status": current_delivery_status(existing)}
         key = "convoflow-" + uuid4().hex
         db.add(Delivery(run_id=run_id, status="sending", key=key, started_at=now_utc()))
-        config, arguments = tool.config, preview["arguments"]
 
+    if scoped:
+        try:
+            with get_db() as db:
+                # Keep the channel and destination locks through the bounded outbound request.
+                _, config, arguments = authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_id)
+                status = asyncio.run(send_report(config, arguments, key))
+                db.get(Delivery, run_id).status = status
+                return {"status": status}
+        except HTTPException:
+            with get_db() as db:
+                db.get(Delivery, run_id).status = "blocked"
+            raise
     status = asyncio.run(send_report(config, arguments, key))
     with get_db() as db:
         receipt = db.get(Delivery, run_id)
@@ -723,7 +1152,7 @@ def get_run(workflow_id: int, run_id: int, user: str = Depends(get_current_user)
 
 
 def artifact_access(db: Session, user: str, run: Run):
-    receive_access(db, run.channel_id, user)
+    source_channel(db, user, run.channel_id, db.get(WorkspaceWorkflow, run.workflow_id))
     if run.thread_id is not None:
         require_thread(db, run.channel_id, run.thread_id)
     entry = next((node["artifacts"] for node in run.logic if "artifacts" in node), None)

@@ -121,14 +121,18 @@ export function isKnowledgeTool(tool: WorkflowTool): boolean {
   return tool.type === "okf_knowledge_graph" || tool.type === "gemini_file_search";
 }
 
-export async function workflowRequest(path: string, init?: RequestInit): Promise<unknown> {
+export async function workflowFetch(path: string, init?: RequestInit): Promise<Response> {
   const { getApiBaseUrl } = await import("@/lib/api");
-  const response = await fetch(`${getApiBaseUrl()}/api/admin${path}`, {
+  return fetch(`${getApiBaseUrl()}/api/admin${path}`, {
     ...init,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${localStorage.getItem("adminToken")}`, ...init?.headers },
     cache: "no-store",
     credentials: "include",
   });
+}
+
+export async function workflowRequest(path: string, init?: RequestInit): Promise<unknown> {
+  const response = await workflowFetch(path, init);
   const data: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = isRecord(data) && typeof data.detail === "string" ? data.detail : "Request failed. Try again.";

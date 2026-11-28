@@ -1,3 +1,5 @@
+import { parseKnowledgeProductCarousel } from "./product-presentations";
+
 type Row = Record<string, unknown>;
 type Mode = "AI" | "MANUAL" | "OFFLINE";
 type Channel = { id: number; name: string; active: boolean; type: "web_widget" | "line" | "facebook"; inboxAvailable: boolean };
@@ -59,11 +61,13 @@ export function parseConversation(value: unknown) {
       || typeof message.at !== "string" || !(message.role === "user" || message.role === "assistant")
       || !(message.sender === null || typeof message.sender === "string")) throw new Error("Invalid message");
     return { id: message.id, text: message.text, at: message.at, role: message.role, sender: message.sender,
+      senderKey: typeof message.sender_key === "string" ? message.sender_key : null,
       hasImage: message.has_image === true,
+      carousel: message.role === "assistant" ? parseKnowledgeProductCarousel(message.carousel) : null,
       attachment: message.attachment == null ? null : parseAttachment(message.attachment),
       status: typeof message.delivery_status === "string" ? message.delivery_status : null };
   });
-  return { mode: value.mode, operator: value.operator, canReply: value.can_reply, canEnableAi: value.can_enable_ai === true, messages, before: value.next_before,
+  return { mode: value.mode, operator: value.operator, canReply: value.can_reply, canOperate: value.can_operate !== false, canEnableAi: value.can_enable_ai === true, messages, before: value.next_before,
     title: typeof value.title === "string" ? value.title : null, sourceKind: sourceKind(value.source_kind) };
 }
 

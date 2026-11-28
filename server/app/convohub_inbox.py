@@ -5,11 +5,13 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from app.auth import get_current_user
 from app.channel_overview import FIELDS as MESSAGING_FIELDS
+from app.carousel_marker import MARKER
 from app.convohub_media import preview_bytes
+from app.convohub_products import restore_carousel
 from app.database import has_team_access
 from app.db_config import get_db
 from app.orm_models import ApiKey, ChannelConfig, Conversation, ConversationMessage
@@ -104,23 +106,34 @@ def check_channel(db, team_id: int, channel_id: int):
 @router.get("/channels/{channel_id}/conversations")
 def conversations(
     team_id: int, channel_id: int, user: str = Depends(require_operator),
-    before: int | None = Query(None, gt=0),
+    before: int | None = Query(None, gt=0), active_only: bool = False,
 ):
-
     latest = select(ConversationMessage.id).where(
         ConversationMessage.conversation_id == Conversation.id,
         ConversationMessage.role.in_(("user", "assistant")),
     ).order_by(ConversationMessage.id.desc()).limit(1).correlate(Conversation).scalar_subquery()
-    query = select(Conversation, func.substr(ConversationMessage.content, 1, 160), ConversationMessage.timestamp).join(
+    preview = case(
+        (ConversationMessage.role == "assistant", func.replace(ConversationMessage.content, MARKER, "")),
+        else_=ConversationMessage.content,
+    )
+    query = select(Conversation, func.substr(preview, 1, 160), ConversationMessage.timestamp).join(
         ConversationMessage, ConversationMessage.id == latest,
     ).where(*channel_filter(team_id, channel_id))
     if before is not None:
         query = query.where(ConversationMessage.id < before)
     with get_db() as db:
         check_channel(db, team_id, channel_id)
-        rows = list(db.execute(query.add_columns(ConversationMessage.id).order_by(
-            ConversationMessage.id.desc(),
-        ).limit(PAGE_SIZE + 1)))
+        query = query.add_columns(ConversationMessage.id).order_by(ConversationMessage.id.desc())
+        if active_only:
+            active_sessions = [
+                session.session_id for session in session_manager.get_all_sessions(team_agent_id=team_id)
+                if session.channel_type == CHAT_CHANNEL and session.api_key_id == channel_id
+                and session.session_id in session_manager.active_helpers
+            ]
+            rows = db.execute(query.where(Conversation.session_id.in_(active_sessions))) if active_sessions else []
+            return {"items": [conversation_summary(record, preview, timestamp)
+                              for record, preview, timestamp, _ in rows if live_chat(record)], "next_before": None}
+        rows = list(db.execute(query.limit(PAGE_SIZE + 1)))
         return {
             "items": [conversation_summary(record, preview, timestamp) for record, preview, timestamp, _ in rows[:PAGE_SIZE]],
             "next_before": rows[PAGE_SIZE - 1][3] if len(rows) > PAGE_SIZE else None,
@@ -146,6 +159,7 @@ def conversation(
             ConversationMessage.id, ConversationMessage.role, ConversationMessage.content,
             ConversationMessage.timestamp, ConversationMessage.agent_name,
             ConversationMessage.tool_calls["convohub_image"]["kind"].as_string().label("image_kind"),
+            ConversationMessage.tool_calls["convohub_carousel"].label("carousel"),
         ).where(
             ConversationMessage.conversation_id == record.id,
             ConversationMessage.role.in_(("user", "assistant")),
@@ -158,10 +172,12 @@ def conversation(
             "mode": summary["mode"], "operator": summary["operator"],
             "can_reply": summary["operator"] == user and summary["mode"] == "MANUAL",
             "messages": [{
-                "id": message.id, "role": message.role, "text": message.content,
+                "id": message.id, "role": message.role,
+                "text": message.content.replace(MARKER, "").rstrip() if message.role == "assistant" else message.content,
                 "at": message.timestamp.isoformat(),
                 "sender": message.agent_name,
                 "has_image": message.role == "user" and message.image_kind == "jpeg",
+                "carousel": restore_carousel(message.carousel, team_id) if message.role == "assistant" else None,
             } for message in reversed(messages[:MESSAGE_LIMIT])],
             "next_before": messages[MESSAGE_LIMIT - 1].id if len(messages) > MESSAGE_LIMIT else None,
         }

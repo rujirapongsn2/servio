@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { getApiBaseUrl } from "@/lib/api";
@@ -21,7 +22,8 @@ function parseSettings(value: unknown) {
 
 const input = "mt-1 block w-full rounded-lg border border-control bg-surface px-3 py-2 text-sm text-fg";
 
-export function RegistryLineSettings({ channelId, onSaved }: { channelId: number; onSaved: () => void }) {
+export function RegistryLineSettings({ channelId, onSaved, workspaceId }: { channelId: number; onSaved: () => void; workspaceId: number | null }) {
+  const workspaceManaged = workspaceId !== null;
   const { locale } = useAdminLocale();
   const tr = (th: string, en: string) => locale === "th" ? th : en;
   const path = `/convohub/registry/${channelId}/line/settings`;
@@ -115,7 +117,7 @@ export function RegistryLineSettings({ channelId, onSaved }: { channelId: number
           <div className="flex flex-wrap items-center gap-3">
             <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={enabled}
               onChange={event => setEnabled(event.target.checked)} />{tr("เปิดรับและตอบข้อความ", "Enable receiving and replying")}</label>
-            <Button type="submit" disabled={busy || ((!settings.botId || replacing) && !(secret.trim() && token.trim()))}>
+            <Button type="submit" data-viewer-action-bypass={workspaceManaged} disabled={busy || ((!settings.botId || replacing) && !(secret.trim() && token.trim()))}>
               {busy ? tr("กำลังตรวจสอบ…", "Checking…") : tr("บันทึกการเชื่อมต่อ", "Save connection")}
             </Button>
           </div>
@@ -163,7 +165,10 @@ export function RegistryLineSettings({ channelId, onSaved }: { channelId: number
           "If LINE sends a duplicate canned reply, turn off Auto-response messages under Response settings in LINE Official Account Manager.")}</p>
       </SettingsSection>
       <SettingsSection step={4} title={tr("การตอบด้วย AI", "AI replies")} status={tr("ไม่บังคับ", "Optional")}>
-        <LineAgentSettings key={settings.botId ?? "draft"} channelId={channelId} />
+        <LineAgentSettings key={settings.botId ?? "draft"} channelId={channelId} workspaceManaged={workspaceManaged} />
+        {workspaceManaged && <Link className="text-sm text-brand underline" href={`/admin/people-access?workspace=${workspaceId}&tab=teams`}>
+          {tr("จัดการทีมผู้ช่วย AI ใน Workspace", "Manage Workspace Team Agents")}
+        </Link>}
       </SettingsSection>
     </>}
     {settings?.enabled && message?.area === "connection" && !message.error && <p role="status" className="sr-only">{message.text}</p>}

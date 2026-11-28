@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import json
 import os
 from uuid import uuid4
 
@@ -12,9 +13,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app import admin_routes, convoflow, convoflow_action, convoflow_worker
+from app.convoflow_action import WorkspaceDestination
 from app.convoflow_artifacts import ArtifactFile, MIME_TYPES
 from app.convoflow_schedule_types import Delivery, Job, Schedule, ScheduleInput, next_occurrence
-from app.convohub_registry import HubChannel, HubGrant, HubLineAccount, RegistryBase
+from app.auth import create_access_token
+from server import enforce_admin_scope
+from app.convohub_registry import Workspace, WorkspaceAccess, WorkspaceChannel, HubChannel, HubGrant, HubLineAccount, RegistryBase
 from app.convohub_registry_line import HubLineMessage, HubLineThread
 from app.orm_models import Admin, ApiKey, TeamAgent, TeamToolAssignment, Tool
 
@@ -39,7 +43,7 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.Run, Schedule, Job, Delivery, ArtifactFile, Tool, TeamToolAssignment):
+        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, Schedule, Job, Delivery, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
             model.__table__.create(engine)
         RegistryBase.metadata.create_all(engine)
 
@@ -81,6 +85,7 @@ def client(monkeypatch):
         monkeypatch.setattr(convoflow_action, "get_accessible_team_ids", lambda user, role: None if user == "owner" else [])
         monkeypatch.setattr(convoflow, "is_viewer_only_user", lambda user: user == "viewer")
         app = FastAPI()
+        app.middleware("http")(enforce_admin_scope)
         app.include_router(admin_routes.router)
         actor = ["owner"]
         app.dependency_overrides[convoflow.get_current_user] = lambda: actor[0]
@@ -226,6 +231,183 @@ def logic_draft():
     return payload
 
 
+def test_repeated_conditions_run_with_their_own_thresholds(client):
+    api, _, _ = client
+    payload = draft(room=None)
+    definition = payload["definition"]
+    for index, minimum in enumerate((1, 2, 3, 4, 5, 6, 7), 1):
+        key = "condition" if index == 1 else f"condition-{index}"
+        parent = "keyword" if index == 1 else definition["nodes"][-1]["id"]
+        definition["nodes"].append({"kind": "condition", "id": key, "x": 0, "y": index * 200, "minimum": minimum})
+        branch = None if index == 1 else ("true" if index <= 3 else "false")
+        definition["edges"].append({"source": parent, "target": key, "branch": branch})
+    created = api.post(WORKFLOWS, json=payload)
+    assert created.status_code == 201, created.text
+    path = f"{WORKFLOWS}/{created.json()['id']}"
+    result = api.post(path + "/runs", json={"revision": 1})
+    assert result.status_code == 201, result.text
+    trace = result.json()["logic"]
+    assert [node["node_id"] for node in trace] == ["condition", *(f"condition-{i}" for i in range(2, 8))]
+    assert [next(branch["key"] for branch in node["branches"] if branch["selected"]) for node in trace] == [
+        "true", "true", "false", "false", "false", "false", "false",
+    ]
+    assert api.get(path + "/runs/latest").json()["logic"] == trace
+
+
+def test_manual_run_stream_emits_node_states_and_persists_final_history(client):
+    api, actor, _ = client
+    payload = draft(room=None)
+    graph = payload["definition"]
+    graph["nodes"].extend([
+        {"kind": "condition", "id": "condition", "x": 0, "y": 0, "minimum": 1},
+        {"kind": "condition", "id": "condition-2", "x": 0, "y": 200, "minimum": 5},
+        {"kind": "summary", "id": "summary", "x": 0, "y": 400},
+    ])
+    graph["edges"].extend([
+        {"source": "keyword", "target": "condition"},
+        {"source": "condition", "target": "condition-2", "branch": "true"},
+        {"source": "condition", "target": "summary", "branch": "false"},
+    ])
+    created = api.post(WORKFLOWS, json=payload)
+    path = f"{WORKFLOWS}/{created.json()['id']}/runs"
+    assert created.status_code == 201, created.text
+    actor[0] = "other"
+    assert [json.loads(line) for line in api.post(path + "/stream", json={"revision": 1}).iter_lines()] == [
+        {"type": "error", "detail": "Workflow not found."},
+    ]
+    actor[0] = "owner"
+    with api.stream("POST", path + "/stream", json={"revision": 1}) as response:
+        assert response.status_code == 200
+        assert response.headers["x-accel-buffering"] == "no"
+        assert response.headers["content-type"].startswith("application/x-ndjson")
+        events = [json.loads(line) for line in response.iter_lines()]
+    states = [(event["node_id"], event["status"]) for event in events[:-1]]
+    assert states == [
+        ("manual", "running"), ("manual", "succeeded"), ("source", "running"), ("source", "succeeded"),
+        ("window", "running"), ("window", "succeeded"), ("keyword", "running"), ("keyword", "succeeded"),
+        ("condition", "running"), ("condition", "succeeded"), ("condition-2", "running"),
+        ("condition-2", "succeeded"), ("summary", "skipped"),
+    ]
+    assert events[-3]["branches"] == ["false"]
+    result = events[-1]["run"]
+    assert events[-1]["type"] == "result"
+    assert api.get(path + "/latest").json() == result
+    assert result["node_progress"][-1] == {"node_id": "summary", "status": "skipped", "branches": []}
+
+
+def test_manual_run_stream_reports_failure_without_exposing_exception(client, monkeypatch):
+    api, _, _ = client
+    created = api.post(WORKFLOWS, json=draft())
+    path = f"{WORKFLOWS}/{created.json()['id']}/runs"
+
+    def fail(*args):
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(convoflow, "read_matches", fail)
+    response = api.post(path + "/stream", json={"revision": 1})
+    events = [json.loads(line) for line in response.iter_lines()]
+    assert [(event["node_id"], event["status"]) for event in events[-5:-1]] == [
+        ("window", "running"), ("window", "succeeded"), ("keyword", "running"), ("keyword", "failed"),
+    ]
+    assert events[-1] == {"type": "error", "detail": "Workflow execution failed."}
+    assert "private detail" not in response.text
+    assert api.get(path + "/latest").json() is None
+
+
+@pytest.mark.parametrize("operator,upstream,term,match,expected", [
+    ("all", "true", "CASE", "contains", "true"),
+    ("all", "false", "CASE", "contains", "false"),
+    ("any", "false", "CASE", "contains", "true"),
+    ("all", "true", "unrelated", "not_contains", "true"),
+    ("all", "true", "CASE", "not_contains", "false"),
+    ("any", "false", "removed secret", "contains", "false"),
+])
+def test_if_else_combines_count_keyword_and_upstream_branch(client, operator, upstream, term, match, expected):
+    api, _, db_session = client
+    payload = draft(room=None)
+    with db_session() as db:
+        db.get(HubLineMessage, 7).text = "CASE 50% removed secret"
+    graph = payload["definition"]
+    graph["nodes"].extend([
+        {"kind": "condition", "id": "condition", "x": 0, "y": 0, "minimum": 2},
+        {"kind": "condition", "id": "condition-2", "x": 0, "y": 0, "conditions": {
+            "operator": operator, "rules": [
+                {"kind": "count", "minimum": 2 if operator == "all" else 3},
+                {"kind": "keyword", "term": term, "match": match},
+                {"kind": "branch", "node_id": "condition", "branch": upstream},
+            ],
+        }},
+    ])
+    graph["edges"].extend([
+        {"source": "keyword", "target": "condition"},
+        {"source": "condition", "target": "condition-2", "branch": "true"},
+    ])
+    saved = api.post(WORKFLOWS, json=payload)
+    assert saved.status_code == 201, saved.text
+    result = api.post(f"{WORKFLOWS}/{saved.json()['id']}/runs", json={"revision": 1})
+    assert result.status_code == 201, result.text
+    result_node = result.json()["logic"][1]
+    assert result_node["condition_group"] is True and result_node["node_id"] == "condition-2"
+    chosen = next(branch for branch in result_node["branches"] if branch["selected"])
+    assert chosen["key"] == expected and set(chosen["message_ids"]) == {1, 3}
+
+
+@pytest.mark.parametrize("rule", [
+    {"kind": "branch", "node_id": "condition", "branch": "true"},
+    {"kind": "branch", "node_id": "window", "branch": "true"},
+    {"kind": "keyword", "term": "  "},
+])
+def test_if_else_rejects_unusable_conditions_before_run(client, rule):
+    api, _, _ = client
+    payload = draft()
+    graph = payload["definition"]
+    graph["nodes"].append({"kind": "condition", "id": "condition", "x": 0, "y": 0,
+                           "conditions": {"rules": [rule]}})
+    graph["edges"].append({"source": "keyword", "target": "condition"})
+    saved = api.post(WORKFLOWS, json=payload)
+    assert saved.status_code == 201
+    assert api.post(f"{WORKFLOWS}/{saved.json()['id']}/runs", json={"revision": 1}).status_code == 422
+
+
+def test_artifact_uses_its_connected_summary_when_two_summaries_execute(client, monkeypatch):
+    api, _, _ = client
+    payload = draft(room=None)
+    graph = payload["definition"]
+    graph["nodes"].extend([
+        {"kind": "choice", "id": "choice", "x": 0, "y": 0},
+        {"kind": "summary", "id": "summary", "x": 0, "y": 0, "language": "en", "focus": "First"},
+        {"kind": "summary", "id": "summary-2", "x": 0, "y": 100, "language": "th", "focus": "Second"},
+        {"kind": "artifacts", "id": "artifacts", "x": 0, "y": 0, "formats": ["md"]},
+    ])
+    graph["edges"].extend([
+        {"source": "keyword", "target": "choice"},
+        {"source": "choice", "target": "summary", "branch": "complaint"},
+        {"source": "choice", "target": "summary-2", "branch": "product_info"},
+        {"source": "summary-2", "target": "artifacts", "branch": "artifacts"},
+    ])
+    answers = iter(["complaint", "product_info"])
+
+    async def decide(*args):
+        return next(answers)
+
+    async def summarize(excerpts, *, language, focus):
+        ids = [entry["id"] for entry in excerpts]
+        return {"status": "ready", "points": [{"text": focus, "message_ids": ids}], "limited": False, "input_ids": ids}
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    created = api.post(WORKFLOWS, json=payload)
+    assert created.status_code == 201, created.text
+    path = f"{WORKFLOWS}/{created.json()['id']}"
+    result = api.post(path + "/runs", json={"revision": 1})
+    assert result.status_code == 201, result.text
+    run = result.json()
+    assert [entry["node_id"] for entry in run["logic"]] == ["choice", "summary", "summary-2", "artifacts"]
+    report = api.get(f"{path}/runs/{run['id']}/artifacts/md")
+    assert report.status_code == 200
+    assert "ผลสรุป" in report.text and "Second" in report.text and "First" not in report.text
+
+
 def test_logic_routes_scoped_conversations_and_persists_results(client, monkeypatch):
     api, _, _ = client
     calls = []
@@ -251,6 +433,41 @@ def test_logic_routes_scoped_conversations_and_persists_results(client, monkeypa
     assert next(out for out in trace[1]["branches"] if out["key"] == "product_usage")["room_count"] == 2
     assert trace[2]["branches"][0] == {"key": "true", "selected": True, "room_count": 2, "message_ids": [3, 1]}
     assert api.get(f"{path}/latest").json()["logic"] == trace
+
+
+def test_custom_choice_routes_stable_key_and_keeps_historical_label(client, monkeypatch):
+    api, _, _ = client
+    payload = logic_draft()
+    choice_node = next(node for node in payload["definition"]["nodes"] if node["kind"] == "choice")
+    choice_node["decision"] = {
+        "options": [{"key": "shipping", "label": "การจัดส่ง"}, {"key": "returns", "label": "คืนสินค้า"}],
+        "min_confidence": .8,
+    }
+    edge = next(edge for edge in payload["definition"]["edges"] if edge["source"] == "choice")
+    edge["branch"] = "shipping"
+    assert len(api.get(URL + "/choice-defaults").json()) == 4
+
+    async def decide(context, rule=None, *, choice=None):
+        if rule:
+            return "match"
+        assert choice.min_confidence == .8
+        return "shipping"
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    saved = api.post(WORKFLOWS, json=payload)
+    assert saved.status_code == 201, saved.text
+    path = f"{WORKFLOWS}/{saved.json()['id']}"
+    run = api.post(path + "/runs", json={"revision": 1})
+    assert run.status_code == 201, run.text
+    branch = run.json()["logic"][1]["branches"][0]
+    assert (branch["key"], branch["label"], branch["room_count"]) == ("shipping", "การจัดส่ง", 2)
+    assert run.json()["logic"][2]["branches"][0]["selected"] is True
+    choice_node["decision"]["options"][0]["label"] = "ติดตามการจัดส่ง"
+    assert api.put(path, json={**payload, "revision": 1}).status_code == 200
+    assert api.get(path + "/runs/latest").json()["logic"][1]["branches"][0]["label"] == "การจัดส่ง"
+    edge["branch"] = "missing"
+    assert api.put(path, json={**payload, "revision": 2}).status_code == 200
+    assert api.post(path + "/runs", json={"revision": 3}).status_code == 422
 
 
 @pytest.mark.parametrize("outcome", ["uncertain", "error"])
@@ -579,3 +796,186 @@ def test_artifacts_can_run_alongside_action_and_isolate_a_format_failure(client,
     result = nodes[-2]["artifacts"]
     assert result["status"] == "partial" and result["failed"] == ["pdf"]
     assert [item["format"] for item in result["files"]] == ["md"]
+
+
+def test_workspace_flow_pins_sources_and_rechecks_run_and_artifact_access(client, monkeypatch):
+    api, actor, db_session = client
+    personal = api.post(WORKFLOWS, json=draft()).json()["id"]
+    with db_session() as db:
+        db.add_all([Admin(id=3, username="manager", password_hash="unused"),
+                    Admin(id=4, username="auditor", password_hash="unused")])
+        db.add_all([Workspace(id=11, name="Shop A", owner_id=1), Workspace(id=22, name="Shop B", owner_id=2)])
+        db.add(HubChannel(id=3, name="Shop A restricted", kind="line"))
+        db.flush()
+        db.add_all([WorkspaceChannel(channel_id=num, workspace_id=scope) for num, scope in [(1, 11), (2, 22), (3, 11)]])
+        db.add(HubLineAccount(channel_id=3, credentials="fixture", enabled=True))
+        db.flush()
+        db.add_all([WorkspaceAccess(channel_id=1, user_id=3, role="manager"),
+                    WorkspaceAccess(channel_id=3, user_id=3, role="viewer"),
+                    WorkspaceAccess(channel_id=1, user_id=4, role="viewer")])
+
+    async def summarize(excerpts, **_):
+        key = excerpts[0]["id"]
+        return {"status": "ready", "limited": False, "input_ids": [key],
+                "points": [{"text": "Scoped order question", "message_ids": [key]}]}
+
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    monkeypatch.setattr(convoflow, "is_viewer_only_user", lambda user: user == "manager")
+    payload = draft()
+    payload["definition"]["nodes"].extend([
+        {"kind": "summary", "id": "summary", "x": 0, "y": 0},
+        {"kind": "artifacts", "id": "artifacts", "x": 0, "y": 0, "formats": ["md"]},
+    ])
+    payload["definition"]["edges"].extend([
+        {"source": "keyword", "target": "summary"},
+        {"source": "summary", "target": "artifacts", "branch": "artifacts"},
+    ])
+    actor[0] = "manager"
+    headers = {"Authorization": "Bearer " + create_access_token({"sub": actor[0], "is_workspace_only": True})}
+    workspace = {"workspace_id": 11}
+    assert api.get(f"{URL}/scopes", headers=headers).json() == {"personal": False, "workspaces": [{"id": 11, "name": "Shop A"}]}
+    assert api.get(f"{URL}/sources", params=workspace, headers=headers).json() == [{"id": 1, "name": "Test OA"}]
+    assert api.get(f"{URL}/sources", params={"workspace_id": 22}, headers=headers).status_code == 404
+    assert api.get(f"{URL}/sources/3/rooms", params=workspace, headers=headers).status_code == 404
+    assert api.get(f"{URL}/sources/1/rooms", headers=headers).status_code == 404
+    assert [row["id"] for row in api.get(f"{URL}/sources/1/rooms", params=workspace, headers=headers).json()["items"]] == [11, 12]
+    assert api.post(WORKFLOWS, json=payload, headers=headers).status_code == 404
+    assert api.post(WORKFLOWS, json={**draft(channel=2, room=21), **workspace}, headers=headers).status_code == 404
+    assert api.post(WORKFLOWS, json={**draft(channel=1, room=21), **workspace}, headers=headers).status_code == 404
+    assert api.post(f"{WORKFLOWS}/{personal}/runs/stream", json={"revision": 1}, headers=headers).json()["type"] == "error"
+
+    created = api.post(WORKFLOWS, json={**payload, **workspace}, headers=headers)
+    assert created.status_code == 201, created.text
+    key = created.json()["id"]
+    assert created.json()["workspace_id"] == 11 and created.json()["channel_id"] == 1
+    with db_session() as db:
+        assert db.get(convoflow.Workflow, key).owner_id == 1
+    path = f"{WORKFLOWS}/{key}"
+    assert [row["id"] for row in api.get(WORKFLOWS, params=workspace, headers=headers).json()] == [key]
+    assert api.get(WORKFLOWS, headers=headers).json() == []
+    assert api.put(path, json={**draft(channel=3, room=None), "revision": 1}, headers=headers).status_code == 404
+    edited = api.put(path, json={**payload, "name": "Workspace order report", "revision": 1}, headers=headers)
+    assert edited.status_code == 200, edited.text
+    forbidden = draft()
+    forbidden["definition"]["nodes"].append({"kind": "action", "id": "action", "x": 0, "y": 0,
+                                                  "integration_id": 999, "integration_version": "unapproved"})
+    assert api.put(path, json={**forbidden, "revision": 2}, headers=headers).status_code == 409
+    assert api.get(path + "/schedule", headers=headers).json() == {"config": None, "last": None}
+
+    streamed = api.post(path + "/runs/stream", json={"revision": 2}, headers=headers)
+    assert streamed.status_code == 200
+    events = [json.loads(entry) for entry in streamed.text.splitlines()]
+    assert events[-1]["type"] == "result", events[-1]
+    run = events[-1]["run"]
+    assert [row["id"] for row in run["messages"]] == [1]
+    run_path = f"{path}/runs/{run['id']}"
+    file_path = run_path + "/artifacts/md"
+    downloaded = api.get(file_path, headers=headers)
+    assert downloaded.status_code == 200
+    assert b"Scoped order question" in downloaded.content
+    assert api.get(f"{path}/runs", headers=headers).json()[0]["id"] == run["id"]
+    assert api.get(f"{path}/artifacts", headers=headers).json()["items"][0]["run_id"] == run["id"]
+    assert api.post(run_path + "/deliver", headers=headers).status_code == 422
+
+    actor[0] = "owner"
+    assert api.get(file_path).content == downloaded.content
+    assert [row["id"] for row in api.get(WORKFLOWS).json()] == [personal]
+    for unauthorized in ("other", "auditor"):
+        actor[0] = unauthorized
+        for endpoint in (f"{path}/runs", f"{path}/runs/latest", run_path, f"{path}/artifacts", file_path):
+            assert api.get(endpoint).status_code == 404
+        assert api.post(f"{path}/runs", json={"revision": 2}).status_code == 404
+
+    async def revoke_after_start(excerpts, **kwargs):
+        with db_session() as db:
+            db.delete(db.get(WorkspaceAccess, (1, 3)))
+        return await summarize(excerpts, **kwargs)
+
+    monkeypatch.setattr(convoflow, "summarize", revoke_after_start)
+    actor[0] = "manager"
+    assert api.post(path + "/runs", json={"revision": 2}, headers=headers).status_code == 404
+    for endpoint in (f"{path}/runs", run_path, f"{path}/artifacts", file_path):
+        assert api.get(endpoint, headers=headers).status_code == 404
+    actor[0] = "owner"
+    assert [row["id"] for row in api.get(f"{path}/runs").json()] == [run["id"]]
+
+
+@pytest.mark.parametrize("revoked", ["manager_before_run", "destination_before_run", "destination_before_send", "tool_changed", None])
+def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
+    api, actor, db_session = client
+    payload = {**action_draft(api, db_session, monkeypatch), "workspace_id": 11}
+    with db_session() as db:
+        db.get(Tool, 9).created_by_admin_id = 1
+        db.add(Admin(id=3, username="manager", password_hash="unused"))
+        db.add_all([Workspace(id=11, name="Shop A", owner_id=1), Workspace(id=22, name="Shop B", owner_id=2)])
+        db.flush()
+        db.add_all([WorkspaceChannel(channel_id=1, workspace_id=11), WorkspaceChannel(channel_id=2, workspace_id=22)])
+        db.flush()
+        db.add(WorkspaceAccess(channel_id=1, user_id=3, role="manager"))
+        db.flush()
+        payload["definition"]["nodes"][-1]["integration_version"] = convoflow_action.version(db.get(Tool, 9))
+    grants = f"{URL}/workspaces/11/channels/1/destinations"
+    integration_list = f"{URL}/integrations?workspace_id=11&channel_id=1"
+    assert api.get(integration_list).json() == []
+    assert api.put(grants + "/9").status_code == 204
+    actor[0] = "other"
+    assert api.get(grants).status_code == 404
+    assert api.get(integration_list).status_code == 404
+    assert api.put(f"{URL}/workspaces/22/channels/2/destinations/9").status_code == 404
+    assert api.get(f"{URL}/integrations?workspace_id=22&channel_id=2").json() == []
+    actor[0] = "manager"
+    assert api.put(grants + "/9").status_code == 404
+    assert api.get(integration_list).json() == [{
+        "id": 9, "name": "Mock Report Destination", "version": payload["definition"]["nodes"][-1]["integration_version"],
+    }]
+    created = api.post(WORKFLOWS, json=payload)
+    assert created.status_code == 201, created.text
+    workflow_id = created.json()["id"]
+    path = f"{WORKFLOWS}/{workflow_id}/schedule"
+    assert api.put(path, json={"enabled": True, "local_time": "19:01", "revision": 1, "deliver": True}).status_code == 200
+    with db_session() as db:
+        assert db.get(Schedule, workflow_id).run_as_id == 3
+
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    job_id = convoflow_worker.claim(due)
+
+    def revoke_destination():
+        actor[0] = "owner"
+        assert api.delete(grants + "/9").status_code == 204
+        assert api.get(integration_list).json() == []
+
+    if revoked == "manager_before_run":
+        with db_session() as db:
+            db.delete(db.get(WorkspaceAccess, (1, 3)))
+    if revoked == "destination_before_run":
+        revoke_destination()
+    if revoked == "tool_changed":
+        with db_session() as db:
+            db.get(Tool, 9).updated_at += timedelta(seconds=1)
+    if revoked == "destination_before_send":
+        build_run = convoflow_worker.build_run
+
+        def build_then_revoke(*args, **kwargs):
+            result = build_run(*args, **kwargs)
+            revoke_destination()
+            return result
+
+        monkeypatch.setattr(convoflow_worker, "build_run", build_then_revoke)
+    calls = []
+
+    async def send(config, args, key):
+        calls.append(args["report"])
+        return "sent"
+
+    monkeypatch.setattr(convoflow, "send_report", send)
+    convoflow_worker.process(job_id)
+    with db_session() as db:
+        job = db.get(Job, job_id)
+        expected_run = revoked in (None, "destination_before_send")
+        assert job.status == ("succeeded" if revoked is None else "blocked")
+        assert db.get(Schedule, workflow_id).enabled == (revoked is None)
+        assert (job.run_id is not None) == expected_run
+        assert (db.scalar(select(convoflow.Run.id).where(convoflow.Run.workflow_id == workflow_id)) is not None) == expected_run
+        assert (db.scalar(select(Delivery.status)) == "sent") == (revoked is None)
+    assert calls == (["Synthetic report"] if revoked is None else [])

@@ -1,7 +1,7 @@
-import type { Definition, StepKind } from "./model";
+import { nodeOutputs, upstreamBranchNodes, type Definition, type StepKind } from "./model";
 
 type Issue = {
-  code: "missing" | "connect" | "channel" | "rule" | "integration" | "formats" | "keywords";
+  code: "missing" | "connect" | "channel" | "rule" | "integration" | "formats" | "keywords" | "choice_names" | "choice_thresholds" | "condition_keyword" | "condition_branch";
   kind: StepKind;
   nodeId?: string;
   from?: StepKind;
@@ -43,6 +43,31 @@ export function workflowIssues(definition: Definition): Issue[] {
     switch (node.kind) {
       case "source": if (node.channel_id === null) issues.push({ ...issue, code: "channel" }); break;
       case "semantic": if (!node.rule.trim()) issues.push({ ...issue, code: "rule" }); break;
+      case "condition": {
+        if (!node.conditions) break;
+        const sources = upstreamBranchNodes(definition, node.id);
+        if (node.conditions.rules.some(rule => rule.kind === "keyword" && !rule.term.trim())) {
+          issues.push({ ...issue, code: "condition_keyword" });
+        }
+        if (node.conditions.rules.some(rule => {
+          if (rule.kind !== "branch") return false;
+          const source = sources.find(source => source.id === rule.node_id);
+          return !source || !rule.branch || !nodeOutputs(source)?.includes(rule.branch);
+        })) issues.push({ ...issue, code: "condition_branch" });
+        break;
+      }
+      case "choice": {
+        if (!node.decision) break;
+        const labels = node.decision.options.map(option => option.label.trim().toLowerCase());
+        if (labels.some(label => !label) || new Set(labels).size !== labels.length) {
+          issues.push({ ...issue, code: "choice_names" });
+        }
+        if ([node.decision.min_confidence, node.decision.min_probability, node.decision.min_margin]
+          .some(value => value !== null && (!Number.isFinite(value) || value < 0 || value > 1))) {
+          issues.push({ ...issue, code: "choice_thresholds" });
+        }
+        break;
+      }
       case "action": if (!node.integration_id || !node.integration_version) issues.push({ ...issue, code: "integration" }); break;
       case "artifacts": if (!node.formats.length) issues.push({ ...issue, code: "formats" }); break;
       case "keyword": if (node.words.length > 10 || node.words.some(word => word.length > 100)) issues.push({ ...issue, code: "keywords" }); break;

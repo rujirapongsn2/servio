@@ -8,7 +8,6 @@ import Link from "next/link";
 import type { LucideIcon } from "lucide-react";
 import {
   LayoutDashboard,
-  Activity,
   Inbox,
   Workflow,
   LineChart,
@@ -16,15 +15,27 @@ import {
   Settings,
   Phone,
   Users,
+  UserCog,
   Shield,
   Menu,
   ChevronLeft,
+  LogOut,
 } from "lucide-react";
 import { AdminLocaleProvider } from "@/lib/admin-locale";
 import { TeamProvider } from "@/lib/team-context";
 import TeamSwitcher from "@/components/TeamSwitcher";
 
-const OPERATOR_ALLOWED_PATHS = ["/admin/monitor", "/admin/convohub", "/admin/account"];
+type NavigationItem = {
+  href: string;
+  label: string;
+  icon: LucideIcon;
+  alternatePath?: string;
+  visible?: boolean;
+  beta?: boolean;
+};
+
+const WORKSPACE_ALLOWED_PATHS = ["/admin/analytics", "/admin/convoflow", "/admin/convohub", "/admin/people-access", "/admin/account"];
+const OPERATOR_ALLOWED_PATHS = ["/admin/convoflow", "/admin/convohub", "/admin/people-access", "/admin/account"];
 
 function shouldShowTeamContextSwitcher(pathname: string) {
   if (pathname.startsWith("/admin/tools/channels") || pathname.startsWith("/admin/tools/widget")) {
@@ -36,7 +47,7 @@ function shouldShowTeamContextSwitcher(pathname: string) {
     pathname.startsWith("/admin/tools/new") ||
     /^\/admin\/tools\/[^/]+$/.test(pathname) ||
     pathname.startsWith("/admin/monitor") ||
-    pathname.startsWith("/admin/analytics") ||
+    pathname.startsWith("/admin/analytics/legacy") ||
     /^\/admin\/agents\/[^/]+$/.test(pathname)
   );
 }
@@ -54,16 +65,21 @@ function AdminLayoutInner({
   const [username, setUsername] = useState("");
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [isOperatorOnly, setIsOperatorOnly] = useState(false);
+  const [canViewConvoSight, setCanViewConvoSight] = useState(false);
+  const [canViewWorkspaceFlows, setCanViewWorkspaceFlows] = useState(false);
+  const [isWorkspaceOnly, setIsWorkspaceOnly] = useState(false);
   const [isViewerOnly, setIsViewerOnly] = useState(false);
   const [canManageUsers, setCanManageUsers] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const publicPage = pathname === "/admin/login" || pathname === "/admin/accept-invite";
   const isWorkflow = /^\/admin\/teams\/\d+\/workflow$/.test(pathname);
-  const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels" || pathname === "/admin/convohub" || pathname === "/admin/convoflow";
+  const isConvoFlow = pathname === "/admin/convoflow";
+  const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels" || pathname === "/admin/convohub" || pathname === "/admin/people-access" || pathname.startsWith("/admin/analytics") || isConvoFlow;
 
   useEffect(() => {
     // Skip auth check for login page
-    if (pathname === "/admin/login") {
+    if (publicPage) {
       setIsLoading(false);
       return;
     }
@@ -81,12 +97,18 @@ function AdminLayoutInner({
     setUsername(storedUsername || "Admin");
     setIsSuperAdmin(localStorage.getItem("isSuperAdmin") === "1");
     setCanManageUsers(localStorage.getItem("canManageUsers") === "1");
+    const workspaceOnly = localStorage.getItem("isWorkspaceOnly") === "1";
+    setIsWorkspaceOnly(workspaceOnly);
     const operatorOnly = localStorage.getItem("isOperatorOnly") === "1";
     const viewerOnly = localStorage.getItem("isViewerOnly") === "1";
     setIsOperatorOnly(operatorOnly);
     setIsViewerOnly(viewerOnly);
-    if (operatorOnly && !OPERATOR_ALLOWED_PATHS.some((path) => pathname.startsWith(path))) {
-      router.push("/admin/monitor");
+    if (workspaceOnly && !WORKSPACE_ALLOWED_PATHS.includes(pathname)) {
+      router.replace("/admin/convohub");
+      return;
+    }
+    if (!workspaceOnly && operatorOnly && pathname !== "/admin/analytics" && !OPERATOR_ALLOWED_PATHS.some((path) => pathname.startsWith(path))) {
+      router.replace("/admin/convohub");
       return;
     }
     setIsLoading(false);
@@ -99,6 +121,11 @@ function AdminLayoutInner({
         if (!res.ok) return;
         const data = await res.json();
         const nextSuperAdmin = data.is_super_admin === true;
+        setCanViewConvoSight(data.can_view_convosight === true);
+        setCanViewWorkspaceFlows(data.can_view_workspace_flows === true);
+        const nextWorkspaceOnly = data.is_workspace_only === true;
+        setIsWorkspaceOnly(nextWorkspaceOnly);
+        localStorage.setItem("isWorkspaceOnly", nextWorkspaceOnly ? "1" : "0");
         const nextOperatorOnly = data.is_operator_only === true;
         const nextViewerOnly = data.is_viewer_only === true;
         const nextCanManageUsers = data.can_manage_users === true;
@@ -110,8 +137,10 @@ function AdminLayoutInner({
         localStorage.setItem("isOperatorOnly", nextOperatorOnly ? "1" : "0");
         localStorage.setItem("isViewerOnly", nextViewerOnly ? "1" : "0");
         localStorage.setItem("canManageUsers", nextCanManageUsers ? "1" : "0");
-        if (nextOperatorOnly && !OPERATOR_ALLOWED_PATHS.some((path) => pathname.startsWith(path))) {
-          router.push("/admin/monitor");
+        if (nextWorkspaceOnly && !WORKSPACE_ALLOWED_PATHS.includes(pathname)) {
+          router.replace("/admin/convohub");
+        } else if (!nextWorkspaceOnly && nextOperatorOnly && pathname !== "/admin/analytics" && !OPERATOR_ALLOWED_PATHS.some((path) => pathname.startsWith(path))) {
+          router.replace("/admin/convohub");
         }
       } catch {
         // Keep existing local access flags when refresh fails.
@@ -124,13 +153,14 @@ function AdminLayoutInner({
       const raw = localStorage.getItem("adminSidebarCollapsed");
       if (raw != null) setCollapsed(raw === "1" || raw === "true");
     } catch { }
-  }, [pathname, router]);
+  }, [pathname, publicPage, router]);
 
   const handleLogout = () => {
     localStorage.removeItem("adminToken");
     localStorage.removeItem("adminUsername");
     localStorage.removeItem("isSuperAdmin");
     localStorage.removeItem("isOperatorOnly");
+    localStorage.removeItem("isWorkspaceOnly");
     localStorage.removeItem("isViewerOnly");
     localStorage.removeItem("canManageUsers");
     router.push("/admin/login");
@@ -180,17 +210,15 @@ function AdminLayoutInner({
   }, [isViewerOnly, pathname, locale]);
 
   const toggleSidebar = () => {
-    setCollapsed((v) => {
-      const nv = !v;
-      try {
-        localStorage.setItem("adminSidebarCollapsed", nv ? "1" : "0");
-      } catch { }
-      return nv;
-    });
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      localStorage.setItem("adminSidebarCollapsed", next ? "1" : "0");
+    } catch { }
   };
 
   // Show loading or login page without layout
-  if (isLoading || pathname === "/admin/login") {
+  if (isLoading || publicPage) {
     return children;
   }
 
@@ -199,8 +227,37 @@ function AdminLayoutInner({
     return null;
   }
 
+  const navigation: { label: string; items: NavigationItem[] }[] = [
+    { label: copy.customerOperations, items: [
+      { href: "/admin/convohub", label: "ConvoHub", icon: Inbox },
+      { href: "/admin/voip", label: "VoIP", icon: Phone, beta: true, visible: !isWorkspaceOnly && !isOperatorOnly },
+    ] },
+    { label: copy.automation, items: [
+      { href: "/admin/teams", label: copy.teamAgents, icon: Users, visible: !isWorkspaceOnly && !isOperatorOnly },
+      { href: "/admin/convoflow", label: "ConvoFlow", icon: Workflow, visible: canViewWorkspaceFlows || (!isWorkspaceOnly && !isOperatorOnly && !isViewerOnly) },
+    ] },
+    { label: copy.reporting, items: [
+      { href: "/admin", label: copy.dashboard, icon: LayoutDashboard, visible: !isWorkspaceOnly && !isOperatorOnly },
+      { href: "/admin/analytics", label: "ConvoSight", icon: LineChart, visible: canViewConvoSight || (!isWorkspaceOnly && !isOperatorOnly) },
+    ] },
+    { label: copy.channelAccess, items: [
+      { href: "/admin/tools/channels", label: copy.channels, icon: Puzzle, alternatePath: "/admin/tools/widget", visible: !isWorkspaceOnly && !isOperatorOnly },
+      { href: "/admin/people-access", label: copy.peopleAccess, icon: Shield },
+    ] },
+    { label: copy.platformAdministration, items: [
+      { href: "/admin/users", label: copy.platformAccounts, icon: UserCog, visible: !isWorkspaceOnly && !isOperatorOnly && canManageUsers },
+      { href: "/admin/settings", label: copy.settings, icon: Settings, alternatePath: "/admin/providers", visible: !isWorkspaceOnly && !isOperatorOnly && isSuperAdmin },
+    ] },
+  ];
+
+  const language = <select aria-label={copy.language} value={locale}
+    onChange={(event) => setLocale(event.target.value === "en" ? "en" : "th")}
+    className="max-w-full rounded-md border border-control bg-surface px-1 py-1.5 text-xs text-fg">
+    <option value="th">ไทย</option><option value="en">EN</option>
+  </select>;
+
   return (
-    <div lang={locale} className="min-h-screen bg-app text-fg" data-viewer-only={isViewerOnly ? "1" : "0"}>
+    <div lang={locale} className="min-h-screen bg-app text-fg" data-viewer-only={isViewerOnly ? "1" : "0"} data-workspace-only={isWorkspaceOnly ? "1" : "0"} data-operator-only={isOperatorOnly ? "1" : "0"}>
       {responsiveNavigation && mobileSidebarOpen && <button type="button" aria-label={copy.closeNavigation} onClick={() => setMobileSidebarOpen(false)} className="fixed inset-0 z-20 bg-slate-950/30 lg:hidden" />}
       {/* Sidebar */}
       <div
@@ -209,7 +266,7 @@ function AdminLayoutInner({
       >
         <div className="flex flex-col h-full">
           {/* Header with logo */}
-          <div className="flex items-center justify-between h-20 px-4 border-b border-hairline">
+          <div className={`flex items-center border-b border-hairline ${isConvoFlow && collapsed ? "h-16 flex-col justify-center gap-1" : "h-20 justify-between px-4"}`}>
             <img
               src="/servio_logo.png"
               alt="Servio"
@@ -228,106 +285,33 @@ function AdminLayoutInner({
           </div>
 
           {/* Navigation */}
-          <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-            <NavLink href="/admin/convohub" active={pathname === "/admin/convohub"} collapsed={collapsed} icon={Inbox}>
-              ConvoHub
-            </NavLink>
-            {!isOperatorOnly && !isViewerOnly && <NavLink href="/admin/convoflow" active={pathname === "/admin/convoflow"} collapsed={collapsed} icon={Workflow}>
-              ConvoFlow
-            </NavLink>}
-            {isOperatorOnly ? (
-              <NavLink
-                href="/admin/monitor"
-                active={pathname.startsWith("/admin/monitor")}
-                collapsed={collapsed}
-                icon={Activity}
-              >
-                {copy.onlineAgents}
-              </NavLink>
-            ) : (
-              <>
-                <NavLink
-                  href="/admin"
-                  active={pathname === "/admin"}
-                  collapsed={collapsed}
-                  icon={LayoutDashboard}
-                >
-                  {copy.dashboard}
-                </NavLink>
-                <NavLink
-                  href="/admin/teams"
-                  active={pathname.startsWith("/admin/teams")}
-                  collapsed={collapsed}
-                  icon={Users}
-                >
-                  {copy.teamAgents}
-                </NavLink>
-                <NavLink
-                  href="/admin/tools/channels"
-                  active={pathname.startsWith("/admin/tools/channels") || pathname.startsWith("/admin/tools/widget")}
-                  collapsed={collapsed}
-                  icon={Puzzle}
-                >
-                  {copy.channels}
-                </NavLink>
-                <NavLink
-                  href="/admin/monitor"
-                  active={pathname.startsWith("/admin/monitor")}
-                  collapsed={collapsed}
-                  icon={Activity}
-                >
-                  {copy.onlineAgents}
-                </NavLink>
-                <NavLink
-                  href="/admin/analytics"
-                  active={pathname.startsWith("/admin/analytics")}
-                  collapsed={collapsed}
-                  icon={LineChart}
-                >
-                  {copy.analytics}
-                </NavLink>
-                <NavLink
-                  href="/admin/voip"
-                  active={pathname.startsWith("/admin/voip")}
-                  collapsed={collapsed}
-                  icon={Phone}
-                  badge={
-                    <span className="ml-auto rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide bg-[var(--tier-genai-tint)] text-[var(--tier-genai)] border border-[var(--tier-genai-tint)]">
-                      Beta
-                    </span>
-                  }
-                >
-                  VoIP
-                </NavLink>
-                {canManageUsers && (
-                  <NavLink
-                    href="/admin/users"
-                    active={pathname.startsWith("/admin/users")}
-                    collapsed={collapsed}
-                    icon={Shield}
-                  >
-                    {copy.users}
-                  </NavLink>
-                )}
-                {isSuperAdmin && (
-                  <NavLink
-                    href="/admin/settings"
-                    active={pathname.startsWith("/admin/settings") || pathname.startsWith("/admin/providers")}
-                    collapsed={collapsed}
-                    icon={Settings}
-                  >
-                    {copy.settings}
-                  </NavLink>
-                )}
-              </>
-            )}
+          <nav aria-label={copy.navigation} data-compact-rail={isConvoFlow && collapsed}
+            className={`group/nav flex-1 space-y-1 overflow-y-auto ${isConvoFlow && collapsed ? "px-2 py-3" : "px-3 py-4"}`}>
+            {navigation.map(group => {
+              const items = group.items.filter(item => item.visible !== false);
+              if (!items.length) return null;
+              return <div key={group.label} className={collapsed
+                ? "border-t border-hairline pt-1 first:border-t-0 first:pt-0"
+                : "pt-2 first:pt-0"}>
+                {!collapsed && <p aria-hidden="true" className="m-0 px-3 py-1 text-xs font-semibold text-fg-2">{group.label}</p>}
+                <div role="list" aria-label={group.label}>
+                  {items.map(item => {
+                    const paths = item.alternatePath ? [item.href, item.alternatePath] : [item.href];
+                    const active = paths.some(path => pathname === path || (path !== "/admin" && pathname.startsWith(path + "/")));
+                    return <div role="listitem" key={item.href}>
+                      <NavLink item={item} collapsed={collapsed} active={active} />
+                    </div>;
+                  })}
+                </div>
+              </div>;
+            })}
           </nav>
 
           {/* User info and logout */}
-          <div className="p-4 border-t border-hairline">
+          <div className={`border-t border-hairline ${isConvoFlow && collapsed ? "p-2" : "p-4"}`}>
             <Link
               href="/admin/account"
-              className="flex items-center space-x-2 rounded-md p-1.5 -mx-1.5 hover:bg-hover transition-colors"
+              className={`flex items-center gap-2 rounded-md p-1.5 hover:bg-hover transition-colors ${isConvoFlow && collapsed ? "justify-center" : "-mx-1.5"}`}
               title={copy.accountSettings}
             >
               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-hover text-sm font-semibold text-fg ring-1 ring-hairline">
@@ -337,11 +321,16 @@ function AdminLayoutInner({
                 {username}
               </div>
             </Link>
+            {isConvoFlow && <label className={`mt-2 hidden items-center gap-2 text-xs font-medium text-fg-2 lg:flex ${collapsed ? "justify-center" : ""}`}>
+              {!collapsed && <span>{copy.language}</span>}{language}
+            </label>}
             <button
               onClick={handleLogout}
-              className="mt-2 w-full text-sm font-medium text-fg-2 hover:text-fg flex items-center gap-1.5"
+              aria-label={copy.logout}
+              title={copy.logout}
+              className={`mt-2 flex w-full items-center gap-1.5 text-sm font-medium text-fg-2 hover:text-fg ${isConvoFlow && collapsed ? "min-h-8 justify-center rounded-md hover:bg-hover" : ""}`}
             >
-              <span>{copy.logout}</span>
+              {isConvoFlow && collapsed ? <LogOut size={17} aria-hidden /> : <span>{copy.logout}</span>}
             </button>
           </div>
         </div>
@@ -353,19 +342,17 @@ function AdminLayoutInner({
         style={responsiveNavigation ? undefined : { "--admin-sidebar-width": collapsed ? "4rem" : "16rem" } as React.CSSProperties}
       >
         {/* Top bar */}
-        <div className="sticky top-0 z-10 flex h-16 items-center justify-end border-b border-hairline bg-app px-4 sm:px-8">
+        <div className={`sticky top-0 z-10 flex items-center justify-end border-b border-hairline px-4 ${isConvoFlow ? "h-11 bg-surface lg:hidden" : "h-16 bg-app sm:px-8"}`}>
           {responsiveNavigation && <button type="button" aria-label={copy.openNavigation} aria-expanded={mobileSidebarOpen} onClick={() => setMobileSidebarOpen(true)} className="mr-auto inline-flex items-center gap-2 rounded-lg p-2 text-sm lg:hidden"><Menu className="h-5 w-5" />{copy.navigation}</button>}
           <label className="mr-3 flex items-center gap-2 text-xs font-medium text-fg-2">
             <span className="sr-only sm:not-sr-only">{copy.language}</span>
-            <select aria-label={copy.language} value={locale} onChange={(event) => setLocale(event.target.value === "en" ? "en" : "th")} className="rounded-md border border-control bg-surface px-2 py-1.5 text-sm text-fg">
-              <option value="th">ไทย</option><option value="en">EN</option>
-            </select>
+            {language}
           </label>
           {shouldShowTeamContextSwitcher(pathname) && (
             <TeamSwitcher label={copy.teamAgent} />
           )}
         </div>
-        <main className={responsiveNavigation ? "p-4 sm:p-6 lg:p-8" : "p-8"}>{children}</main>
+        <main className={isConvoFlow ? undefined : responsiveNavigation ? "p-4 sm:p-6 lg:p-8" : "p-8"}>{children}</main>
       </div>
     </div>
   );
@@ -385,45 +372,29 @@ export default function AdminLayout({
   );
 }
 
-function NavLink({
-  href,
-  active,
-  children,
-  collapsed = false,
-  icon: Icon,
-  badge,
-}: {
-  href: string;
-  active: boolean;
-  children: React.ReactNode;
-  collapsed?: boolean;
-  icon?: LucideIcon;
-  badge?: React.ReactNode;
-}) {
-  const label = typeof children === "string" ? (children as string) : "";
+function NavLink({ item, active, collapsed }: { item: NavigationItem; active: boolean; collapsed: boolean }) {
+  const { href, label, icon: Icon, beta } = item;
   return (
     <Link
       href={href}
-      className={`block rounded-lg px-3 py-2 text-sm font-medium press ${active
+      className={`block rounded-lg px-3 py-2 text-sm font-medium press group-data-[compact-rail=true]/nav:grid group-data-[compact-rail=true]/nav:min-h-11 group-data-[compact-rail=true]/nav:place-items-center group-data-[compact-rail=true]/nav:p-0 ${active
         ? "bg-selected text-fg shadow-[inset_3px_0_0_var(--brand)]"
         : "text-charcoal hover:bg-hover hover:text-fg"
         }`}
-      title={label || undefined}
+      title={label}
+      aria-label={collapsed ? label : undefined}
+      aria-current={active ? "page" : undefined}
     >
       {collapsed ? (
-        <span className="inline-flex w-full justify-center font-semibold relative">
-          {Icon ? <Icon className="h-5 w-5" aria-hidden="true" /> : label ? label.charAt(0) : "·"}
-          {badge && (
-            <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-[var(--tier-genai)]" />
-          )}
+        <span className="relative inline-flex w-full justify-center group-data-[compact-rail=true]/nav:w-auto">
+          <Icon className={`size-5 group-data-[compact-rail=true]/nav:size-[13px] ${active ? "group-data-[compact-rail=true]/nav:text-brand" : ""}`} aria-hidden="true" />
+          {beta && <span className="absolute -right-1 -top-1 size-2 rounded-full bg-[var(--tier-genai)]" aria-hidden="true" />}
         </span>
       ) : (
-        <span className="inline-flex items-center justify-between w-full">
-          <span className="inline-flex items-center space-x-3 whitespace-nowrap">
-            {Icon && <Icon className="h-5 w-5" aria-hidden="true" />}
-            <span className="inline-block">{children}</span>
-          </span>
-          {badge}
+        <span className="flex items-center gap-3">
+          <Icon className="size-5 shrink-0" aria-hidden="true" />
+          <span>{label}</span>
+          {beta && <span className="ml-auto rounded-md border border-[var(--tier-genai-tint)] bg-[var(--tier-genai-tint)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[var(--tier-genai)]">Beta</span>}
         </span>
       )}
     </Link>

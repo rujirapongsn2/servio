@@ -57,6 +57,7 @@ class AnalyticsService:
         tool_calls: Optional[List[Dict]] = None,
         *,
         image_preview: Optional[dict] = None,
+        product_carousel: Optional[dict] = None,
     ):
         """Track a message in the conversation"""
         if not self.conversation_id:
@@ -78,6 +79,7 @@ class AnalyticsService:
         if agent_name:
             self.agents_used.add(agent_name)
 
+        metadata = image_preview or ({"convohub_carousel": product_carousel} if product_carousel else tool_calls)
         # Save to database
         database.add_conversation_message(
             conversation_id=self.conversation_id,
@@ -85,9 +87,7 @@ class AnalyticsService:
             content=content,
             timestamp=timestamp,
             agent_name=agent_name,
-            # Chat user messages have no tool calls. Reuse the existing
-            # per-message JSON storage so the preview follows message deletion.
-            tool_calls=json.dumps(image_preview or tool_calls) if image_preview or tool_calls else None
+            tool_calls=json.dumps(metadata) if metadata else None
         )
 
     def track_event(

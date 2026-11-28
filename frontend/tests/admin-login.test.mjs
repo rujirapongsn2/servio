@@ -55,16 +55,31 @@ test('login keeps entered credentials when revealing password and switching lang
   } finally { await ui.cleanup(); }
 });
 test('successful sign-in preserves the API payload, auth flags and dashboard destination', async () => {
-  const ui = await mount({ ok: true, json: async () => ({ access_token: 'test-token', username: 'user1', is_super_admin: false, is_operator_only: false, is_viewer_only: true, can_manage_users: false }) });
+  const ui = await mount({ ok: true, json: async () => ({ access_token: 'test-token', username: 'user1', is_super_admin: false, is_workspace_only: false, is_operator_only: false, is_viewer_only: true, can_manage_users: false }) });
   try {
     await enter(ui); await submit(ui);
     assert.equal(ui.calls[0][0], 'http://test/api/admin/auth/login');
     assert.equal(ui.calls[0][1].method, 'POST');
     assert.deepEqual(JSON.parse(ui.calls[0][1].body), { username: 'user1', password: 'secret-for-test' });
-    assert.deepEqual(Object.fromEntries(ui.stored), { adminToken: 'test-token', adminUsername: 'user1', isSuperAdmin: '0', isOperatorOnly: '0', isViewerOnly: '1', canManageUsers: '0' });
+    assert.deepEqual(Object.fromEntries(ui.stored), { adminToken: 'test-token', adminUsername: 'user1', isSuperAdmin: '0', isWorkspaceOnly: '0', isOperatorOnly: '0', isViewerOnly: '1', canManageUsers: '0' });
     assert.deepEqual(ui.routes, ['/admin']);
   } finally { await ui.cleanup(); }
 });
+for (const [role, flags] of [
+  ['legacy operator', { is_operator_only: true, is_workspace_only: false }],
+  ['Workspace account', { is_operator_only: false, is_workspace_only: true }],
+]) {
+  test(`${role} opens ConvoHub after sign-in`, async () => {
+    const ui = await mount({ ok: true, json: async () => ({ access_token: 'test-token', username: 'user1', ...flags }) });
+    try {
+      await enter(ui);
+      await submit(ui);
+      assert.equal(ui.stored.get('isOperatorOnly'), flags.is_operator_only ? '1' : '0');
+      assert.equal(ui.stored.get('isWorkspaceOnly'), flags.is_workspace_only ? '1' : '0');
+      assert.deepEqual(ui.routes, ['/admin/convohub']);
+    } finally { await ui.cleanup(); }
+  });
+}
 test('service errors present a localized alert and reenable submit', async () => {
   const ui = await mount({ ok: false, status: 503 });
   try {

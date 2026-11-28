@@ -3,6 +3,8 @@ import asyncio
 import base64
 import hmac
 import re
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -20,21 +22,53 @@ def signed(body: bytes, signature: str, secret: str) -> bool:
     return hmac.compare_digest(expected, signature.encode("utf-8"))
 
 
-async def lookup_chat_name(token: str, kind: str, recipient: str) -> str | None:
-    if not valid_id(recipient):
+class ChatProfile(NamedTuple):
+    name: str | None
+    picture_url: str | None
+
+
+def line_picture_url(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 2048 or any(char.isspace() for char in value) or "\\" in value:
         return None
-    path, field = (f"group/{recipient}/summary", "groupName") if kind == "group" else (f"profile/{recipient}", "displayName")
     try:
-        async with asyncio.timeout(5), httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+        url = urlsplit(value)
+        host = url.hostname or ""
+        if (url.scheme == "https" and host.endswith(".line-scdn.net") and url.port in (443, None)
+                and not url.username and not url.password and url.path.startswith("/")):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+async def lookup_chat_profile(token: str, kind: str, recipient: str, *,
+                              member_id: str | None = None,
+                              transport: httpx.AsyncBaseTransport | None = None) -> ChatProfile | None:
+    if kind not in ("group", "user") or not valid_id(recipient):
+        return None
+    if member_id is not None:
+        if kind != "group" or not valid_id(member_id):
+            return None
+        path, field = f"group/{recipient}/member/{member_id}", "displayName"
+    else:
+        path, field = (f"group/{recipient}/summary", "groupName") if kind == "group" else (f"profile/{recipient}", "displayName")
+    try:
+        async with asyncio.timeout(5), httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False) as client:
             response = await client.get(f"https://api.line.me/v2/bot/{path}", headers={"Authorization": f"Bearer {token}"})
             if response.is_success:
                 data = response.json()
-                name = data.get(field) if isinstance(data, dict) else None
-                if isinstance(name, str) and name.strip():
-                    return name.strip()[:255]
+                if isinstance(data, dict):
+                    name = data.get(field)
+                    label = name.strip()[:255] if isinstance(name, str) else ""
+                    return ChatProfile(label or None, line_picture_url(data.get("pictureUrl")))
     except (httpx.HTTPError, TimeoutError, ValueError):
         pass
     return None
+
+
+async def lookup_chat_name(token: str, kind: str, recipient: str) -> str | None:
+    profile = await lookup_chat_profile(token, kind, recipient)
+    return profile.name if profile else None
 
 
 async def deliver(token: str, text: str, *, recipient: str | None = None,

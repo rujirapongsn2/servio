@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import Image from "next/image";
-import { ArrowLeft, Inbox, MessageCircle, PanelTop, Radio, RefreshCw, Send, Smile, Sticker, X } from "lucide-react";
+import { ArrowLeft, Inbox, LockKeyhole, MessageCircle, PanelTop, Radio, RefreshCw, Send, Smile, Sparkles, Sticker, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { ProductCarousel } from "@/components/ProductCarousel";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { useTeam } from "@/lib/team-context";
 import { ChannelRegistry } from "./ChannelRegistry";
@@ -13,6 +14,10 @@ import { isRow, parseChannels, parseConversation, parseQueue } from "@/lib/convo
 import { findServioSticker, SERVIO_STICKERS, ServioSticker } from "@/components/messages/ServioSticker";
 import { LineAttachmentCard, LineAttachmentLibrary, type AttachmentTarget } from "./LineAttachments";
 import ConversationImage from "./ConversationImage";
+import { InboxAssistant } from "./InboxAssistant";
+import { InboxNotes } from "./InboxNotes";
+import { LineChatAvatar, LineMessageSender } from "./LineChatAvatar";
+import { UnifiedInbox } from "./UnifiedInbox";
 
 type Channel = ReturnType<typeof parseChannels>[number];
 type Queue = ReturnType<typeof parseQueue>;
@@ -146,14 +151,18 @@ function roomType(kind: "user" | "group" | null | undefined, thai: boolean) {
   return null;
 }
 
-function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead, anchor, onLatest }: {
+function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead, anchor, onLatest, platform, assistant }: {
   path: string; id: number; revision: number; line: boolean; standalone: boolean; mobileChat: boolean;
-  onBack: () => void; onRead: (id: number) => void; anchor?: number; onLatest?: () => void;
+  onBack: () => void; onRead: (id: number) => void; anchor?: number; onLatest?: () => void; platform?: string;
+  assistant?: { open: boolean; setOpen: (open: boolean) => void };
 }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
   const { data, failed, refresh } = useLatest(anchor ? `${path}?anchor=${anchor}` : path, parseConversation, revision);
   const [text, setText] = useState("");
+  const [notes, setNotes] = useState(false);
+  const assistantId = useId();
+  const assistantToggle = useRef<HTMLButtonElement>(null);
   const [picker, setPicker] = useState<"emoji" | "sticker" | null>(null);
   const [draftSticker, setDraftSticker] = useState<(typeof SERVIO_STICKERS)[number] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -163,6 +172,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
   const messagesBox = useRef<HTMLDivElement>(null);
   const timeline = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const focusAfterTakeover = useRef(false);
   const pendingLineReply = useRef<{ id: string; text: string } | null>(null);
   const follow = useRef(true);
   const latestId = data?.messages.at(-1)?.id;
@@ -202,8 +212,14 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     return () => observer.disconnect();
   }, []);
   const reply = data?.canReply === true;
+  useEffect(() => {
+    if (!reply || busy || !focusAfterTakeover.current) return;
+    focusAfterTakeover.current = false;
+    composer.current?.focus();
+  }, [reply, busy]);
   const canEnableAi = standalone && data?.canEnableAi === true;
-  const canTakeOver = data?.mode === "AI" || (data?.mode === "MANUAL" && !data.operator);
+  const canOperate = data?.canOperate === true;
+  const canTakeOver = canOperate && (data.mode === "AI" || (data.mode === "MANUAL" && !data.operator));
   const cursor = olderCursor === undefined ? data?.before : olderCursor;
   const seen = new Set(data?.messages.map(message => message.id));
   const messages = [...older.filter(message => !seen.has(message.id)), ...(data?.messages ?? [])];
@@ -241,6 +257,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
       }
       await refresh();
     } catch (error) {
+      if (kind === "mode") focusAfterTakeover.current = false;
       const detail = error instanceof Error ? error.message : "";
       setActionError(kind === "reply"
         ? (th ? "ยืนยันการส่งไม่ได้ ตรวจประวัติก่อนส่งอีกครั้ง" : "Delivery unconfirmed. Check the chat before sending again.")
@@ -287,17 +304,23 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     }
   }
 
-  return <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label={th ? "บทสนทนา" : "Conversation"}>
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label={th ? "บทสนทนา" : "Conversation"}>
     <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-3">
       <div className="flex min-w-0 items-center gap-2">
         <button type="button" onClick={onBack} className="rounded-lg p-2 hover:bg-hover lg:hidden" aria-label={th ? "กลับไปคิวสนทนา" : "Back to inbox queue"}><ArrowLeft size={18} /></button>
+        {standalone && data && <LineChatAvatar path={path} group={data.sourceKind === "group"} size={38} />}
         <div>
           <h2 className="max-w-full break-all font-semibold">{data?.title || `${roomType(data?.sourceKind, th) ?? (th ? "บทสนทนา" : "Conversation")} #${id}`}</h2>
-          {data && <div className="flex flex-wrap items-center gap-2">{data.title && data.sourceKind && <span className="text-xs text-fg-2">{roomType(data.sourceKind, th)}</span>}<ModeLabel mode={data.mode} />
+          {data && <div className="flex flex-wrap items-center gap-2">{platform && <span className="text-xs font-medium text-brand">{platform}</span>}{data.title && data.sourceKind && <span className="text-xs text-fg-2">{roomType(data.sourceKind, th)}</span>}<ModeLabel mode={data.mode} />
             {data.operator && <span className="break-all text-xs text-fg-2">{data.operator}</span>}</div>}
         </div>
       </div>
-      {!failed && (reply || canTakeOver || canEnableAi) && <div className="flex flex-wrap gap-2">
+      {!failed && (reply || (!assistant && canTakeOver) || canEnableAi || (assistant && canOperate)) && <div className="flex flex-wrap items-center gap-2">
+      {assistant && canOperate && <Button ref={assistantToggle} size="sm" variant={assistant.open ? "primary" : "outline"}
+        aria-expanded={assistant.open} aria-controls={assistantId} onClick={() => assistant.setOpen(!assistant.open)}>
+        <Sparkles aria-hidden />{th ? "ผู้ช่วย AI" : "AI Assistant"}
+      </Button>}
       {reply && <button type="button" disabled={busy} onClick={() => void action("release")}
         className="rounded-lg border border-border px-3 py-2 text-sm font-medium hover:bg-hover disabled:opacity-50">
         {th ? "คืนคิวเจ้าหน้าที่" : "Release to queue"}
@@ -306,7 +329,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         className="rounded-lg border border-border px-3 py-2 text-sm font-medium hover:bg-hover disabled:opacity-50">
         {th ? "ให้ AI ตอบ" : "Switch to AI"}
       </button>}
-      {(!standalone || canTakeOver) && <button type="button" disabled={busy} onClick={() => void action("mode")}
+      {canOperate && (!standalone || (!assistant && canTakeOver)) && <button type="button" disabled={busy} onClick={() => void action("mode")}
         className="rounded-lg border border-border px-3 py-2 text-sm font-medium hover:bg-hover disabled:opacity-50">
         {reply ? (th ? "คืนให้ AI" : "Return to AI") : (th ? "รับช่วงตอบ" : "Take over")}
       </button>}</div>}
@@ -319,7 +342,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     <div ref={messagesBox} onScroll={event => {
       const box = event.currentTarget;
       follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-    }} className="min-h-0 flex-1 overflow-y-auto bg-[#e8f1f2]">
+    }} className="min-h-0 flex-1 overflow-y-auto bg-app">
       <div ref={timeline} className="space-y-2 p-3 sm:p-4">
       {!data && !failed && <p role="status" className="text-sm text-fg-2">{th ? "กำลังโหลด…" : "Loading…"}</p>}
       {cursor && <button type="button" onClick={() => void loadOlder()} disabled={busy} className="mx-auto block rounded-lg border border-border bg-white px-3 py-2 text-sm">
@@ -330,7 +353,10 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         const previous = messages[index - 1];
         const day = message.at.slice(0, 10);
         const newDay = previous?.at.slice(0, 10) !== day;
-        const sameSender = previous?.role === message.role && previous?.sender === message.sender && !newDay;
+        const groupSender = standalone && fromCustomer && data?.sourceKind === "group";
+        const sameSender = previous?.role === message.role && !newDay && (groupSender
+          ? message.senderKey !== null && previous.senderKey === message.senderKey
+          : previous.sender === message.sender);
         const sender = fromCustomer ? (th ? "ลูกค้า" : "Customer")
           : message.sender === "Admin (Manual Mode)" ? (th ? "เจ้าหน้าที่" : "Operator") : message.sender || "AI";
         const sticker = findServioSticker(message.text);
@@ -343,29 +369,60 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
           : message.status === "unconfirmed" ? (th ? "ยังยืนยันการส่งไม่ได้" : "Delivery unconfirmed")
           : message.status === "sending" ? (th ? "กำลังส่ง" : "Sending") : null;
         const sentAt = new Date(message.at);
-        return <div key={message.id} id={standalone ? `line-message-${message.id}` : undefined} className={anchor === message.id ? "rounded-lg bg-sky-200/50 p-1" : undefined}>
+        const content = <>
+          {message.hasImage && <ConversationImage path={`${path}/messages/${message.id}/image`} thai={th} />}
+          {message.attachment && <LineAttachmentCard file={message.attachment} path={`${path}/messages/${message.id}/attachment`} />}
+          {message.carousel ? <ProductCarousel presentation={message.carousel} />
+            : !message.attachment && (sticker ? <ServioSticker sticker={sticker} thai={th} /> : caption && <p className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-sm leading-relaxed ${fromCustomer ? "rounded-tl-md bg-white text-slate-900" : "rounded-tr-md bg-teal-100 text-teal-950"}`}>{caption}</p>)}
+          <time dateTime={message.at} title={timestamp(message.at, locale)} className="text-[11px] text-slate-600">
+            {!Number.isNaN(sentAt.getTime()) && sentAt.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}
+            {delivery && ` · ${delivery}`}
+          </time>
+        </>;
+        return <div key={message.id} id={standalone ? `line-message-${message.id}` : undefined}
+          tabIndex={standalone ? -1 : undefined} className={`focus-visible:rounded-lg focus-visible:outline-2 focus-visible:outline-brand ${anchor === message.id ? "rounded-lg bg-sky-200/50 p-1" : ""}`}>
           {newDay && <div className="my-2 flex justify-center"><time dateTime={day} className="rounded-full bg-slate-900/5 px-3 py-1 text-xs text-slate-700">
             {Number.isNaN(sentAt.getTime()) ? day : sentAt.toLocaleDateString(locale, { dateStyle: "medium" })}
           </time></div>}
           <div className={`flex items-start gap-2 ${fromCustomer ? "" : "flex-row-reverse"}`}>
+            {standalone && fromCustomer ? <LineMessageSender continuation={sameSender}
+              endpoint={groupSender ? message.senderKey ? `${path}/messages/${message.id}/sender-profile` : undefined : path + "/avatar"}
+              fallbackName={groupSender ? (th ? "สมาชิกกลุ่ม LINE" : "LINE group member") : data?.title || sender}>
+              {content}
+            </LineMessageSender> : <>
             {fromCustomer && <span aria-hidden className={`grid size-7 shrink-0 place-items-center rounded-full bg-white text-xs font-semibold text-slate-600 ${sameSender ? "invisible" : ""}`}>{th ? "ล" : "C"}</span>}
-            <div className={`flex min-w-0 max-w-[90%] flex-col gap-1 ${fromCustomer ? "items-start" : "items-end"}`}>
+            <div className={`flex min-w-0 max-w-[90%] flex-col gap-1 ${message.carousel ? "w-full" : ""} ${fromCustomer ? "items-start" : "items-end"}`}>
               {!sameSender && <span className="text-xs text-slate-600">{sender}</span>}
-              {message.hasImage && <ConversationImage path={`${path}/messages/${message.id}/image`} thai={th} />}
-              {message.attachment && <LineAttachmentCard file={message.attachment} path={`${path}/messages/${message.id}/attachment`} />}
-              {!message.attachment && (sticker ? <ServioSticker sticker={sticker} thai={th} /> : caption && <p className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-sm leading-relaxed ${fromCustomer ? "rounded-tl-md bg-white text-slate-900" : "rounded-tr-md bg-teal-100 text-teal-950"}`}>{caption}</p>)}
-              <time dateTime={message.at} title={timestamp(message.at, locale)} className="text-[11px] text-slate-600">
-                {!Number.isNaN(sentAt.getTime()) && sentAt.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}
-                {delivery && ` · ${delivery}`}
-              </time>
+              {content}
             </div>
+            </>}
           </div>
         </div>;
       })}
       </div>
     </div>
     {actionError && <p role="alert" className="border-t border-border p-3 text-sm text-red-700">{actionError}</p>}
-    {reply && !failed && <form className="space-y-2 border-t border-border p-3" onSubmit={(event: FormEvent) => {
+    {platform && standalone && canOperate && !failed && <div className="flex shrink-0 gap-1 border-t border-border px-3 pt-1">
+      <Button size="sm" variant={notes ? "ghost" : "primary"} aria-pressed={!notes} onClick={() => setNotes(false)}>
+        {th ? "ตอบกลับ" : "Reply"}</Button>
+      <Button size="sm" variant={notes ? "primary" : "ghost"} aria-pressed={notes} onClick={() => setNotes(true)}>
+        <LockKeyhole aria-hidden />{th ? "บันทึกภายใน" : "Internal note"}</Button>
+    </div>}
+    {notes && canOperate && !failed && <InboxNotes path={path + "/notes"} thai={th} locale={locale} />}
+    {standalone && data && !canOperate && <p className="border-t border-border p-3 text-sm text-fg-2">
+      {th ? "สิทธิ์ดูอย่างเดียว" : "Read-only access"}
+    </p>}
+    {assistant && !notes && !reply && data && canOperate && !failed && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface p-3">
+      <p className="text-sm text-fg-2" role="status">{data.mode === "AI"
+        ? (th ? "AI กำลังดูแลบทสนทนา" : "AI is handling this conversation")
+        : data.operator ? (th ? `${data.operator} กำลังดูแลบทสนทนา` : `${data.operator} is handling this conversation`)
+          : (th ? "ยังไม่มีเจ้าหน้าที่รับช่วง" : "Waiting for an operator")}</p>
+      {canTakeOver && <Button disabled={busy} onClick={() => {
+        focusAfterTakeover.current = true;
+        void action("mode");
+      }}>{busy ? (th ? "กำลังรับช่วง…" : "Taking over…") : (th ? "รับช่วงตอบ" : "Take over")}</Button>}
+    </div>}
+    {!notes && reply && !failed && <form className="space-y-2 border-t border-border p-3" onSubmit={(event: FormEvent) => {
       event.preventDefault();
       void action("reply");
     }}>
@@ -396,7 +453,20 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         <Send size={16} aria-hidden />{th ? "ส่ง" : "Send"}
       </button></div>
     </form>}
-  </section>;
+    </section>
+    {assistant && canOperate && !failed && <InboxAssistant id={assistantId} open={assistant.open}
+      onClose={() => { assistant.setOpen(false); assistantToggle.current?.focus(); }}
+      path={path} thai={th} messages={messages} canReply={reply} canTakeOver={canTakeOver}
+      canInsert={reply && !busy && !text.trim() && !draftSticker}
+      onInsert={draft => { setNotes(false); setText(draft); requestAnimationFrame(() => composer.current?.focus()); }}
+      onSource={id => {
+        const source = document.getElementById(`line-message-${id}`);
+        if (!source) return false;
+        source.scrollIntoView({ block: "center" });
+        source.focus({ preventScroll: true });
+        return true;
+      }} />}
+  </div>;
 }
 
 function ChannelInbox({ channel, path, revision, standalone = false, onBack, target }: {
@@ -470,20 +540,21 @@ function ChannelInbox({ channel, path, revision, standalone = false, onBack, tar
         {visible.map(item => <button type="button" key={item.id} aria-current={item.id === selected ? "true" : undefined}
           onClick={() => { setSelected(item.id); setMobileChat(true); setAnchor(undefined); }}
           className={`block w-full rounded-lg px-3 py-2 text-left hover:bg-hover ${item.id === selected ? "bg-sky-50 text-sky-950" : ""}`}>
-          <span className="flex flex-wrap items-center justify-between gap-1">
-            <span className="break-all text-sm font-semibold">{item.title || `${roomType(item.sourceKind, th) ?? ""} #${item.id}`.trim()}</span>
-            <ModeLabel mode={item.mode} />
+          <span className="flex items-center justify-between gap-2">
+            {line && standalone && <LineChatAvatar path={`${path}/${item.id}`} group={item.sourceKind === "group"} />}
+            <span className={`min-w-0 flex-1 truncate text-sm ${item.unreadCount > 0 ? "font-semibold" : "font-medium"}`}>
+              {item.title || `${roomType(item.sourceKind, th) ?? ""} #${item.id}`.trim()}
+            </span>
+            {!line && <ModeLabel mode={item.mode} />}
+            {item.unreadCount > 0 && <span className="min-w-5 shrink-0 rounded-full bg-sky-100 px-1.5 py-0.5 text-center text-xs font-semibold tabular-nums text-sky-950">
+              <span className="sr-only">{th ? "ยังไม่ได้อ่าน " : "Unread "}</span>{item.unreadCount}
+            </span>}
           </span>
-          <span className="block truncate text-sm">{item.preview || "…"}</span>
-          {(item.waitingCount > 0 || item.unreadCount > 0) && <span className="my-1 flex flex-wrap gap-1 text-xs">
-            {item.waitingCount > 0 && <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-950">
-              {th ? `รอตอบ ${item.waitingCount}` : `Waiting for reply ${item.waitingCount}`}
-            </span>}
-            {item.unreadCount > 0 && <span className="rounded-full bg-sky-100 px-2 py-0.5 font-medium text-sky-950">
-              {th ? `ยังไม่ได้อ่าน ${item.unreadCount}` : `Unread ${item.unreadCount}`}
-            </span>}
-          </span>}
-          <span className="block truncate text-xs text-fg-2">{item.title && item.sourceKind ? `${roomType(item.sourceKind, th)} · ` : ""}{timestamp(item.at, locale)}{item.operator ? ` · ${item.operator}` : ""}</span>
+          {!line && <span className="block truncate text-sm">{item.preview || "…"}</span>}
+          <span className="mt-0.5 block truncate text-xs text-fg-2">
+            {item.title && item.sourceKind ? `${roomType(item.sourceKind, th)} · ` : ""}{timestamp(item.at, locale)}
+            {!line && item.operator ? ` · ${item.operator}` : ""}
+          </span>
         </button>)}
         {before && <button type="button" onClick={() => void loadMore()} disabled={loadingMore} className="mt-2 w-full rounded-lg border border-border px-3 py-2 text-sm">
           {loadingMore ? (th ? "กำลังโหลด…" : "Loading…") : (th ? "โหลดบทสนทนาก่อนหน้า" : "Load earlier conversations")}
@@ -548,10 +619,12 @@ function InboxWorkspace({ teamId, sourceId }: { teamId: number; sourceId?: numbe
   </>;
 }
 
-function StandaloneLineInbox({ channel, initialTarget }: { channel: Pick<Channel, "id" | "name">; initialTarget?: AttachmentTarget }) {
+function StandaloneLineInbox({ channel, initialTarget, startWithAttachments }: {
+  channel: Pick<Channel, "id" | "name">; initialTarget?: AttachmentTarget; startWithAttachments: boolean;
+}) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
-  const [library, setLibrary] = useState(false);
+  const [library, setLibrary] = useState(startWithAttachments);
   const [target, setTarget] = useState(initialTarget);
   const path = `/convohub/registry/${channel.id}/line`;
   const [revision, setRevision] = useState(0);
@@ -580,8 +653,11 @@ export default function ConvoHubPage() {
   const { locale } = useAdminLocale();
   const { teams, loading, selectedTeamId, setSelectedTeamId } = useTeam();
   const linkHandled = useRef(false);
-  const [view, setView] = useState<"registry" | "legacy">("registry");
+  const [view, setView] = useState<"inbox" | "registry" | "legacy">("inbox");
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  useEffect(() => { setAssistantOpen(window.matchMedia("(min-width: 80rem)").matches); }, []);
   const [linkedLine, setLinkedLine] = useState<Pick<Channel, "id" | "name"> | null>(null);
+  const [openLineLibrary, setOpenLineLibrary] = useState(false);
   const [lineTarget, setLineTarget] = useState<AttachmentTarget>();
   const [lineLinkFailed, setLineLinkFailed] = useState(false);
   const [linked, setLinked] = useState<{ id: number; teamId: number; name: string } | null>(null);
@@ -589,6 +665,7 @@ export default function ConvoHubPage() {
     if (loading || linkHandled.current) return;
     linkHandled.current = true;
     const params = new URLSearchParams(window.location.search);
+    if (params.get("channels") === "1") setView("registry");
     const channelId = Number(params.get("line_channel_id"));
     const threadId = Number(params.get("thread_id"));
     const messageId = Number(params.get("message_id"));
@@ -613,9 +690,11 @@ export default function ConvoHubPage() {
     <div className="flex flex-wrap items-end justify-between gap-3">
       <h1 className="text-2xl font-semibold">ConvoHub</h1>
       <div className="flex flex-wrap items-center gap-2">
-        {(view === "legacy" || linked || linkedLine) && <button type="button" onClick={() => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); setView("registry"); }}
-          className="rounded-lg border border-border px-3 py-2 text-sm">{th ? "กลับรายการ ConvoHub" : "Back to ConvoHub channels"}</button>}
-        {view === "registry" && !linked && !linkedLine && teams.length > 0 && <button type="button" onClick={() => setView("legacy")}
+        {(view !== "inbox" || linked || linkedLine) && <Button size="sm" variant="outline" onClick={() => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); setView("inbox"); }}>
+          {th ? "กล่องข้อความรวม" : "Unified inbox"}</Button>}
+        {(view !== "registry" || linked || linkedLine) && <Button size="sm" variant="outline" onClick={() => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); setView("registry"); }}>
+          {th ? "จัดการช่องทาง" : "Manage channels"}</Button>}
+        {view !== "legacy" && !linked && !linkedLine && teams.length > 0 && <button type="button" onClick={() => setView("legacy")}
           className="rounded-lg border border-border px-3 py-2 text-sm">{th ? "กล่องข้อความทีมเดิม" : "Existing team inbox"}</button>}
       {view === "legacy" && teams.length > 0 && <label className="flex items-center gap-2 text-sm">
         {th ? "ทีม" : "Team"}
@@ -628,8 +707,13 @@ export default function ConvoHubPage() {
     </div>
     {lineLinkFailed && <p role="alert">{th ? "เปิดช่องทางของข้อความต้นทางไม่ได้" : "The source message channel is unavailable."}</p>}
     {linked ? <InboxWorkspace key={`linked:${linked.teamId}:${linked.id}`} teamId={linked.teamId} sourceId={linked.id} />
-      : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} initialTarget={lineTarget} />
-      : view === "registry" ? <ChannelRegistry onOpen={setLinked} onOpenLine={setLinkedLine} />
+      : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} initialTarget={lineTarget} startWithAttachments={openLineLibrary} />
+      : view === "registry" ? <ChannelRegistry onOpen={setLinked} onOpenLine={channel => { setOpenLineLibrary(false); setLinkedLine(channel); }} />
+      : view === "inbox" ? <UnifiedInbox thai={th} locale={locale} openAttachments={channel => { setOpenLineLibrary(true); setLinkedLine(channel); }}
+        renderChat={(row, revision, onBack, onRead) => <Chat key={row.key} path={row.path} id={row.id}
+          revision={revision} line={row.line} standalone={row.line} mobileChat onBack={onBack}
+          onRead={onRead} platform={row.line ? "LINE" : "Web Chat / Bubble"}
+          assistant={row.line ? { open: assistantOpen, setOpen: setAssistantOpen } : undefined} />} />
       : selectedTeamId ? <InboxWorkspace key={selectedTeamId} teamId={selectedTeamId} />
       : <p role="status" className="text-sm text-fg-2">{loading ? (th ? "กำลังโหลดทีม…" : "Loading teams…")
         : (th ? "ยังไม่มีทีมที่เปิดกล่องข้อความได้" : "No team is available for the inbox.")}</p>}

@@ -13,13 +13,13 @@ import threading
 from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, StringConstraints, ValidationError, model_validator
 from typing import Annotated
 
 from app.intent_contract import (
     CONVERSATION_TOPICS, TOPIC_DECISION_INSTRUCTIONS, TOPIC_DECISION_PROFILE,
     DECISION_CRITERIA, DECISION_INSTRUCTIONS, DECISION_MAX_CONTEXT_BYTES,
-    DECISION_MODEL_SHA256, DECISION_PROFILE, valid_decision_result, workflow_question,
+    DECISION_MODEL_SHA256, DECISION_PROFILE, WorkflowChoiceSettings, valid_decision_result, workflow_question,
 )
 
 class IntentRequest(BaseModel):
@@ -30,6 +30,13 @@ class IntentRequest(BaseModel):
 
 class WorkflowRequest(IntentRequest):
     rule: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] | None
+    choice: WorkflowChoiceSettings | None = None
+
+    @model_validator(mode="after")
+    def one_question(self):
+        if self.rule is not None and self.choice is not None:
+            raise ValueError("Choose either a rule or Choice settings")
+        return self
 
 
 class MetalEngine:
@@ -78,10 +85,10 @@ class MetalEngine:
     def evaluate_topic(self, context):
         return self._evaluate(context, self.topic_question, topic=True)
 
-    def evaluate_workflow(self, context, rule):
-        spec = workflow_question(rule)
+    def evaluate_workflow(self, context, rule, *, choice=None):
+        spec = workflow_question(rule, choice)
         criteria, instructions, _ = spec
-        question = self.workflow_choice if rule is None else self.choice_type(
+        question = self.workflow_choice if rule is None and choice is None else self.choice_type(
             criteria=criteria, instructions=instructions, normalize_prior=True,
         )
         return self._evaluate(context, question, topic=False, workflow=spec)
@@ -150,7 +157,7 @@ def create_app(engine=None, *, api_key=None):
             raise HTTPException(400, 'Use application/json')
         body = bytearray()
         async for chunk in request.stream():
-            if len(body) + len(chunk) > 8192:
+            if len(body) + len(chunk) > (16384 if workflow else 8192):
                 raise HTTPException(413, 'Intent request too large')
             body.extend(chunk)
         try:
@@ -166,7 +173,8 @@ def create_app(engine=None, *, api_key=None):
             try:
                 engine = application.state.engine
                 if isinstance(payload, WorkflowRequest):
-                    result = engine.evaluate_workflow(payload.context, payload.rule)
+                    kwargs = {"choice": payload.choice} if payload.choice is not None else {}
+                    result = engine.evaluate_workflow(payload.context, payload.rule, **kwargs)
                 else:
                     evaluate = engine.evaluate_topic if topic else engine.evaluate
                     result = evaluate(payload.context)

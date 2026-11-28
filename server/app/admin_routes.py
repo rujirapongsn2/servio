@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Request, UploadFile, File, Response, Form
 import json
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from app import database, model_settings, widget_theme, default_chat_models
 from app.auth import get_current_user, verify_password, create_access_token
-from app.convoflow import router as convoflow_router
+from app.convoflow import can_view_workspace_flows, router as convoflow_router
 from app.convohub_inbox import router as convohub_inbox_router
 from app.convohub_line import pilot_enabled, receive_webhook, router as convohub_line_router
 from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as convohub_line_setup_router
@@ -90,6 +91,12 @@ from app.orm_models import OKFImportJob, OKFBundle
 from app import knowledge_image_policy
 from app.okf_service import _bundle_available_to_team
 
+from app.workspace_teams import router as workspace_teams_router
+from app.convosight import can_view_convosight, router as convosight_router
+from app.convosight_sources import router as convosight_sources_router
+from app.workspace_access import public_router as workspace_invite_router, router as workspace_access_router
+from app.convohub_registry import workspace_account
+
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 router.include_router(convohub_inbox_router)
 router.include_router(convoflow_router)
@@ -97,6 +104,10 @@ router.include_router(convohub_line_router)
 router.include_router(convohub_line_setup_router)
 router.include_router(convohub_registry_router)
 router.include_router(convohub_registry_line_router)
+router.include_router(workspace_access_router)
+router.include_router(workspace_teams_router)
+router.include_router(convosight_router)
+router.include_router(convosight_sources_router)
 
 MAX_FILE_STORE_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
@@ -284,13 +295,16 @@ async def login(request: LoginRequest):
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    is_workspace_only = workspace_account(request.username)
     access_token = create_access_token(data={
         "sub": request.username,
+        "is_workspace_only": is_workspace_only,
         "is_super_admin": admin.get("is_super_admin", False),
     })
     return LoginResponse(
         access_token=access_token,
         username=request.username,
+        is_workspace_only=is_workspace_only,
         is_super_admin=admin.get("is_super_admin", False),
         is_operator_only=database.is_operator_only_user(request.username),
         is_viewer_only=database.is_viewer_only_user(request.username),
@@ -302,11 +316,16 @@ async def login(request: LoginRequest):
 async def get_current_user_info(current_user: str = Depends(get_current_user)):
     """Return current user info from JWT"""
     admin = database.get_admin_by_username(current_user)
+    workspace_only = workspace_account(current_user)
     return {
         "username": current_user,
+        "is_workspace_only": workspace_only,
+        "can_view_workspace_flows": bool(admin and can_view_workspace_flows(current_user)),
+        "can_view_convosight": bool(admin and can_view_convosight(current_user)),
         "is_super_admin": admin.get("is_super_admin", False) if admin else False,
         "is_operator_only": database.is_operator_only_user(current_user),
         "is_viewer_only": database.is_viewer_only_user(current_user),
+        "can_view_live_sessions": not workspace_only and database.has_any_team_role(current_user, "admin"),
         "can_manage_users": database.can_manage_users(current_user),
     }
 
@@ -786,6 +805,8 @@ async def delete_user(
     require_user_management_access(current_user)
     try:
         success = database.delete_admin(user_id)
+    except IntegrityError:
+        raise HTTPException(409, "Transfer resource ownership before removing this account") from None
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -3869,6 +3890,7 @@ async def get_provider_models(
 
 public_router = APIRouter(prefix="/api/public", tags=["public"])
 public_router.include_router(convohub_registry_line_public)
+public_router.include_router(workspace_invite_router)
 
 
 @public_router.post("/channels/line/webhook")
