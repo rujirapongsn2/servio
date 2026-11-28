@@ -25,6 +25,7 @@ export function useLiveInbox(teamId?: number, enabled = true) {
       const params = new URLSearchParams({ token });
       if (teamId !== undefined) params.set("team_agent_id", String(teamId));
       socket = new WebSocket(`${getWebsocketBaseUrl()}/admin/monitor?${params}`);
+      socket.onopen = () => { failures = 0; };
       socket.onmessage = event => {
         try {
           const data: unknown = JSON.parse(event.data);
@@ -35,7 +36,6 @@ export function useLiveInbox(teamId?: number, enabled = true) {
                 active.set(session.api_key_id, (active.get(session.api_key_id) ?? 0) + 1);
               }
             }
-            failures = 0;
             setCounts(active);
             setOnline(true);
             changed();
@@ -45,15 +45,26 @@ export function useLiveInbox(teamId?: number, enabled = true) {
       socket.onclose = event => {
         if (stopped) return;
         setOnline(false);
-        // A refused handshake arrives as 1006, not 1008, so back off and stop after repeated failures.
+        if (event.code === 1008) return;
+        // Keep retrying through restarts and sleep, backing off to once a minute.
         failures += 1;
-        if (event.code !== 1008 && failures <= 6) reconnect = setTimeout(connect, Math.min(2500 * 2 ** (failures - 1), 60000));
+        reconnect = setTimeout(connect, Math.min(2500 * 2 ** (failures - 1), 60000));
       };
     };
     if (!enabled) return;
+    const retryNow = () => {
+      if (document.hidden || !reconnect || socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) return;
+      clearTimeout(reconnect);
+      reconnect = undefined;
+      connect();
+    };
     connect();
     const reconcile = setInterval(changed, 10000);
+    document.addEventListener("visibilitychange", retryNow);
+    window.addEventListener("online", retryNow);
     return () => {
+      document.removeEventListener("visibilitychange", retryNow);
+      window.removeEventListener("online", retryNow);
       stopped = true;
       socket?.close();
       clearTimeout(reconnect);

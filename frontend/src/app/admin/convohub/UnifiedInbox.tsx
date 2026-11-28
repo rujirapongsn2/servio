@@ -49,6 +49,61 @@ function parseWebSources(value: unknown): Source[] {
   });
 }
 
+const pollMs = 5000;
+const liveGapMs = 2000;
+
+/** Loads every 5s, again right away on a manual refresh, and at most every 2s on live signals.
+ * A signal during a load asks for one more load afterwards instead of aborting it. */
+function usePoller(key: string | null, run: (signal: AbortSignal) => Promise<void>, manual: number, live: number) {
+  const latest = useRef(run);
+  useEffect(() => { latest.current = run; });
+  const wake = useRef<(urgent: boolean) => void>(() => {});
+  useEffect(() => {
+    if (key === null) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let loading = false;
+    let again = false;
+    let last = 0;
+    const schedule = (delay: number) => { clearTimeout(timer); timer = setTimeout(() => void tick(), delay); };
+    const sinceLast = () => Math.max(0, liveGapMs - (Date.now() - last));
+    async function tick() {
+      if (loading) { again = true; return; }
+      loading = true;
+      again = false;
+      last = Date.now();
+      try {
+        if (!document.hidden) await latest.current(controller.signal);
+      } catch { /* run reports its own errors */ }
+      loading = false;
+      if (!controller.signal.aborted) schedule(again ? sinceLast() : pollMs);
+    }
+    wake.current = urgent => {
+      if (loading) again = true;
+      else schedule(urgent ? 0 : sinceLast());
+    };
+    void tick();
+    return () => { controller.abort(); clearTimeout(timer); wake.current = () => {}; };
+  }, [key]);
+  const seen = useRef({ manual, live });
+  useEffect(() => {
+    if (seen.current.manual !== manual) wake.current(true);
+    else if (seen.current.live !== live) wake.current(false);
+    seen.current = { manual, live };
+  }, [manual, live]);
+}
+
+function useThrottled(value: number, gap: number) {
+  const [shown, setShown] = useState(value);
+  const last = useRef(0);
+  useEffect(() => {
+    const wait = Math.max(0, gap - (Date.now() - last.current));
+    const timer = setTimeout(() => { last.current = Date.now(); setShown(value); }, wait);
+    return () => clearTimeout(timer);
+  }, [value, gap]);
+  return shown;
+}
+
 export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   thai: boolean; locale: string; openAttachments: (channel: { id: number; name: string }) => void;
   renderChat: (row: Row, revision: number, onBack: () => void, onRead: (id: number) => void) => ReactNode;
@@ -76,6 +131,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   const [chatTick, setChatTick] = useState(0);
   const [workspaceOnly] = useState(() => typeof window !== "undefined" && localStorage.getItem("isWorkspaceOnly") === "1");
   const live = useLiveInbox(undefined, !workspaceOnly);
+  const liveChatTick = useThrottled(live.revision, liveGapMs);
 
   useEffect(() => {
     if (!selected) return;
@@ -107,61 +163,41 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     return () => controller.abort();
   }, []);
 
-  const liveCounts = (sources ?? []).flatMap(source => source.apiKeyId === undefined ? [] : [live.counts.get(source.apiKeyId) ?? 0]);
-  const liveChats = live.online ? liveCounts.reduce((total, count) => total + count, 0) : 0;
-  // Reload rooms only when this user's Web Chat sessions change, not on every monitor frame from other teams.
-  const liveSignature = live.online ? liveCounts.join(",") : "";
+  const liveChats = live.online ? (sources ?? []).reduce((total, source) =>
+    total + (source.apiKeyId === undefined ? 0 : live.counts.get(source.apiKeyId) ?? 0), 0) : 0;
 
-  useEffect(() => {
-    if (!sources?.length) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      if (!document.hidden && sources) {
-        const results = await Promise.allSettled(sources.map(async source => ({
-          key: source.key,
-          page: parseQueue(await workflowRequest(source.path, { signal: controller.signal })),
-        })));
-        if (controller.signal.aborted) return;
-        const next = new Map<string, Queue>();
-        const unavailable = [];
-        for (const [index, result] of results.entries()) {
-          if (result.status === "fulfilled") next.set(result.value.key, result.value.page);
-          else unavailable.push(sources[index].key);
-        }
-        setPages(next);
-        setFailed(unavailable);
-      }
-      if (!controller.signal.aborted) timer = setTimeout(load, 5000);
+  const sourceKey = sources?.length ? sources.map(source => source.key).join("|") : null;
+  usePoller(sourceKey, async signal => {
+    if (!sources) return;
+    const results = await Promise.allSettled(sources.map(async source => ({
+      key: source.key,
+      page: parseQueue(await workflowRequest(source.path, { signal })),
+    })));
+    if (signal.aborted) return;
+    const next = new Map<string, Queue>();
+    const unavailable = [];
+    for (const [index, result] of results.entries()) {
+      if (result.status === "fulfilled") next.set(result.value.key, result.value.page);
+      else unavailable.push(sources[index].key);
     }
-    void load();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, revision, listRevision, liveSignature]);
+    setPages(next);
+    setFailed(unavailable);
+  }, revision + listRevision, live.revision);
 
-  useEffect(() => {
-    if (filter !== "web" || !connectedOnly || !sources) return;
-    const controller = new AbortController();
-    const web = sources.filter(source => !source.line);
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      if (!document.hidden) {
-        const results = await Promise.allSettled(web.map(async source => ({
-          key: source.key,
-          page: parseQueue(await workflowRequest(source.path + "?active_only=true", { signal: controller.signal })),
-        })));
-        if (controller.signal.aborted) return;
-        const next = new Map<string, Queue>();
-        for (const result of results) {
-          if (result.status === "fulfilled") next.set(result.value.key, result.value.page);
-        }
-        setConnectedPages(next);
-        setConnectedError(results.some(result => result.status === "rejected"));
-      }
-      if (!controller.signal.aborted) timer = setTimeout(load, 5000);
+  usePoller(filter === "web" && connectedOnly && sourceKey ? `connected:${sourceKey}` : null, async signal => {
+    const web = (sources ?? []).filter(source => !source.line);
+    const results = await Promise.allSettled(web.map(async source => ({
+      key: source.key,
+      page: parseQueue(await workflowRequest(source.path + "?active_only=true", { signal })),
+    })));
+    if (signal.aborted) return;
+    const next = new Map<string, Queue>();
+    for (const result of results) {
+      if (result.status === "fulfilled") next.set(result.value.key, result.value.page);
     }
-    void load();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, filter, connectedOnly, revision, listRevision, liveSignature]);
+    setConnectedPages(next);
+    setConnectedError(results.some(result => result.status === "rejected"));
+  }, revision + listRevision, live.revision);
 
   const rows = useMemo(() => (sources ?? []).flatMap(channel => {
     const page = pages.get(channel.key);
@@ -339,7 +375,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
         </div>
       </section>
       {active ? <div className={`${mobileChat ? "flex" : "hidden lg:flex"} min-h-0 min-w-0 flex-1`}>
-        {renderChat(active, revision + chatTick, () => setMobileChat(false), onRead)}
+        {renderChat(active, revision + chatTick + (active.line ? 0 : liveChatTick), () => setMobileChat(false), onRead)}
       </div> : <div className="hidden flex-1 place-content-center justify-items-center gap-2 text-sm text-fg-2 lg:grid">
         <Inbox size={24} aria-hidden />{t("เลือกบทสนทนา", "Select a conversation")}
       </div>}

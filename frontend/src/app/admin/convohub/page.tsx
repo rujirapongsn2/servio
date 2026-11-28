@@ -65,9 +65,13 @@ function useLatest<T>(path: string, parse: (value: unknown) => T, revision: numb
   const [data, setData] = useState<T | null>(null);
   const [failed, setFailed] = useState(false);
   const pending = useRef<{ controller: AbortController; path: string } | null>(null);
-  // Background ticks skip while the same request is still loading, so a slow load is never aborted by the next tick.
-  const refresh = useCallback(async (force = true) => {
-    if (!force && pending.current?.path === path) return;
+  const stale = useRef(false);
+  // A background tick never aborts a slow load of the same path; it asks for one more load after it instead.
+  const refresh = useCallback(async function load(force = true): Promise<void> {
+    if (!force && pending.current?.path === path && !pending.current.controller.signal.aborted) {
+      stale.current = true;
+      return;
+    }
     pending.current?.controller.abort();
     const controller = new AbortController();
     const current = { controller, path };
@@ -81,10 +85,19 @@ function useLatest<T>(path: string, parse: (value: unknown) => T, revision: numb
     } catch {
       if (!controller.signal.aborted) setFailed(true);
     } finally {
-      if (pending.current === current) pending.current = null;
+      if (pending.current === current) {
+        pending.current = null;
+        if (stale.current && !controller.signal.aborted) {
+          stale.current = false;
+          void load(false);
+        }
+      }
     }
   }, [parse, path]);
-  useEffect(() => () => pending.current?.controller.abort(), []);
+  useEffect(() => () => {
+    pending.current?.controller.abort();
+    pending.current = null;
+  }, []);
   useEffect(() => { void refresh(false); }, [refresh, revision]);
   return { data, failed, refresh };
 }
