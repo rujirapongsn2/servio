@@ -6,6 +6,7 @@ import { isRow, parseQueue } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 import { parseRegistryChannels } from "./ChannelRegistry";
 import { LineChatAvatar } from "./LineChatAvatar";
+import { ResponderBadge, ResponderSummary } from "./ResponderBadge";
 
 type Source = { key: string; id: number; name: string; line: boolean; path: string };
 type Queue = ReturnType<typeof parseQueue>;
@@ -246,6 +247,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
             <Button size="iconSmall" variant="ghost" onClick={() => setRevision(value => value + 1)}
               aria-label={t("อัปเดตคิว", "Refresh queue")} title={t("อัปเดตคิว", "Refresh queue")}><RefreshCw aria-hidden /></Button>
           </div>
+          <ResponderSummary items={visible.filter(row => row.mode !== "OFFLINE")} thai={thai} />
           {filter === "web" && <label className="flex w-fit items-center gap-1.5 text-xs">
             <input type="checkbox" checked={connectedOnly} onChange={event => {
               setConnectedPages(undefined); setConnectedError(false); setConnectedOnly(event.target.checked);
@@ -287,7 +289,10 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
                   : <span className="grid size-8 shrink-0 place-items-center rounded-full bg-selected text-brand"><Monitor size={17} aria-hidden /></span>}
                 <span className="min-w-0 flex-1">
                   <span className={`block truncate text-sm ${row.unreadCount ? "font-semibold" : "font-medium"}`} title={title}>{title}</span>
-                  <span className="block truncate text-xs text-fg-2">{row.channel.name} · {row.line ? "LINE" : "Web Chat / Bubble"}</span>
+                  <span className="flex min-w-0 items-center gap-1.5 text-xs text-fg-2">
+                    <ResponderBadge mode={row.mode} operator={row.operator} thai={thai} />
+                    <span className="min-w-0 truncate">{row.channel.name} · {row.line ? "LINE" : "Web Chat / Bubble"}</span>
+                  </span>
                   {!row.line && row.preview && <span className="block truncate text-xs">{row.preview}</span>}
                 </span>
                 <span className="grid shrink-0 justify-items-end gap-0.5 text-xs text-fg-2">

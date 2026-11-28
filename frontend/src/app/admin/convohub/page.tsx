@@ -16,6 +16,7 @@ import { LineAttachmentCard, LineAttachmentLibrary, type AttachmentTarget } from
 import ConversationImage from "./ConversationImage";
 import { InboxAssistant } from "./InboxAssistant";
 import { InboxNotes } from "./InboxNotes";
+import { ResponderBadge, ResponderSummary } from "./ResponderBadge";
 import { LineChatAvatar, LineMessageSender } from "./LineChatAvatar";
 import { UnifiedInbox } from "./UnifiedInbox";
 
@@ -141,14 +142,6 @@ function useLatest<T>(path: string, parse: (value: unknown) => T, revision: numb
 function timestamp(value: string, locale: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString(locale, { dateStyle: "short", timeStyle: "short" });
-}
-
-function ModeLabel({ mode }: { mode: Conversation["mode"] }) {
-  const { locale } = useAdminLocale();
-  const th = locale === "th";
-  const title = mode === "AI" ? (th ? "AI ดูแล" : "AI active")
-    : mode === "MANUAL" ? (th ? "เจ้าหน้าที่ดูแล" : "Human active") : (th ? "จบการเชื่อมต่อ" : "Offline");
-  return <span className="text-xs text-fg-2">{title}</span>;
 }
 
 function roomType(kind: "user" | "group" | null | undefined, thai: boolean) {
@@ -317,8 +310,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         {standalone && data && <LineChatAvatar path={path} group={data.sourceKind === "group"} size={38} />}
         <div>
           <h2 className="max-w-full break-all font-semibold">{data?.title || `${roomType(data?.sourceKind, th) ?? (th ? "บทสนทนา" : "Conversation")} #${id}`}</h2>
-          {data && <div className="flex flex-wrap items-center gap-2">{platform && <span className="text-xs font-medium text-brand">{platform}</span>}{data.title && data.sourceKind && <span className="text-xs text-fg-2">{roomType(data.sourceKind, th)}</span>}<ModeLabel mode={data.mode} />
-            {data.operator && <span className="break-all text-xs text-fg-2">{data.operator}</span>}</div>}
+          {data && <div className="flex flex-wrap items-center gap-2">{platform && <span className="text-xs font-medium text-brand">{platform}</span>}{data.title && data.sourceKind && <span className="text-xs text-fg-2">{roomType(data.sourceKind, th)}</span>}<ResponderBadge mode={data.mode} operator={data.operator} thai={th} long /></div>}
         </div>
       </div>
       {!failed && (reply || (!assistant && canTakeOver) || canEnableAi) && <div className="flex flex-wrap items-center gap-2">
@@ -560,6 +552,7 @@ function ChannelInbox({ channel, path, revision, standalone = false, onBack, tar
           <h2 className="min-w-0 flex-1 truncate font-semibold" title={channel.name}>{channel.name}</h2>
           <button type="button" onClick={() => void refresh()} className="rounded-lg p-2 hover:bg-hover" aria-label={th ? "อัปเดตคิว" : "Refresh queue"}><RefreshCw size={16} /></button>
         </div>
+        <ResponderSummary items={items.filter(item => item.mode !== "OFFLINE")} thai={th} />
         <label className="block text-xs text-fg-2">
           {th ? "ค้นหาในคิวที่โหลดแล้ว" : "Search loaded conversations"}
           <input type="search" className="mt-1 block w-full rounded-lg border border-border bg-white px-3 py-2 text-sm text-slate-900"
@@ -584,15 +577,14 @@ function ChannelInbox({ channel, path, revision, standalone = false, onBack, tar
             <span className={`min-w-0 flex-1 truncate text-sm ${item.unreadCount > 0 ? "font-semibold" : "font-medium"}`}>
               {item.title || `${roomType(item.sourceKind, th) ?? ""} #${item.id}`.trim()}
             </span>
-            {!line && <ModeLabel mode={item.mode} />}
             {item.unreadCount > 0 && <span className="min-w-5 shrink-0 rounded-full bg-sky-100 px-1.5 py-0.5 text-center text-xs font-semibold tabular-nums text-sky-950">
               <span className="sr-only">{th ? "ยังไม่ได้อ่าน " : "Unread "}</span>{item.unreadCount}
             </span>}
           </span>
           {!line && <span className="block truncate text-sm">{item.preview || "…"}</span>}
-          <span className="mt-0.5 block truncate text-xs text-fg-2">
-            {item.title && item.sourceKind ? `${roomType(item.sourceKind, th)} · ` : ""}{timestamp(item.at, locale)}
-            {!line && item.operator ? ` · ${item.operator}` : ""}
+          <span className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-fg-2">
+            <ResponderBadge mode={item.mode} operator={item.operator} thai={th} />
+            <span className="min-w-0 truncate">{item.title && item.sourceKind ? `${roomType(item.sourceKind, th)} · ` : ""}{timestamp(item.at, locale)}</span>
           </span>
         </button>)}
         {before && <button type="button" onClick={() => void loadMore()} disabled={loadingMore} className="mt-2 w-full rounded-lg border border-border px-3 py-2 text-sm">
