@@ -433,7 +433,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     {platform && standalone && canOperate && !failed && <div className="flex shrink-0 gap-1 border-t border-border px-3 pt-1">
       <Button size="sm" variant={notes ? "ghost" : "primary"} aria-pressed={!notes} onClick={() => setNotes(false)}>
         {th ? "ตอบกลับ" : "Reply"}</Button>
-      <Button size="sm" variant={notes ? "primary" : "ghost"} aria-pressed={notes} onClick={() => setNotes(true)}>
+      <Button size="sm" variant={notes ? "primary" : "ghost"} aria-pressed={notes} aria-expanded={notes} onClick={() => setNotes(open => !open)}>
         <LockKeyhole aria-hidden />{th ? "บันทึกภายใน" : "Internal note"}
         {!!data?.noteCount && <span data-note-count className="min-w-5 rounded-full bg-current/15 px-1.5 text-center text-xs font-semibold tabular-nums">
           {data.noteCount}<span className="sr-only">{th ? " รายการ" : data.noteCount === 1 ? " note" : " notes"}</span>
