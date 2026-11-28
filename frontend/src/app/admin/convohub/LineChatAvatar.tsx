@@ -61,7 +61,7 @@ export function LineMessageSender({ endpoint, fallbackName, continuation, childr
     {continuation ? <span className="size-7 shrink-0" aria-hidden />
       : <ProfileAvatar endpoint={endpoint} size={28} icon={UserRound} onName={setName} />}
     <div className="flex min-w-0 max-w-[90%] flex-col items-start gap-1">
-      {!continuation && <span className="break-words text-xs text-slate-600">{name || fallbackName}</span>}
+      {!continuation && <span className="break-words px-1 text-xs text-white [text-shadow:0_1px_1px_rgb(0_0_0/0.3)]">{name || fallbackName}</span>}
       {children}
     </div>
   </>;

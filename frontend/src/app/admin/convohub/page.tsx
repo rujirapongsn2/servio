@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import Image from "next/image";
-import { ArrowLeft, Inbox, LockKeyhole, MessageCircle, PanelTop, Radio, RefreshCw, Send, Smile, Sticker, X } from "lucide-react";
+import { ArrowLeft, Inbox, LockKeyhole, MessageCircle, PanelTop, Radio, RefreshCw, Send, Smile, Sparkles, Sticker, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ProductCarousel } from "@/components/ProductCarousel";
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -24,6 +24,10 @@ type Queue = ReturnType<typeof parseQueue>;
 type Conversation = ReturnType<typeof parseConversation>;
 type ChatTarget = { threadId: number; messageId?: number };
 const assistantKey = "convohub-assistant-open";
+
+function lineAiReply(sender: string | null, registryLine: boolean) {
+  return registryLine ? sender === null || sender === "AI" : sender !== "Admin (Manual Mode)";
+}
 const EMOJIS = ["😊", "😁", "😂", "🥰", "🙏", "👍", "👌", "🎉", "💚", "❤️", "🤔", "😢"];
 
 const channelLabels = { web_widget: "Web Chat · Bubble", line: "LINE", facebook: "Facebook Messenger" };
@@ -339,8 +343,8 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     <div ref={messagesBox} onScroll={event => {
       const box = event.currentTarget;
       follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-    }} className="min-h-0 flex-1 overflow-y-auto bg-app">
-      <div ref={timeline} className="space-y-2 p-3 sm:p-4">
+    }} className={`min-h-0 flex-1 overflow-y-auto ${line ? "bg-[#8fa9cc] dark:bg-[#34445c]" : "bg-app"}`}>
+      <div ref={timeline} className={line ? "px-2.5 pb-4 pt-1 sm:px-4" : "space-y-2 p-3 sm:p-4"}>
       {!data && !failed && <p role="status" className="text-sm text-fg-2">{th ? "กำลังโหลด…" : "Loading…"}</p>}
       {cursor && <button type="button" onClick={() => void loadOlder()} disabled={busy} className="mx-auto block rounded-lg border border-border bg-white px-3 py-2 text-sm">
         {th ? "ข้อความก่อนหน้า" : "Earlier messages"}
@@ -366,33 +370,68 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
           : message.status === "unconfirmed" ? (th ? "ยังยืนยันการส่งไม่ได้" : "Delivery unconfirmed")
           : message.status === "sending" ? (th ? "กำลังส่ง" : "Sending") : null;
         const sentAt = new Date(message.at);
-        const content = <>
+        const clock = Number.isNaN(sentAt.getTime()) ? "" : sentAt.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+        const lineBubble = fromCustomer ? "bg-white text-slate-900 dark:bg-[#2a3442] dark:text-slate-100"
+          : lineAiReply(message.sender, standalone) ? "bg-[#c8efb8] text-[#10200d] dark:bg-[#36603a] dark:text-[#eef5ee]"
+            : "bg-[#86d76a] text-[#0c1a08] dark:bg-[#4e9b3d] dark:text-white";
+        const tail = sameSender ? "" : `before:absolute before:top-2 before:size-2.5 before:bg-inherit ${fromCustomer
+          ? "before:-left-1 before:[clip-path:polygon(100%_0,0_0,100%_100%)]" : "before:-right-1 before:[clip-path:polygon(0_0,100%_0,0_100%)]"}`;
+        const body = <>
           {message.hasImage && <ConversationImage path={`${path}/messages/${message.id}/image`} thai={th} />}
           {message.attachment && <LineAttachmentCard file={message.attachment} path={`${path}/messages/${message.id}/attachment`} />}
           {message.carousel ? <ProductCarousel presentation={message.carousel} />
-            : !message.attachment && (sticker ? <ServioSticker sticker={sticker} thai={th} /> : caption && <p className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-sm leading-relaxed ${fromCustomer ? "rounded-tl-md bg-white text-slate-900" : "rounded-tr-md bg-teal-100 text-teal-950"}`}>{caption}</p>)}
+            : !message.attachment && (sticker ? <ServioSticker sticker={sticker} thai={th} /> : caption && (line
+              ? <p className={`relative whitespace-pre-wrap break-words rounded-[18px] px-3 py-1.5 text-sm leading-relaxed ${lineBubble} ${tail}`}>{caption}</p>
+              : <p className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-sm leading-relaxed ${fromCustomer ? "rounded-tl-md bg-white text-slate-900" : "rounded-tr-md bg-teal-100 text-teal-950"}`}>{caption}</p>))}
+        </>;
+        const newDayLabel = newDay && <div className={`flex justify-center ${line ? "my-3" : "my-2"}`}><time dateTime={day}
+          className={`rounded-full px-3 py-1 text-xs ${line ? "bg-slate-900/30 py-0.5 text-white dark:bg-black/40" : "bg-slate-900/5 text-slate-700"}`}>
+          {Number.isNaN(sentAt.getTime()) ? day : sentAt.toLocaleDateString(locale, { dateStyle: "medium" })}
+        </time></div>;
+        const focusable = { id: standalone ? `line-message-${message.id}` : undefined, tabIndex: standalone ? -1 : undefined };
+        if (line) {
+          const failedSend = message.status === "failed";
+          const lineDelivery = message.status === "accepted" ? (th ? "ส่งแล้ว" : "Sent") : delivery;
+          const meta = <time dateTime={message.at} title={[timestamp(message.at, locale), delivery].filter(Boolean).join(" · ")}
+            className={`flex shrink-0 flex-col pb-0.5 text-[10.5px] leading-tight tabular-nums ${fromCustomer ? "items-start" : "items-end"} ${failedSend
+              ? "rounded-full bg-red-600 px-1.5 py-0.5 text-white" : "text-white [text-shadow:0_1px_1px_rgb(0_0_0/0.35)]"}`}>
+            {lineDelivery && <span>{lineDelivery}</span>}<span>{clock}</span>
+          </time>;
+          const row = <div className={`flex min-w-0 items-end gap-1.5 ${fromCustomer ? "" : "flex-row-reverse"} ${message.carousel ? "w-full flex-col !items-stretch" : ""}`}>
+            <div className={`flex min-w-0 flex-col gap-1 ${fromCustomer ? "items-start" : "items-end"} ${message.carousel ? "w-full" : ""}`}>{body}</div>{meta}
+          </div>;
+          const label = !sameSender && <span className="inline-flex items-center gap-1 px-1 text-xs text-white [text-shadow:0_1px_1px_rgb(0_0_0/0.3)]">
+            {!fromCustomer && lineAiReply(message.sender, standalone) && <Sparkles size={11} aria-hidden />}{sender}</span>;
+          return <div key={message.id} {...focusable} className={`focus-visible:rounded-lg focus-visible:outline-2 focus-visible:outline-white ${sameSender ? "mt-0.5" : "mt-3"} ${anchor === message.id ? "rounded-lg bg-white/30 p-1" : ""}`}>
+            {newDayLabel}
+            <div className={`flex items-start gap-1.5 ${fromCustomer ? "" : "flex-row-reverse"}`}>
+              {standalone && fromCustomer ? <LineMessageSender continuation={sameSender}
+                endpoint={groupSender ? message.senderKey ? `${path}/messages/${message.id}/sender-profile` : undefined : path + "/avatar"}
+                fallbackName={groupSender ? (th ? "สมาชิกกลุ่ม LINE" : "LINE group member") : data?.title || sender}>
+                {row}
+              </LineMessageSender> : <>
+              {fromCustomer && <span aria-hidden className={`grid size-7 shrink-0 place-items-center rounded-full bg-white text-xs font-semibold text-slate-600 ${sameSender ? "invisible" : ""}`}>{th ? "ล" : "C"}</span>}
+              <div className={`flex min-w-0 max-w-[90%] flex-col gap-1 ${message.carousel ? "w-full" : ""} ${fromCustomer ? "items-start" : "items-end"}`}>
+                {label}{row}
+              </div>
+              </>}
+            </div>
+          </div>;
+        }
+        const content = <>
+          {body}
           <time dateTime={message.at} title={timestamp(message.at, locale)} className="text-[11px] text-slate-600">
-            {!Number.isNaN(sentAt.getTime()) && sentAt.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}
-            {delivery && ` · ${delivery}`}
+            {clock}{delivery && ` · ${delivery}`}
           </time>
         </>;
-        return <div key={message.id} id={standalone ? `line-message-${message.id}` : undefined}
-          tabIndex={standalone ? -1 : undefined} className={`focus-visible:rounded-lg focus-visible:outline-2 focus-visible:outline-brand ${anchor === message.id ? "rounded-lg bg-sky-200/50 p-1" : ""}`}>
-          {newDay && <div className="my-2 flex justify-center"><time dateTime={day} className="rounded-full bg-slate-900/5 px-3 py-1 text-xs text-slate-700">
-            {Number.isNaN(sentAt.getTime()) ? day : sentAt.toLocaleDateString(locale, { dateStyle: "medium" })}
-          </time></div>}
+        return <div key={message.id} {...focusable} className={`focus-visible:rounded-lg focus-visible:outline-2 focus-visible:outline-brand ${anchor === message.id ? "rounded-lg bg-sky-200/50 p-1" : ""}`}>
+          {newDayLabel}
           <div className={`flex items-start gap-2 ${fromCustomer ? "" : "flex-row-reverse"}`}>
-            {standalone && fromCustomer ? <LineMessageSender continuation={sameSender}
-              endpoint={groupSender ? message.senderKey ? `${path}/messages/${message.id}/sender-profile` : undefined : path + "/avatar"}
-              fallbackName={groupSender ? (th ? "สมาชิกกลุ่ม LINE" : "LINE group member") : data?.title || sender}>
-              {content}
-            </LineMessageSender> : <>
             {fromCustomer && <span aria-hidden className={`grid size-7 shrink-0 place-items-center rounded-full bg-white text-xs font-semibold text-slate-600 ${sameSender ? "invisible" : ""}`}>{th ? "ล" : "C"}</span>}
             <div className={`flex min-w-0 max-w-[90%] flex-col gap-1 ${message.carousel ? "w-full" : ""} ${fromCustomer ? "items-start" : "items-end"}`}>
               {!sameSender && <span className="text-xs text-slate-600">{sender}</span>}
               {content}
             </div>
-            </>}
           </div>
         </div>;
       })}
@@ -443,11 +482,14 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
       {!standalone && <button type="button" disabled={busy} onClick={() => setPicker(value => value === "sticker" ? null : "sticker")}
         className="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-hover" aria-expanded={picker === "sticker"}
         aria-label={th ? "สติกเกอร์" : "Stickers"} title={th ? "สติกเกอร์" : "Stickers"}><Sticker size={19} aria-hidden /></button>}
-      <textarea ref={composer} aria-label={th ? "ข้อความตอบกลับ" : "Reply message"} rows={2} maxLength={2000} value={text}
-        onChange={event => setText(event.target.value)} disabled={busy}
-        className="min-w-0 flex-1 resize-y rounded-lg border border-border bg-white px-3 py-2 text-sm text-slate-900" />
-      <button type="submit" disabled={busy || (!draftSticker && !text.trim())} className="inline-flex items-center gap-2 rounded-lg bg-sky-700 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">
-        <Send size={16} aria-hidden />{th ? "ส่ง" : "Send"}
+      <textarea ref={composer} aria-label={th ? "ข้อความตอบกลับ" : "Reply message"} rows={line ? 1 : 2} maxLength={2000} value={text}
+        onChange={event => setText(event.target.value)} disabled={busy} placeholder={line ? (th ? "พิมพ์ข้อความ" : "Type a message") : undefined}
+        className={line ? "max-h-36 min-h-9 min-w-0 flex-1 resize-none rounded-[20px] border border-border bg-white px-4 py-1.5 text-sm leading-relaxed text-slate-900 [field-sizing:content]"
+          : "min-w-0 flex-1 resize-y rounded-lg border border-border bg-white px-3 py-2 text-sm text-slate-900"} />
+      <button type="submit" disabled={busy || (!draftSticker && !text.trim())} aria-label={line ? (th ? "ส่ง" : "Send") : undefined}
+        className={line ? "grid size-9 shrink-0 place-items-center rounded-full bg-[#06a548] text-white disabled:bg-transparent disabled:text-slate-400"
+          : "inline-flex items-center gap-2 rounded-lg bg-sky-700 px-3 py-2 text-sm font-medium text-white disabled:opacity-50"}>
+        <Send size={line ? 18 : 16} aria-hidden />{!line && (th ? "ส่ง" : "Send")}
       </button></div>
     </form>}
     </section>
