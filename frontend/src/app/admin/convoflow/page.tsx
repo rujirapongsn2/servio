@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, CalendarDays, Check, ChevronDown, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Workflow as WorkflowIcon, X } from "lucide-react";
-import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
+import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -30,12 +30,14 @@ type RemovableEdgeData = { onRemove: () => void; label: string; disabled: boolea
 /** A selected line shows a remove button at its middle, sized for a fingertip as well as a mouse. */
 function RemovableEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, markerEnd, style, selected, data }: EdgeProps<RemovableEdgeData>) {
   const [path, labelX, labelY] = getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition });
+  // The label layer zooms with the canvas; scale back so the button keeps a fingertip size at any zoom.
+  const zoom = useStore(state => state.transform[2]);
   return <>
     <BaseEdge path={path} markerEnd={markerEnd} interactionWidth={24}
       style={selected ? { ...style, stroke: "var(--color-brand)", strokeWidth: 3 } : style} />
     {selected && data && !data.disabled && <EdgeLabelRenderer>
       <button type="button" aria-label={data.label} title={data.label} onClick={data.onRemove}
-        style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
+        style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px) scale(${1 / zoom})` }}
         className="nodrag nopan pointer-events-auto absolute grid size-9 place-items-center rounded-full">
         <span className="grid size-6 place-items-center rounded-full border border-border bg-surface text-fg shadow-md hover:border-danger hover:text-danger">
           <X size={14} aria-hidden />
