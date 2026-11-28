@@ -755,6 +755,7 @@ def history(channel_id: int, thread_id: int, before: int | None = Query(None, gt
                 "can_operate": can_operate,
                 "can_enable_ai": bool(can_operate and binding and mode == "MANUAL" and (operator is None or operator.id == actor.id)),
                 "can_reply": can_operate and thread.operator_id == actor.id, "title": thread.display_name, "source_kind": thread.kind,
+                "note_count": db.scalar(select(func.count(HubLineNote.id)).where(HubLineNote.thread_id == thread.id)),
                 "messages": [{"id": row.id, "role": row.role, "sender": row.sender, "text": row.text,
                               "at": public_time(row.at), "delivery_status": message_status(row),
                               "sender_key": sender_key(thread.id, row.sender_provider_id),

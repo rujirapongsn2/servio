@@ -449,10 +449,12 @@ def test_internal_note_is_private_to_convohub_and_scoped_to_thread(fixture):
     direct_path = f"{queue}/{rows['user']['id']}"
     group_path = f"{queue}/{rows['group']['id']}"
     request = {"text": "  Discuss delivery policy internally  "}
+    assert api.get(direct_path).json()["note_count"] == 0
     assert api.post(direct_path + "/notes", json=request).status_code == 201
     notes = api.get(direct_path + "/notes").json()
     assert [(note["author"], note["text"]) for note in notes["items"]] == [("owner", request["text"].strip())]
     assert api.get(group_path + "/notes").json()["items"] == []
+    assert (api.get(direct_path).json()["note_count"], api.get(group_path).json()["note_count"]) == (1, 0)
     assert "internally" not in api.get(direct_path).text
     assert api.get(queue).json()["items"] == list(rows.values())
     actor[0] = "other"

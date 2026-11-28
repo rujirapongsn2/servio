@@ -14,7 +14,7 @@ function parseNotes(value: unknown) {
   }) };
 }
 
-export function InboxNotes({ path, thai, locale }: { path: string; thai: boolean; locale: string }) {
+export function InboxNotes({ path, thai, locale, onSaved }: { path: string; thai: boolean; locale: string; onSaved?: () => void }) {
   const t = (th: string, en: string) => thai ? th : en;
   const [page, setPage] = useState<ReturnType<typeof parseNotes> | null>(null);
   const [revision, setRevision] = useState(0);
@@ -38,6 +38,7 @@ export function InboxNotes({ path, thai, locale }: { path: string; thai: boolean
       await workflowRequest(path, { method: "POST", body: JSON.stringify({ text }) });
       setText("");
       setRevision(value => value + 1);
+      onSaved?.();
     } catch { setError("save"); }
     finally { setBusy(false); }
   }

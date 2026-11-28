@@ -434,9 +434,12 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
       <Button size="sm" variant={notes ? "ghost" : "primary"} aria-pressed={!notes} onClick={() => setNotes(false)}>
         {th ? "ตอบกลับ" : "Reply"}</Button>
       <Button size="sm" variant={notes ? "primary" : "ghost"} aria-pressed={notes} onClick={() => setNotes(true)}>
-        <LockKeyhole aria-hidden />{th ? "บันทึกภายใน" : "Internal note"}</Button>
+        <LockKeyhole aria-hidden />{th ? "บันทึกภายใน" : "Internal note"}
+        {!!data?.noteCount && <span data-note-count className="min-w-5 rounded-full bg-current/15 px-1.5 text-center text-xs font-semibold tabular-nums">
+          {data.noteCount}<span className="sr-only">{th ? " รายการ" : data.noteCount === 1 ? " note" : " notes"}</span>
+        </span>}</Button>
     </div>}
-    {notes && canOperate && !failed && <InboxNotes path={path + "/notes"} thai={th} locale={locale} />}
+    {notes && canOperate && !failed && <InboxNotes path={path + "/notes"} thai={th} locale={locale} onSaved={() => void refresh()} />}
     {standalone && data && !canOperate && <p className="border-t border-border p-3 text-sm text-fg-2">
       {th ? "สิทธิ์ดูอย่างเดียว" : "Read-only access"}
     </p>}
