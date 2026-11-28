@@ -46,6 +46,10 @@ def main():
             connection.execute(text("SET LOCAL lock_timeout = '5s'"))
             connection.execute(text("SELECT pg_advisory_xact_lock(2348418742)"))
             Workflow.metadata.create_all(connection, tables=TABLES)
+            # create_all skips tables that already exist, so indexes added later are created here.
+            for table in TABLES:
+                for index in table.indexes:
+                    index.create(connection, checkfirst=True)
             connection.execute(text("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]'"))
             connection.execute(text(schedule_status_upgrade))
             connection.execute(text(SCHEDULE_ACTOR_UPGRADE))

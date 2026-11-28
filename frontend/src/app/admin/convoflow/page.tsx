@@ -365,14 +365,16 @@ type StepBlock = { code: "unsaved" } | { code: "upstream_required"; nodeId: stri
 type StepRunState = { phase: "running" } | { phase: "done"; result: StepResult } | { phase: "blocked"; block: StepBlock };
 const noStepRuns = new Map<string, StepRunState>();
 
-function StepResultView({ step, result, tr }: { step: Step; result: StepResult; tr: Translate }) {
+function StepResultView({ step, result, skippedBy, tr }: { step: Step; result: StepResult; skippedBy?: Step; tr: Translate }) {
   const { output } = result;
   const rooms = (count: number) => tr(`${count} ห้อง`, `${count} ${count === 1 ? "conversation" : "conversations"}`);
   const messages = (count: number) => tr(`${count} ข้อความ`, `${count} ${count === 1 ? "message" : "messages"}`);
   return <section aria-labelledby="convoflow-step-result" className="grid gap-2 border-t border-border pt-3">
     <h3 id="convoflow-step-result" className="font-medium">{tr("ผลรันขั้นนี้", "Step result")}
       <span className="ms-2 text-xs font-normal text-fg-2">{statusCopy(result.progress.status, tr)}</span></h3>
-    {output.kind === "chain" ? <p>{tr(`พบ ${messages(output.matched)} จาก ${rooms(output.rooms)}`, `Found ${messages(output.matched)} in ${rooms(output.rooms)}`)}</p> : <>
+    {skippedBy ? <p className="text-sm text-fg-2">{tr(`ข้าม เพราะผลล่าสุดของ ${stepTitle(skippedBy, tr)} ไม่ได้ส่งบทสนทนามากิ่งนี้`,
+      `Skipped: the latest result of ${stepTitle(skippedBy, tr)} sent no conversations down this branch.`)}</p>
+      : output.kind === "chain" ? <p>{tr(`พบ ${messages(output.matched)} จาก ${rooms(output.rooms)}`, `Found ${messages(output.matched)} in ${rooms(output.rooms)}`)}</p> : <>
       {output.logic.inputCount !== null && <p>{tr("รับเข้า", "Input")} {rooms(output.logic.inputCount)}</p>}
       {output.logic.branches.length > 0 && <ul className="grid gap-1">
         {output.logic.branches.map(branch => <li key={branch.key} className={`flex justify-between gap-2 text-xs ${branch.selected ? "" : "text-fg-2"}`}>
@@ -380,7 +382,7 @@ function StepResultView({ step, result, tr }: { step: Step; result: StepResult; 
           <span className="shrink-0">{rooms(branch.rooms)} · {messages(branch.ids.length)}</span>
         </li>)}
       </ul>}
-      {output.logic.summary && <SummaryOutput result={output.logic.summary} messages={[]} tr={tr} />}
+      {output.logic.summary && <SummaryOutput result={output.logic.summary} messages={result.messages} tr={tr} />}
       {output.logic.action && (output.logic.action.fields
         ? <pre className="whitespace-pre-wrap break-words rounded-md bg-muted p-2 text-sm">{output.logic.action.fields.report}</pre>
         : <p role="status" className="text-sm text-fg-2">{tr("ข้อความต้นทางเปิดไม่ได้แล้ว", "Source messages are no longer available.")}</p>)}
@@ -719,10 +721,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   }
 
   function duplicateNode(original: Step) {
-    if (!canAddStep(definition.nodes, original.kind)) return;
+    if (busy || !canAddStep(definition.nodes, original.kind)) return;
     const copy: Step = { ...original, id: newStep(original.kind, definition.nodes).id, x: original.x + 40, y: original.y + 40 };
-    setDefinition(previous => !canAddStep(previous.nodes, copy.kind) || previous.nodes.some(item => item.id === copy.id) ? previous
-      : { ...previous, nodes: [...previous.nodes, copy] });
+    setDefinition({ ...definition, nodes: [...definition.nodes, copy] });
     selectNode(copy.id);
   }
 
@@ -868,7 +869,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     : connectHint;
   const selectedIssue = issues.find(issue => issue.nodeId === selected);
   const selectedStep = step ? stepStates.get(step.id) : undefined;
-  const stepBlock = selectedStep?.phase === "blocked" ? selectedStep.block : null;
+  const storedBlock = selectedStep?.phase === "blocked" ? selectedStep.block : null;
+  // A stored block describes the state when it was raised; drop it once saving or editing changed that state.
+  const stepBlock = storedBlock && (storedBlock.code === "unsaved") === dirty ? storedBlock : null;
   const blockingNode = stepBlock?.code === "upstream_required" ? definition.nodes.find(node => node.id === stepBlock.nodeId) : undefined;
   const duplicateBlocked = step && !canAddStep(definition.nodes, step.kind) ? (definition.nodes.length >= maxWorkflowNodes
     ? tr(`Workflow รองรับสูงสุด ${maxWorkflowNodes} โหนด`, `A workflow supports up to ${maxWorkflowNodes} nodes.`)
@@ -1164,7 +1167,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
             : scope ? tr("ช่องทางนี้ยังไม่มีปลายทางที่อนุมัติ", "This channel has no approved report destinations.")
             : tr("เลือกได้เฉพาะ Custom API ที่รองรับการส่งรายงาน", "Only report-compatible Custom APIs are available.")}</p>}
         </>}
-        {step && selectedStep?.phase === "done" && !dirty && <StepResultView step={step} result={selectedStep.result} tr={tr} />}
+        {step && selectedStep?.phase === "done" && !dirty && <StepResultView step={step} result={selectedStep.result}
+          skippedBy={definition.nodes.find(node => node.id === selectedStep.result.skippedBy)} tr={tr} />}
         {step && step.kind !== "choice" && <StepRoutes step={step} routing={routingFor(step.id)} tr={tr}
           required={step.kind === "manual" || step.kind === "source"
             || (step.kind === "window" && definition.nodes.some(node => node.kind === "keyword"))} />}

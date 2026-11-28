@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints
-from sqlalchemy import ForeignKey, JSON, String, and_, func, or_, select, text
+from sqlalchemy import ForeignKey, Index, JSON, String, and_, delete, func, or_, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth import get_current_user
@@ -246,6 +246,7 @@ class Run(Base):
 
 class StepRun(Base):
     __tablename__ = "convoflow_step_runs"
+    __table_args__ = (Index("ix_convoflow_step_runs_lookup", "workflow_id", "revision", "node_id", "at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     workflow_id: Mapped[int] = mapped_column(ForeignKey(Workflow.id, ondelete="CASCADE"), index=True)
@@ -577,13 +578,18 @@ def visible_messages(channel_id: int, thread_id: int | None):
     return query
 
 
-def read_matches(db: Session, source: Source, start: datetime, end: datetime, keyword: Keywords | None):
+def match_query(source: Source, start: datetime, end: datetime, keyword: Keywords | None):
     query = visible_messages(source.channel_id, source.thread_id).where(
         HubLineMessage.at >= start, HubLineMessage.at < end,
     )
     if keyword and keyword.words:
         matches = [func.lower(HubLineMessage.text).contains(word.lower(), autoescape=True) for word in keyword.words]
         query = query.where(and_(*matches) if keyword.match == "all" else or_(*matches))
+    return query
+
+
+def read_matches(db: Session, source: Source, start: datetime, end: datetime, keyword: Keywords | None):
+    query = match_query(source, start, end, keyword)
     records = db.execute(query.add_columns(func.count().over()).order_by(
         HubLineMessage.at.desc(), HubLineMessage.id.desc(),
     ).limit(RESULT_LIMIT)).all()
@@ -805,10 +811,7 @@ def run_info(db: Session, user: str, row: Run) -> dict:
     channel = source_channel(db, user, row.channel_id, db.get(WorkspaceWorkflow, row.workflow_id))
     if row.thread_id is not None:
         require_thread(db, row.channel_id, row.thread_id)
-    query = visible_messages(row.channel_id, row.thread_id).where(
-        HubLineMessage.id.in_(row.message_ids),
-    ).add_columns(HubLineMessage.text, HubLineMessage.at, HubLineThread.id, HubLineThread.display_name, HubLineThread.kind)
-    messages = {record[0]: record for record in db.execute(query)}
+    messages = message_records(db, row.channel_id, row.thread_id, row.message_ids)
     receipt = db.get(Delivery, row.id)
     receipt_status = current_delivery_status(receipt) if receipt else None
     completed = {node["node_id"]: completed_node(node) for node in row.logic}
@@ -822,12 +825,21 @@ def run_info(db: Session, user: str, row: Run) -> dict:
             for status, branches in [completed.get(node["id"], ("succeeded", []) if node["kind"] in
                                                   {"manual", "source", "window", "keyword"} else ("skipped", []))]
         ],
-        "messages": [{"id": key, "text": text[:600], "at": utc_string(at),
-                      "room": name, "kind": kind,
-                      "href": f"/admin/convohub?line_channel_id={channel.id}&thread_id={thread_id}&message_id={key}"}
-                     for key in row.message_ids if key in messages
-                     for _, text, at, thread_id, name, kind in (messages[key],)],
+        "messages": message_refs(channel.id, row.message_ids, messages),
     }
+
+
+def message_records(db: Session, channel_id: int, thread_id: int | None, ids: list[int]) -> dict:
+    query = visible_messages(channel_id, thread_id).where(HubLineMessage.id.in_(ids)).add_columns(
+        HubLineMessage.text, HubLineMessage.at, HubLineThread.id, HubLineThread.display_name, HubLineThread.kind)
+    return {record[0]: record for record in db.execute(query)}
+
+
+def message_refs(channel_id: int, ids: list[int], records: dict) -> list[dict]:
+    return [{"id": key, "text": text[:600], "at": utc_string(at), "room": name, "kind": kind,
+             "href": f"/admin/convohub?line_channel_id={channel_id}&thread_id={thread_id}&message_id={key}"}
+            for key in ids if key in records
+            for _, text, at, thread_id, name, kind in (records[key],)]
 
 
 def now_utc() -> datetime:
@@ -986,7 +998,13 @@ class Missing:
     node_id: str
 
 
-StepInput = Fresh | Upstream | Missing
+@dataclass(frozen=True)
+class Skipped:
+    """The parent ran, but sent nothing down this node's branch, so a full run would skip the node."""
+    parent_id: str
+
+
+StepInput = Fresh | Upstream | Missing | Skipped
 
 
 def latest_entry(db: Session, workflow_id: int, revision: int, node_id: str) -> dict | None:
@@ -1009,7 +1027,7 @@ def usable(entry: dict, branch: str) -> bool:
         return False
     if branch == "success":
         return entry.get("summary", {}).get("status") == "ready"
-    return any(item["key"] == branch for item in entry["branches"])
+    return any(item["key"] == branch and item["selected"] for item in entry["branches"])
 
 
 def step_input(db: Session, workflow: Workflow, parents: dict[str, tuple[str, str]], node_id: str) -> StepInput:
@@ -1017,10 +1035,10 @@ def step_input(db: Session, workflow: Workflow, parents: dict[str, tuple[str, st
         return Fresh()
     parent_id, branch = parents[node_id]
     entry = latest_entry(db, workflow.id, workflow.revision, parent_id)
-    if entry is not None and usable(entry, branch):
-        return Upstream(entry, branch)
-    above = step_input(db, workflow, parents, parent_id)
-    return above if isinstance(above, Missing) else Missing(parent_id)
+    if entry is None:
+        above = step_input(db, workflow, parents, parent_id)
+        return above if isinstance(above, Missing) else Missing(parent_id)
+    return Upstream(entry, branch) if usable(entry, branch) else Skipped(parent_id)
 
 
 def path_outcomes(parents: dict[str, tuple[str, str]], node_id: str) -> dict[str, str]:
@@ -1062,10 +1080,16 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
         revision, name = workflow.revision, workflow.name
         start = now - timedelta(days=window.days)
         entry = None
-        if not isinstance(node, LOGIC_TYPES):
+        if isinstance(found, Skipped):
+            branches = [] if isinstance(node, (Summary, Action)) else [
+                {"key": key, "selected": False, "room_count": 0, "message_ids": []} for key in branches_for(node)]
+            entry = {"node_id": node.id, "kind": node.kind, "input_count": 0, "skipped": True, "branches": branches}
+        elif not isinstance(node, LOGIC_TYPES):
             filters = keyword if isinstance(node, Keywords) else None
             count, ids = read_matches(db, source, start, now, filters)
-            room_count = len(set(db.scalars(select(HubLineMessage.thread_id).where(HubLineMessage.id.in_(ids)))))
+            # ids stop at RESULT_LIMIT, so rooms are counted over the whole match.
+            room_count = db.scalar(match_query(source, start, now, filters)
+                                   .with_only_columns(func.count(func.distinct(HubLineMessage.thread_id))))
             entry = {"node_id": node.id, "kind": node.kind, "input_count": count, "room_count": room_count,
                      "skipped": False, "branches": []}
         elif isinstance(node, Action):
@@ -1092,13 +1116,17 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
         verify_sources(db, user, definition, scope)
         if isinstance(node, Action):
             verify_action(db, user, definition, scope)
+        # Only the newest result of a node is ever read, so older ones are replaced.
+        db.execute(delete(StepRun).where(StepRun.workflow_id == current.id, StepRun.node_id == node.id))
         db.add(StepRun(workflow_id=current.id, revision=revision, node_id=node.id, at=now, entry=entry))
-        visible = set(db.scalars(visible_messages(source.channel_id, source.thread_id).where(
-            HubLineMessage.id.in_(entry_message_ids(entry)),
-        )))
+        records = message_records(db, source.channel_id, source.thread_id, sorted(entry_message_ids(entry)))
+        public = visible_entry(entry, set(records))
+        cited = sorted({key for point in public.get("summary", {}).get("points", []) for key in point["message_ids"]})
         status, branches = completed_node(entry)
-        return {"node_id": node.id, "at": utc_string(now), "entry": visible_entry(entry, visible),
-                "progress": {"node_id": node.id, "status": status, "branches": branches}}
+        return {"node_id": node.id, "at": utc_string(now), "entry": public,
+                "progress": {"node_id": node.id, "status": status, "branches": branches},
+                "messages": message_refs(source.channel_id, cited, records),
+                **({"skipped_by": found.parent_id} if isinstance(found, Skipped) else {})}
 
 
 @router.get("/workflows/{workflow_id}/runs")

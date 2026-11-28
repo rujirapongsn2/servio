@@ -232,11 +232,8 @@ export function parseRooms(value: unknown) {
   return { items, next: value.next_after };
 }
 
-export function parseRun(value: unknown) {
-  if (!isRow(value) || !id(value.id) || !id(value.revision) || typeof value.matched_count !== "number"
-    || typeof value.at !== "string" || typeof value.start_at !== "string" || typeof value.channel !== "string"
-    || !Array.isArray(value.messages)) throw new Error("Invalid run");
-  const messages = value.messages.map((row: unknown) => {
+function parseMessages(rows: unknown[]) {
+  return rows.map((row: unknown) => {
     if (!isRow(row) || !id(row.id) || typeof row.text !== "string" || typeof row.at !== "string"
       || !(row.room === null || typeof row.room === "string") || !(row.kind === "group" || row.kind === "user")
       || typeof row.href !== "string" || !/^\/admin\/convohub\?line_channel_id=\d+&thread_id=\d+&message_id=\d+$/.test(row.href)) {
@@ -244,6 +241,13 @@ export function parseRun(value: unknown) {
     }
     return { id: row.id, text: row.text, at: row.at, room: row.room, kind: row.kind, href: row.href };
   });
+}
+
+export function parseRun(value: unknown) {
+  if (!isRow(value) || !id(value.id) || !id(value.revision) || typeof value.matched_count !== "number"
+    || typeof value.at !== "string" || typeof value.start_at !== "string" || typeof value.channel !== "string"
+    || !Array.isArray(value.messages)) throw new Error("Invalid run");
+  const messages = parseMessages(value.messages);
   const logic = Array.isArray(value.logic) ? value.logic.map(parseLogic) : [];
   const progress = Array.isArray(value.node_progress) ? value.node_progress.map(parseNodeProgress) : [];
   return { logic, progress, id: value.id, revision: value.revision, count: value.matched_count,
@@ -315,6 +319,8 @@ function parseLogic(value: unknown) {
 
 export type StepResult = {
   progress: RunNodeProgress;
+  skippedBy: string | null;
+  messages: ReturnType<typeof parseMessages>;
   output: { kind: "chain"; matched: number; rooms: number } | { kind: "logic"; logic: ReturnType<typeof parseLogic> };
 };
 
@@ -322,11 +328,13 @@ export function parseStepRun(value: unknown): StepResult {
   if (!isRow(value) || !isRow(value.entry)) throw new Error("Invalid step result");
   const { entry } = value;
   const progress = parseNodeProgress(value.progress);
+  const skippedBy = typeof value.skipped_by === "string" ? value.skipped_by : null;
+  const messages = Array.isArray(value.messages) ? parseMessages(value.messages) : [];
   if (entry.kind === "manual" || entry.kind === "source" || entry.kind === "window" || entry.kind === "keyword") {
     if (typeof entry.input_count !== "number" || typeof entry.room_count !== "number") throw new Error("Invalid step result");
-    return { progress, output: { kind: "chain", matched: entry.input_count, rooms: entry.room_count } };
+    return { progress, skippedBy, messages, output: { kind: "chain", matched: entry.input_count, rooms: entry.room_count } };
   }
-  return { progress, output: { kind: "logic", logic: parseLogic(entry) } };
+  return { progress, skippedBy, messages, output: { kind: "logic", logic: parseLogic(entry) } };
 }
 
 export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "summary", "action", "artifacts"];

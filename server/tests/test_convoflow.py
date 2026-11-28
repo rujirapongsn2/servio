@@ -1075,19 +1075,59 @@ def test_step_condition_sees_the_branches_on_its_path(client, monkeypatch):
     assert result["progress"]["branches"] == ["true"]
 
 
-def test_skipped_parent_counts_as_missing_output(client, monkeypatch):
-    api, _, _ = client
+def test_a_branch_the_parent_did_not_send_to_is_skipped_not_run(client, monkeypatch):
+    api, _, db_session = client
+    answer = {"value": None}
 
     async def decide(context, rule):
-        return None
+        return answer["value"]
 
     monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
     key = api.post(WORKFLOWS, json=step_draft()).json()["id"]
     trace = api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).json()["logic"]
     assert next(entry for entry in trace if entry["node_id"] == "condition")["skipped"] is True
-    blocked = api.post(step_path(key, "summary"), json={"revision": 1})
-    assert blocked.status_code == 409
-    assert blocked.json()["detail"] == {"code": "upstream_required", "node_id": "condition"}
+    skipped = api.post(step_path(key, "summary"), json={"revision": 1})
+    assert skipped.status_code == 201, skipped.text
+    assert skipped.json()["skipped_by"] == "condition"
+    assert skipped.json()["progress"]["status"] == "skipped"
+    assert skipped.json()["entry"]["skipped"] is True
+    answer["value"] = "no_match"
+    condition = api.post(step_path(key, "condition"), json={"revision": 1}).json()
+    assert condition["entry"]["skipped"] is True and condition["skipped_by"] == "semantic"
+    with db_session() as db:
+        rows = db.scalars(select(convoflow.StepRun.node_id).where(convoflow.StepRun.workflow_id == key)).all()
+    assert sorted(rows) == ["condition", "summary"]
+
+
+def test_step_room_count_covers_matches_beyond_the_result_limit(client, monkeypatch):
+    api, _, _ = client
+    monkeypatch.setattr(convoflow, "RESULT_LIMIT", 1)
+    key = api.post(WORKFLOWS, json=draft(room=None)).json()["id"]
+    entry = api.post(step_path(key, "window"), json={"revision": 1}).json()["entry"]
+    assert (entry["input_count"], entry["room_count"]) == (3, 2)
+
+
+def test_step_keeps_only_the_newest_result_and_cites_summary_sources(client, monkeypatch):
+    api, _, db_session = client
+
+    async def decide(context, rule):
+        return "match"
+
+    async def summarize(excerpts, *, language, focus):
+        ids = [entry["id"] for entry in excerpts]
+        return {"status": "ready", "points": [{"text": "ok", "message_ids": ids[:1]}], "limited": False, "input_ids": ids}
+
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    key = api.post(WORKFLOWS, json=step_draft()).json()["id"]
+    for node in ("semantic", "semantic", "condition"):
+        assert api.post(step_path(key, node), json={"revision": 1}).status_code == 201
+    body = api.post(step_path(key, "summary"), json={"revision": 1}).json()
+    cited = body["entry"]["summary"]["points"][0]["message_ids"]
+    assert [item["id"] for item in body["messages"]] == cited and body["messages"][0]["href"].endswith(f"message_id={cited[0]}")
+    with db_session() as db:
+        rows = db.scalars(select(convoflow.StepRun.node_id).where(convoflow.StepRun.workflow_id == key)).all()
+    assert sorted(rows) == ["condition", "semantic", "summary"]
 
 
 def test_full_run_feeds_steps_of_its_own_revision_only(client, monkeypatch):
