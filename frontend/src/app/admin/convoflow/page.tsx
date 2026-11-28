@@ -127,6 +127,21 @@ function stepName(kind: StepKind, tr: Translate) {
   }
 }
 
+function stepPurpose(kind: StepKind, tr: Translate) {
+  switch (kind) {
+    case "manual": return tr("เริ่ม workflow เมื่อกดรัน", "Starts when you press Run");
+    case "source": return tr("เลือกช่องทาง LINE ที่จะอ่านบทสนทนา", "Picks the LINE channel to read");
+    case "window": return tr("กำหนดช่วงเวลาย้อนหลัง", "Sets how far back to look");
+    case "keyword": return tr("คัดเฉพาะข้อความที่มีคำที่กำหนด", "Keeps messages with chosen words");
+    case "semantic": return tr("ให้ AI ตอบว่าบทสนทนาตรงเกณฑ์หรือไม่", "AI answers whether a conversation meets your criterion");
+    case "choice": return tr("ให้ AI แยกบทสนทนาเป็นหลายกลุ่ม", "AI sorts conversations into groups");
+    case "condition": return tr("แยกทางตามกฎ เช่น จำนวนข้อความหรือคำค้น", "Branches on rules like message count or keywords");
+    case "summary": return tr("ให้ AI สรุปบทสนทนาเป็นรายงาน", "AI writes a report from the conversations");
+    case "action": return tr("ส่งรายงานไปยังปลายทาง Custom API", "Sends the report to a Custom API");
+    case "artifacts": return tr("บันทึกรายงานเป็นไฟล์", "Saves the report as files");
+  }
+}
+
 function stepTitle(step: Pick<Step, "kind" | "id">, tr: Translate) {
   const name = stepName(step.kind, tr);
   const number = stepNumber(step);
@@ -863,16 +878,25 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
             <summary className="flex min-h-9 w-fit cursor-pointer list-none items-center gap-2 rounded-lg border border-border px-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand [&::-webkit-details-marker]:hidden">
               <Plus size={15} aria-hidden />{tr("เพิ่ม node", "Add node")}<ChevronDown size={14} aria-hidden />
             </summary>
-            <div className="absolute left-0 top-full mt-1 max-h-[48svh] w-56 overflow-auto rounded-xl border border-border bg-surface p-2 shadow-lg">
+            <div className="absolute left-0 top-full mt-1 max-h-[60svh] w-[min(20rem,calc(100vw-2rem))] overflow-auto rounded-xl border border-border bg-surface p-1.5 shadow-lg">
               {nodeGroups.map((group, index) => {
                 const available = group.filter(kind => canAddStep(definition.nodes, kind));
                 if (!available.length) return null;
-                return <div key={group[0]} className="grid gap-1 p-1">
-                  <span className="px-2 text-xs font-medium text-fg-2">
-                    {[tr("เริ่มต้น", "Start"), tr("กรองและตัดสินใจ", "Filter and decide"), tr("ผลลัพธ์", "Output")][index]}
-                  </span>
-                  {available.map(kind => <Button key={kind} size="sm" variant="ghost" data-viewer-action-bypass={!!scope} disabled={busy} className="justify-start"
-                    onClick={() => addNode(kind)}>{stepName(kind, tr)}</Button>)}
+                const groupName = [tr("เริ่มต้น", "Start"), tr("กรองและตัดสินใจ", "Filter and decide"), tr("สรุปและส่งออก", "Summarize and send")][index];
+                return <div key={group[0]} role="group" aria-label={groupName} className="grid gap-0.5 border-t border-border pt-1.5 first:border-t-0 first:pt-0">
+                  <span aria-hidden className="px-2 pb-0.5 pt-1 text-[11px] font-semibold uppercase tracking-wider text-fg-2">{groupName}</span>
+                  {available.map(kind => {
+                    const Icon = stepIcons[kind];
+                    return <button key={kind} type="button" data-viewer-action-bypass={!!scope} disabled={busy}
+                      aria-label={stepName(kind, tr)} aria-describedby={`add-node-${kind}`} onClick={() => addNode(kind)}
+                      className="flex items-start gap-2.5 rounded-lg px-2 py-1.5 text-start hover:bg-hover focus-visible:outline-2 focus-visible:outline-brand disabled:opacity-50">
+                      <span className="grid size-7 shrink-0 place-items-center rounded-md bg-selected text-brand"><Icon size={15} aria-hidden /></span>
+                      <span className="min-w-0">
+                        <span className="block text-sm font-medium text-fg">{stepName(kind, tr)}</span>
+                        <span id={`add-node-${kind}`} className="block text-xs leading-snug text-fg-2">{stepPurpose(kind, tr)}</span>
+                      </span>
+                    </button>;
+                  })}
                 </div>;
               })}
               {definition.nodes.length >= maxWorkflowNodes && <p className="p-2 text-sm text-fg-2">
