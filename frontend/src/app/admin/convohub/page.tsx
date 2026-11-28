@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import Image from "next/image";
-import { ArrowLeft, Inbox, LockKeyhole, MessageCircle, PanelTop, Radio, RefreshCw, Send, Smile, Sparkles, Sticker, X } from "lucide-react";
+import { ArrowLeft, Inbox, LockKeyhole, MessageCircle, PanelTop, Radio, RefreshCw, Send, Smile, Sticker, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ProductCarousel } from "@/components/ProductCarousel";
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -23,6 +23,7 @@ type Channel = ReturnType<typeof parseChannels>[number];
 type Queue = ReturnType<typeof parseQueue>;
 type Conversation = ReturnType<typeof parseConversation>;
 type ChatTarget = { threadId: number; messageId?: number };
+const assistantKey = "convohub-assistant-open";
 const EMOJIS = ["😊", "😁", "😂", "🥰", "🙏", "👍", "👌", "🎉", "💚", "❤️", "🤔", "😢"];
 
 const channelLabels = { web_widget: "Web Chat · Bubble", line: "LINE", facebook: "Facebook Messenger" };
@@ -163,7 +164,6 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
   const [text, setText] = useState("");
   const [notes, setNotes] = useState(false);
   const assistantId = useId();
-  const assistantToggle = useRef<HTMLButtonElement>(null);
   const [picker, setPicker] = useState<"emoji" | "sticker" | null>(null);
   const [draftSticker, setDraftSticker] = useState<(typeof SERVIO_STICKERS)[number] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -317,11 +317,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
             {data.operator && <span className="break-all text-xs text-fg-2">{data.operator}</span>}</div>}
         </div>
       </div>
-      {!failed && (reply || (!assistant && canTakeOver) || canEnableAi || (assistant && canOperate)) && <div className="flex flex-wrap items-center gap-2">
-      {assistant && canOperate && <Button ref={assistantToggle} size="sm" variant={assistant.open ? "primary" : "outline"}
-        aria-expanded={assistant.open} aria-controls={assistantId} onClick={() => assistant.setOpen(!assistant.open)}>
-        <Sparkles aria-hidden />{th ? "ผู้ช่วย AI" : "AI Assistant"}
-      </Button>}
+      {!failed && (reply || (!assistant && canTakeOver) || canEnableAi) && <div className="flex flex-wrap items-center gap-2">
       {reply && <button type="button" disabled={busy} onClick={() => void action("release")}
         className="rounded-lg border border-border px-3 py-2 text-sm font-medium hover:bg-hover disabled:opacity-50">
         {th ? "คืนคิวเจ้าหน้าที่" : "Release to queue"}
@@ -456,7 +452,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     </form>}
     </section>
     {assistant && canOperate && !failed && <InboxAssistant id={assistantId} open={assistant.open}
-      onClose={() => { assistant.setOpen(false); assistantToggle.current?.focus(); }}
+      onToggle={() => assistant.setOpen(!assistant.open)}
       path={path} thai={th} messages={messages} canReply={reply} canTakeOver={canTakeOver}
       canInsert={reply && !busy && !text.trim() && !draftSticker}
       onInsert={draft => { setNotes(false); setText(draft); requestAnimationFrame(() => composer.current?.focus()); }}
@@ -656,7 +652,15 @@ export default function ConvoHubPage() {
   const linkHandled = useRef(false);
   const [view, setView] = useState<"inbox" | "registry" | "legacy">("inbox");
   const [assistantOpen, setAssistantOpen] = useState(false);
-  useEffect(() => { setAssistantOpen(window.matchMedia("(min-width: 80rem)").matches); }, []);
+  useEffect(() => {
+    let saved: string | null = null;
+    try { saved = localStorage.getItem(assistantKey); } catch {}
+    setAssistantOpen(saved === null ? window.matchMedia("(min-width: 80rem)").matches : saved === "1");
+  }, []);
+  const toggleAssistant = useCallback((open: boolean) => {
+    setAssistantOpen(open);
+    try { localStorage.setItem(assistantKey, open ? "1" : "0"); } catch {}
+  }, []);
   const [linkedLine, setLinkedLine] = useState<Pick<Channel, "id" | "name"> | null>(null);
   const [openLineLibrary, setOpenLineLibrary] = useState(false);
   const [lineTarget, setLineTarget] = useState<AttachmentTarget>();
@@ -733,7 +737,7 @@ export default function ConvoHubPage() {
         renderChat={(row, revision, onBack, onRead) => <Chat key={row.key} path={row.path} id={row.id}
           revision={revision} line={row.line} standalone={row.line} mobileChat onBack={onBack}
           onRead={onRead} platform={row.line ? "LINE" : "Web Chat / Bubble"}
-          assistant={row.line ? { open: assistantOpen, setOpen: setAssistantOpen } : undefined} />} />
+          assistant={row.line ? { open: assistantOpen, setOpen: toggleAssistant } : undefined} />} />
       : selectedTeamId ? <InboxWorkspace key={selectedTeamId} teamId={selectedTeamId} />
       : <p role="status" className="text-sm text-fg-2">{loading ? (th ? "กำลังโหลดทีม…" : "Loading teams…")
         : (th ? "ยังไม่มีทีมที่เปิดกล่องข้อความได้" : "No team is available for the inbox.")}</p>}

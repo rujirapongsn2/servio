@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDownToLine, Copy, Sparkles, X } from "lucide-react";
+import { ArrowDownToLine, ChevronDown, Copy, PanelRightClose, PanelRightOpen, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { isRow, type parseConversation } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
@@ -23,8 +23,8 @@ function canAnswer(message: Message) {
   return message.role === "user" && !message.attachment && !message.hasImage && !placeholders.includes(message.text.trim());
 }
 
-export function InboxAssistant({ id, open, onClose, path, thai, messages, canInsert, canReply, canTakeOver, onInsert, onSource }: {
-  id: string; open: boolean; onClose: () => void;
+export function InboxAssistant({ id, open, onToggle, path, thai, messages, canInsert, canReply, canTakeOver, onInsert, onSource }: {
+  id: string; open: boolean; onToggle: () => void;
   path: string; thai: boolean; messages: Message[]; canInsert: boolean; canReply: boolean; canTakeOver: boolean;
   onInsert: (text: string) => void; onSource: (message: number) => boolean;
 }) {
@@ -72,15 +72,22 @@ export function InboxAssistant({ id, open, onClose, path, thai, messages, canIns
     }
   }
 
-  return <aside id={id} hidden={!open} aria-labelledby={`${id}-heading`}
-    className="order-first shrink-0 border-b border-border bg-surface xl:order-none xl:w-[clamp(16rem,24vw,22rem)] xl:overflow-y-auto xl:border-b-0 xl:border-s">
-      <div className="flex items-center justify-between gap-2 px-3 py-2">
-        <h2 id={`${id}-heading`} className="flex items-center gap-2 font-semibold">
-          <Sparkles size={17} className="text-brand" aria-hidden />{t("ผู้ช่วย AI", "AI Assistant")}
+  const toggleLabel = open ? t("ย่อผู้ช่วย AI", "Collapse AI Assistant") : t("ขยายผู้ช่วย AI", "Expand AI Assistant");
+  return <aside aria-labelledby={`${id}-heading`} data-state={open ? "expanded" : "collapsed"}
+    className={`order-first shrink-0 border-b border-border bg-surface transition-[width] duration-200 motion-reduce:transition-none xl:order-none xl:overflow-y-auto xl:border-b-0 xl:border-s ${
+      open ? "xl:w-[clamp(16rem,24vw,22rem)]" : "xl:w-12"}`}>
+      <div className={`flex items-center justify-between gap-2 px-3 py-2 ${open ? "" : "xl:flex-col xl:justify-start xl:gap-3 xl:px-1.5 xl:py-3"}`}>
+        <h2 id={`${id}-heading`} className="m-0 flex min-w-0 items-center gap-2 font-semibold">
+          <Sparkles size={17} className="shrink-0 text-brand" aria-hidden />
+          <span className={open ? "" : "xl:sr-only"}>{t("ผู้ช่วย AI", "AI Assistant")}</span>
         </h2>
-        <Button size="iconSmall" variant="ghost" aria-label={t("ปิดผู้ช่วย AI", "Close AI Assistant")}
-          title={t("ปิดผู้ช่วย AI", "Close AI Assistant")} onClick={onClose}><X aria-hidden /></Button>
+        <Button size="iconSmall" variant="ghost" aria-expanded={open} aria-controls={id} aria-label={toggleLabel}
+          title={toggleLabel} onClick={onToggle} className={open ? "" : "xl:order-first"}>
+          <ChevronDown aria-hidden className={`transition-transform xl:hidden ${open ? "rotate-180" : ""}`} />
+          {open ? <PanelRightClose aria-hidden className="hidden xl:block" /> : <PanelRightOpen aria-hidden className="hidden xl:block" />}
+        </Button>
       </div>
+      <div id={id} hidden={!open}>
       <div className="grid max-h-[38dvh] gap-3 overflow-y-auto border-t border-border p-3 xl:max-h-none">
         <label className="grid min-w-0 gap-1 text-xs font-semibold">
           {t("ข้อความลูกค้าที่จะตอบ", "Customer message to answer")}
@@ -128,6 +135,7 @@ export function InboxAssistant({ id, open, onClose, path, thai, messages, canIns
           </section>
         </>}
         {notice && <p role="status" className="text-xs text-fg-2">{notice}</p>}
+      </div>
       </div>
   </aside>;
 }
