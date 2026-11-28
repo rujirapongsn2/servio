@@ -65,6 +65,8 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState(false);
   const [revision, setRevision] = useState(0);
+  // Marking a room read reloads only the room lists; the open room already has the messages it just marked.
+  const [listRevision, setListRevision] = useState(0);
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -134,7 +136,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, revision, liveSignature]);
+  }, [sources, revision, listRevision, liveSignature]);
 
   useEffect(() => {
     if (filter !== "web" || !connectedOnly || !sources) return;
@@ -159,7 +161,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, filter, connectedOnly, revision, liveSignature]);
+  }, [sources, filter, connectedOnly, revision, listRevision, liveSignature]);
 
   const rows = useMemo(() => (sources ?? []).flatMap(channel => {
     const page = pages.get(channel.key);
@@ -226,7 +228,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     setPages(clear);
     setHistory(clear);
     setConnectedPages(current => current ? clear(current) : current);
-    setRevision(value => value + 1);
+    setListRevision(value => value + 1);
   }, [activeSource]);
 
   return <>
