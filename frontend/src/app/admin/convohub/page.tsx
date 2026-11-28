@@ -64,11 +64,14 @@ function ChannelIdentity({ channel }: { channel: Channel }) {
 function useLatest<T>(path: string, parse: (value: unknown) => T, revision: number) {
   const [data, setData] = useState<T | null>(null);
   const [failed, setFailed] = useState(false);
-  const pending = useRef<AbortController | null>(null);
-  const refresh = useCallback(async () => {
-    pending.current?.abort();
+  const pending = useRef<{ controller: AbortController; path: string } | null>(null);
+  // Background ticks skip while the same request is still loading, so a slow load is never aborted by the next tick.
+  const refresh = useCallback(async (force = true) => {
+    if (!force && pending.current?.path === path) return;
+    pending.current?.controller.abort();
     const controller = new AbortController();
-    pending.current = controller;
+    const current = { controller, path };
+    pending.current = current;
     try {
       const value = parse(await workflowRequest(path, { signal: controller.signal }));
       if (!controller.signal.aborted) {
@@ -77,10 +80,12 @@ function useLatest<T>(path: string, parse: (value: unknown) => T, revision: numb
       }
     } catch {
       if (!controller.signal.aborted) setFailed(true);
+    } finally {
+      if (pending.current === current) pending.current = null;
     }
   }, [parse, path]);
-  useEffect(() => () => pending.current?.abort(), []);
-  useEffect(() => { void refresh(); }, [refresh, revision]);
+  useEffect(() => () => pending.current?.controller.abort(), []);
+  useEffect(() => { void refresh(false); }, [refresh, revision]);
   return { data, failed, refresh };
 }
 

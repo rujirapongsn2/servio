@@ -3,7 +3,7 @@ import { getWebsocketBaseUrl } from "@/lib/api";
 import { isRow } from "@/lib/convohub-inbox";
 
 /** Live Web Chat sessions from the admin monitor; without a team it covers every team the user operates. */
-export function useLiveInbox(teamId?: number) {
+export function useLiveInbox(teamId?: number, enabled = true) {
   const [online, setOnline] = useState(false);
   const [revision, setRevision] = useState(0);
   const [counts, setCounts] = useState<Map<number, number>>(() => new Map());
@@ -12,6 +12,7 @@ export function useLiveInbox(teamId?: number) {
     let reconnect: ReturnType<typeof setTimeout> | undefined;
     let debounce: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
+    let failures = 0;
     const changed = () => {
       if (!debounce) debounce = setTimeout(() => {
         debounce = undefined;
@@ -20,7 +21,7 @@ export function useLiveInbox(teamId?: number) {
     };
     const connect = () => {
       const token = localStorage.getItem("adminToken");
-      if (!token || stopped) return;
+      if (!token || stopped || !enabled) return;
       const params = new URLSearchParams({ token });
       if (teamId !== undefined) params.set("team_agent_id", String(teamId));
       socket = new WebSocket(`${getWebsocketBaseUrl()}/admin/monitor?${params}`);
@@ -34,6 +35,7 @@ export function useLiveInbox(teamId?: number) {
                 active.set(session.api_key_id, (active.get(session.api_key_id) ?? 0) + 1);
               }
             }
+            failures = 0;
             setCounts(active);
             setOnline(true);
             changed();
@@ -43,9 +45,12 @@ export function useLiveInbox(teamId?: number) {
       socket.onclose = event => {
         if (stopped) return;
         setOnline(false);
-        if (event.code !== 1008) reconnect = setTimeout(connect, 2500);
+        // A refused handshake arrives as 1006, not 1008, so back off and stop after repeated failures.
+        failures += 1;
+        if (event.code !== 1008 && failures <= 6) reconnect = setTimeout(connect, Math.min(2500 * 2 ** (failures - 1), 60000));
       };
     };
+    if (!enabled) return;
     connect();
     const reconcile = setInterval(changed, 10000);
     return () => {
@@ -55,6 +60,6 @@ export function useLiveInbox(teamId?: number) {
       clearTimeout(debounce);
       clearInterval(reconcile);
     };
-  }, [teamId]);
+  }, [teamId, enabled]);
   return { online, revision, counts };
 }

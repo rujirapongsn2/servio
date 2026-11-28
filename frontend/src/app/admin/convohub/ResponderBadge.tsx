@@ -34,7 +34,7 @@ export function ResponderBadge({ mode, operator, thai, long = false }: {
   return <span data-responder={kind} title={label(kind, operator, thai, true)}
     className={`inline-flex min-w-0 max-w-full shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${tone}`}>
     <Icon size={12} className="shrink-0" aria-hidden />
-    <span className="truncate">{text}</span>
+    <span className={long ? "break-all" : "truncate"}>{text}</span>
     {!long && <span className="sr-only">{label(kind, operator, thai, true)}</span>}
   </span>;
 }

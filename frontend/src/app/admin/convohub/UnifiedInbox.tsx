@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Image from "next/image";
 import { Inbox, MessageCircle, Monitor, Paperclip, Radio, RefreshCw, Search } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -72,7 +72,8 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   const [selected, setSelected] = useState<string | null>(null);
   const [mobileChat, setMobileChat] = useState(false);
   const [chatTick, setChatTick] = useState(0);
-  const live = useLiveInbox();
+  const [workspaceOnly] = useState(() => typeof window !== "undefined" && localStorage.getItem("isWorkspaceOnly") === "1");
+  const live = useLiveInbox(undefined, !workspaceOnly);
 
   useEffect(() => {
     if (!selected) return;
@@ -104,6 +105,11 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     return () => controller.abort();
   }, []);
 
+  const liveCounts = (sources ?? []).flatMap(source => source.apiKeyId === undefined ? [] : [live.counts.get(source.apiKeyId) ?? 0]);
+  const liveChats = live.online ? liveCounts.reduce((total, count) => total + count, 0) : 0;
+  // Reload rooms only when this user's Web Chat sessions change, not on every monitor frame from other teams.
+  const liveSignature = live.online ? liveCounts.join(",") : "";
+
   useEffect(() => {
     if (!sources?.length) return;
     const controller = new AbortController();
@@ -128,7 +134,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, revision, live.revision]);
+  }, [sources, revision, liveSignature]);
 
   useEffect(() => {
     if (filter !== "web" || !connectedOnly || !sources) return;
@@ -153,7 +159,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, filter, connectedOnly, revision, live.revision]);
+  }, [sources, filter, connectedOnly, revision, liveSignature]);
 
   const rows = useMemo(() => (sources ?? []).flatMap(channel => {
     const page = pages.get(channel.key);
@@ -171,14 +177,17 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     .sort((a, b) => (latestFirst ? 1 : -1) * (Date.parse(b.at) - Date.parse(a.at)) || a.key.localeCompare(b.key));
   const active = [...rows, ...connectedRows].find(row => row.key === selected);
   const activeAt = active?.at;
-  useEffect(() => { if (activeAt) setChatTick(value => value + 1); }, [activeAt]);
+  const seenActivity = useRef<{ key: string | null; at?: string }>({ key: null });
+  useEffect(() => {
+    const previous = seenActivity.current;
+    seenActivity.current = { key: selected, at: activeAt };
+    if (previous.key === selected && previous.at && activeAt && previous.at !== activeAt) setChatTick(value => value + 1);
+  }, [selected, activeAt]);
   const pageable = (showingConnected ? [] : sources ?? []).filter(source => pages.has(source.key) && matches(source.line, filter))
     .flatMap(source => {
       const before = (history.get(source.key) ?? pages.get(source.key))?.before;
       return before ? [{ source, before }] : [];
     });
-  const liveChats = live.online ? (sources ?? []).reduce((total, source) =>
-    total + (source.apiKeyId === undefined ? 0 : live.counts.get(source.apiKeyId) ?? 0), 0) : 0;
   const channelFilter = filters.filter(type => type === "all" || sources?.some(source => matches(source.line, type)));
 
   async function loadOlder() {
@@ -236,9 +245,9 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
             : <Icon aria-hidden />}
           {label}
           <span className="rounded-full bg-current/10 px-1.5 tabular-nums">{count}</span>
-          {type === "web" && liveChats > 0 && <span data-live-chats className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-1.5 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+          {type === "web" && liveChats > 0 && <span data-live-chats title={t("ลูกค้าที่เปิดหน้าแชต Web Chat อยู่ตอนนี้", "Visitors with Web Chat open now")} className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-1.5 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
             <span className="size-1.5 rounded-full bg-emerald-500 motion-safe:animate-pulse" aria-hidden />
-            <span className="tabular-nums">{liveChats}</span><span className="sr-only">{t(" กำลังแชตอยู่", " chatting now")}</span>
+            <span className="tabular-nums">{liveChats}</span><span className="sr-only">{t(" ลูกค้าเปิดหน้าแชตอยู่", " visitors with the chat open")}</span>
           </span>}
         </Button>;
       })}
@@ -260,12 +269,12 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
             <Button size="iconSmall" variant="ghost" onClick={() => setRevision(value => value + 1)}
               aria-label={t("อัปเดตคิว", "Refresh queue")} title={t("อัปเดตคิว", "Refresh queue")}><RefreshCw aria-hidden /></Button>
           </div>
-          <ResponderSummary items={visible.filter(row => row.mode !== "OFFLINE")} thai={thai} />
+          <ResponderSummary items={(showingConnected ? connectedRows : rows).filter(row => matches(row.line, filter) && row.mode !== "OFFLINE")} thai={thai} />
           {filter === "web" && <label className="flex w-fit items-center gap-1.5 text-xs">
             <input type="checkbox" checked={connectedOnly} onChange={event => {
               setConnectedPages(undefined); setConnectedError(false); setConnectedOnly(event.target.checked);
             }} />
-            {t("กำลังเชื่อมต่อเท่านั้น", "Connected only")}{liveChats > 0 && <span className="tabular-nums"> ({liveChats})</span>}
+            {t("กำลังเชื่อมต่อเท่านั้น", "Connected only")}
           </label>}
           <label className="flex items-center gap-2 rounded-lg border border-border px-2.5">
             <Search size={15} className="shrink-0 text-fg-2" aria-hidden />
@@ -328,7 +337,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
         </div>
       </section>
       {active ? <div className={`${mobileChat ? "flex" : "hidden lg:flex"} min-h-0 min-w-0 flex-1`}>
-        {renderChat(active, revision + chatTick + live.revision, () => setMobileChat(false), onRead)}
+        {renderChat(active, revision + chatTick, () => setMobileChat(false), onRead)}
       </div> : <div className="hidden flex-1 place-content-center justify-items-center gap-2 text-sm text-fg-2 lg:grid">
         <Inbox size={24} aria-hidden />{t("เลือกบทสนทนา", "Select a conversation")}
       </div>}
