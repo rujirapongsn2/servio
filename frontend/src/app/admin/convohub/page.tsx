@@ -353,13 +353,13 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
           const lineDelivery = message.status === "accepted" ? (th ? "ส่งแล้ว" : "Sent") : delivery;
           const meta = <time dateTime={message.at} title={[timestamp(message.at, locale), delivery].filter(Boolean).join(" · ")}
             className={`flex shrink-0 flex-col pb-0.5 text-[10.5px] leading-tight tabular-nums ${fromCustomer ? "items-start" : "items-end"} ${failedSend
-              ? "rounded-full bg-red-600 px-1.5 py-0.5 text-white" : "text-slate-900/80 dark:text-white/85"}`}>
+              ? "rounded-full bg-red-600 px-1.5 py-0.5 text-white" : "text-slate-900 dark:text-white/85"}`}>
             {lineDelivery && <span>{lineDelivery}</span>}<span>{clock}</span>
           </time>;
           const row = <div className={`flex min-w-0 items-end gap-1.5 ${fromCustomer ? "" : "flex-row-reverse"} ${message.carousel ? "w-full flex-col !items-stretch" : ""}`}>
             <div className={`flex min-w-0 flex-col gap-1 ${fromCustomer ? "items-start" : "items-end"} ${message.carousel ? "w-full" : ""}`}>{body}</div>{meta}
           </div>;
-          const label = !sameSender && <span className="inline-flex items-center gap-1 px-1 text-xs font-medium text-slate-900/85 dark:text-white/90">
+          const label = !sameSender && <span className="inline-flex items-center gap-1 px-1 text-xs font-medium text-slate-900 dark:text-white/90">
             {!fromCustomer && lineAiReply(message.sender, standalone) && <Sparkles size={11} aria-hidden />}{sender}</span>;
           return <div key={message.id} {...focusable} className={`focus-visible:rounded-lg focus-visible:outline-2 focus-visible:outline-white ${sameSender ? "mt-0.5" : "mt-3"} ${anchor === message.id ? "rounded-lg bg-white/30 p-1" : ""}`}>
             {newDayLabel}
