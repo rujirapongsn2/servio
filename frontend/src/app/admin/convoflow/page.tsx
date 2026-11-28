@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, CalendarDays, Check, ChevronDown, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Workflow as WorkflowIcon, X } from "lucide-react";
-import ReactFlow, { Background, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type NodeProps, type OnConnectStartParams } from "reactflow";
+import ReactFlow, { Background, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -28,12 +28,12 @@ const minimumNodeHighlightMs = 320;
 type CanvasStatus = RunNodeProgress["status"] | "pending";
 const statusStyle: Record<CanvasStatus, string> = {
   pending: "border-border text-fg-2",
-  running: "border-brand ring-2 ring-brand/30 text-brand",
-  succeeded: "border-success text-success",
+  running: "border-brand ring-[3px] ring-brand/45 text-brand",
+  succeeded: "border-success ring-2 ring-success/60 text-success",
   skipped: "border-border text-fg-2",
-  failed: "border-danger text-danger",
-  partial: "border-warning text-warning",
-  preview: "border-success text-success",
+  failed: "border-danger ring-2 ring-danger/60 text-danger",
+  partial: "border-warning ring-2 ring-warning/60 text-warning",
+  preview: "border-success ring-2 ring-success/60 text-success",
 };
 
 function statusCopy(status: CanvasStatus, tr: Translate) {
@@ -63,7 +63,7 @@ function FlowStep({ id, data, selected }: NodeProps<{ label: string; detail: str
   const Icon = stepIcons[data.step.kind];
   const drop = data.drop;
   return <div data-run-status={data.status} data-drop={drop ? (drop.ok ? "ok" : "blocked") : undefined} title={drop && !drop.ok ? drop.reason : undefined}
-    className={`w-44 rounded-xl border bg-surface p-2.5 shadow-sm transition-opacity ${data.status ? statusStyle[data.status] : "border-border"} ${selected ? "border-brand ring-2 ring-brand/25 bg-selected" : ""} ${drop?.ok ? "border-emerald-500! ring-2 ring-emerald-500/40" : ""} ${drop && !drop.ok ? "opacity-45" : ""}`}>
+    className={`w-44 rounded-xl border bg-surface p-2.5 shadow-sm transition-opacity ${data.status ? statusStyle[data.status] : "border-border"} ${selected ? "border-brand ring-[3px] ring-brand/45 bg-selected" : ""} ${drop?.ok ? "border-emerald-500! ring-4! ring-emerald-500/75!" : ""} ${drop && !drop.ok ? "opacity-45" : ""}`}>
     {data.step.kind !== "manual" && <Handle type="target" position={Position.Left} />}
     <div className="flex items-center gap-2">
       <span className="grid size-7 shrink-0 place-items-center rounded-md bg-selected text-brand"><Icon size={15} aria-hidden /></span>
@@ -140,31 +140,25 @@ function StepRoutes({ step, routing, required, tr }: {
 
 type FocusRequest = { nodeId?: string };
 
-function CanvasControls({ request, inspectorOpen, showMap, onToggleMap, tr }: {
-  request: FocusRequest | null; inspectorOpen: boolean; showMap: boolean; onToggleMap: () => void; tr: Translate;
+function CanvasControls({ request, showMap, onToggleMap, tr }: {
+  request: FocusRequest | null; showMap: boolean; onToggleMap: () => void; tr: Translate;
 }) {
   const initialized = useNodesInitialized();
-  const { fitView, zoomIn, zoomOut } = useReactFlow();
-  const canvasWidth = useStore(state => state.width);
-  const previousWidth = useRef(canvasWidth);
+  const { fitView, zoomIn, zoomOut, getNode, getZoom, setCenter } = useReactFlow();
   const appliedRequest = useRef<FocusRequest | null>(null);
+  // The zoom only changes when the user zooms or fits; revealing a node pans to it at the current zoom.
   useEffect(() => {
-    const narrowed = previousWidth.current > canvasWidth;
-    previousWidth.current = canvasWidth;
-    if (inspectorOpen && narrowed && initialized && (!request || request === appliedRequest.current)) {
-      fitView({ padding: 0.12, maxZoom: 1 });
-    }
-  }, [canvasWidth, fitView, initialized, inspectorOpen, request]);
-  useEffect(() => {
-    if (!initialized || !request || request === appliedRequest.current) return;
+    if (!initialized || !request?.nodeId || request === appliedRequest.current) return;
     const frame = requestAnimationFrame(() => {
-      if (fitView({
-        padding: 0.12, duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180, maxZoom: 1,
-        nodes: request.nodeId ? [{ id: request.nodeId }] : undefined,
-      })) appliedRequest.current = request;
+      const node = getNode(request.nodeId!);
+      if (!node) return;
+      appliedRequest.current = request;
+      setCenter(node.position.x + (node.width ?? 176) / 2, node.position.y + (node.height ?? 60) / 2, {
+        zoom: getZoom(), duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180,
+      });
     });
     return () => cancelAnimationFrame(frame);
-  }, [fitView, initialized, request]);
+  }, [getNode, getZoom, initialized, request, setCenter]);
   return <div role="group" aria-label={tr("เครื่องมือ Canvas", "Canvas tools")} className="flex shrink-0 items-center gap-1.5">
     <div className="flex rounded-lg border border-border bg-surface">
       <Button size="iconSmall" variant="ghost" className="max-sm:size-8 rounded-s-lg rounded-e-none" disabled={!initialized}
@@ -426,6 +420,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const [panel, setPanel] = useState<"editor" | "runs" | "files">("editor");
   const [showMap, setShowMap] = useState(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
+  // Survives the canvas remounting when switching to run results and back.
+  const viewport = useRef<Viewport | null>(null);
   const [leaving, setLeaving] = useState(false);
   const [scheduleStatus, setScheduleStatus] = useState<ScheduleStatus>("loading");
   const addMenu = useRef<HTMLDetailsElement>(null);
@@ -546,7 +542,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     if (addMenu.current) addMenu.current.open = false;
     setPanel("editor");
     selectNode(node.id);
-    setFocusRequest({});
+    setFocusRequest({ nodeId: node.id });
   }
 
   function update(node: Step) {
@@ -662,7 +658,6 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
       if (run) {
         setBranchFilter(null);
         setPanel("editor");
-        setFocusRequest({});
         setExecution({ phase: "running", nodes: new Map() });
         const result = await streamWorkflowRun(workflow.id, workflow.revision, async node => {
           setExecution(current => current?.phase === "running"
@@ -855,7 +850,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               </p>}
             </div>
           </details>
-          <CanvasControls request={focusRequest} inspectorOpen={!!step} showMap={showMap} onToggleMap={() => setShowMap(value => !value)} tr={tr} />
+          <CanvasControls request={focusRequest} showMap={showMap} onToggleMap={() => setShowMap(value => !value)} tr={tr} />
         </div>
         <div role="region" aria-label={tr("Canvas ของ Workflow", "Workflow canvas")} className="relative min-h-0 flex-1 bg-muted motion-reduce:[&_.animated_path]:animate-none!">
           <ReactFlow nodes={nodes}
@@ -873,7 +868,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
                 style: { stroke: color, strokeWidth: traversed ? 2 : undefined },
               };
             })}
-            nodeTypes={nodeTypes} fitView minZoom={0.25} fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
+            nodeTypes={nodeTypes} fitView={!viewport.current} defaultViewport={viewport.current ?? undefined}
+            onMoveEnd={(_, next) => { viewport.current = next; }} minZoom={0.25} fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
             autoPanOnNodeDrag={false} selectNodesOnDrag={false}
             nodesDraggable={!busy} nodesConnectable={!busy} isValidConnection={canConnect}
             onConnectStart={(_, params) => { setDrag(params); setConnectHint(""); }}
@@ -1023,7 +1019,6 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
         {!oldRun && lastRun.progress.length > 0 && <Button size="sm" variant="outline" onClick={() => {
           setExecution({ phase: "completed", nodes: new Map(lastRun.progress.map(node => [node.id, node])) });
           setPanel("editor");
-          setFocusRequest({});
         }}>{tr("ดูสถานะบน Canvas", "View execution on canvas")}</Button>}
       </div>
       {oldRun && <p className="text-sm text-fg-2">{tr("ผลนี้มาจาก Workflow ฉบับที่ระบุด้านล่าง", "This result belongs to the revision shown below.")}</p>}
