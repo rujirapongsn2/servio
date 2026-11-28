@@ -731,9 +731,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     return "";
   })() : "";
   const connectionGuide = step && [
-    step.kind === "manual" ? tr("จุดเริ่มของ flow", "Starts the flow") : tr(`รับจาก ${kindList(acceptedInputs[step.kind], tr)}`, `Input from ${kindList(acceptedInputs[step.kind], tr)}`),
+    incoming ? "" : step.kind === "manual" ? tr("จุดเริ่มของ flow", "Starts the flow") : tr(`รับจาก ${kindList(acceptedInputs[step.kind], tr)}`, `Input from ${kindList(acceptedInputs[step.kind], tr)}`),
     step.kind === "action" || step.kind === "artifacts" ? tr("ปลายทางของ flow", "Ends the flow") : tr(`ส่งต่อไป ${kindList(acceptedOutputs(step, null), tr)}`, `Output to ${kindList(acceptedOutputs(step, null), tr)}`),
-  ].join(" · ");
+  ].filter(Boolean).join(" · ");
   const dragSource = drag?.nodeId ? definition.nodes.find(node => node.id === drag.nodeId) : undefined;
   const dragOpen = nodes.some(node => node.data.drop?.ok);
   const canvasHint = dragSource ? (dragOpen ? tr("วางบน node ที่มีกรอบสีเขียว", "Drop on a node with a green border.")
