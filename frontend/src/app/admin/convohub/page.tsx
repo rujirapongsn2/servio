@@ -8,7 +8,6 @@ import { ProductCarousel } from "@/components/ProductCarousel";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { useTeam } from "@/lib/team-context";
 import { ChannelRegistry } from "./ChannelRegistry";
-import { getWebsocketBaseUrl } from "@/lib/api";
 import { workflowRequest } from "@/lib/team-workflow";
 import { isRow, parseChannels, parseConversation, parseQueue } from "@/lib/convohub-inbox";
 import { findServioSticker, SERVIO_STICKERS, ServioSticker } from "@/components/messages/ServioSticker";
@@ -19,6 +18,7 @@ import { InboxNotes } from "./InboxNotes";
 import { ResponderBadge, ResponderSummary } from "./ResponderBadge";
 import { LineChatAvatar, LineMessageSender } from "./LineChatAvatar";
 import { UnifiedInbox } from "./UnifiedInbox";
+import { useLiveInbox } from "./live-inbox";
 
 type Channel = ReturnType<typeof parseChannels>[number];
 type Queue = ReturnType<typeof parseQueue>;
@@ -59,61 +59,6 @@ function ChannelIdentity({ channel }: { channel: Channel }) {
       </span>}
     </span>
   </>;
-}
-
-function useLiveInbox(teamId: number) {
-  const [online, setOnline] = useState(false);
-  const [revision, setRevision] = useState(0);
-  const [counts, setCounts] = useState<Map<number, number>>(() => new Map());
-  useEffect(() => {
-    let socket: WebSocket;
-    let reconnect: ReturnType<typeof setTimeout> | undefined;
-    let debounce: ReturnType<typeof setTimeout> | undefined;
-    let stopped = false;
-    const changed = () => {
-      if (!debounce) debounce = setTimeout(() => {
-        debounce = undefined;
-        setRevision(value => value + 1);
-      }, 250);
-    };
-    const connect = () => {
-      const token = localStorage.getItem("adminToken");
-      if (!token || stopped) return;
-      const params = new URLSearchParams({ team_agent_id: String(teamId), token });
-      socket = new WebSocket(`${getWebsocketBaseUrl()}/admin/monitor?${params}`);
-      socket.onmessage = event => {
-        try {
-          const data: unknown = JSON.parse(event.data);
-          if (isRow(data) && data.type === "sessions_list") {
-            const active = new Map<number, number>();
-            if (Array.isArray(data.sessions)) for (const session of data.sessions) {
-              if (isRow(session) && session.channel_type === "web_widget" && typeof session.api_key_id === "number") {
-                active.set(session.api_key_id, (active.get(session.api_key_id) ?? 0) + 1);
-              }
-            }
-            setCounts(active);
-            setOnline(true);
-            changed();
-          }
-        } catch { /* Ignore frames outside the monitor protocol. */ }
-      };
-      socket.onclose = event => {
-        if (stopped) return;
-        setOnline(false);
-        if (event.code !== 1008) reconnect = setTimeout(connect, 2500);
-      };
-    };
-    connect();
-    const reconcile = setInterval(changed, 10000);
-    return () => {
-      stopped = true;
-      socket?.close();
-      clearTimeout(reconnect);
-      clearTimeout(debounce);
-      clearInterval(reconcile);
-    };
-  }, [teamId]);
-  return { online, revision, counts };
 }
 
 function useLatest<T>(path: string, parse: (value: unknown) => T, revision: number) {

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import Image from "next/image";
-import { Inbox, MessageCircle, Monitor, Paperclip, RefreshCw, Search } from "lucide-react";
+import { Inbox, MessageCircle, Monitor, Paperclip, Radio, RefreshCw, Search } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { isRow, parseQueue } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 import { parseRegistryChannels } from "./ChannelRegistry";
 import { LineChatAvatar } from "./LineChatAvatar";
 import { ResponderBadge, ResponderSummary } from "./ResponderBadge";
+import { useLiveInbox } from "./live-inbox";
 
-type Source = { key: string; id: number; name: string; line: boolean; path: string };
+type Source = { key: string; id: number; name: string; line: boolean; path: string; apiKeyId?: number };
 type Queue = ReturnType<typeof parseQueue>;
 type Row = Queue["items"][number] & { key: string; line: boolean; channel: Source; path: string };
 type Filter = "all" | "line" | "web";
@@ -30,7 +31,7 @@ function getSources(registry: ReturnType<typeof parseRegistryChannels>): Source[
     } else if (channel.source) {
       const { teamId, id } = channel.source;
       const key = `web:${teamId}:${id}`;
-      unique.set(key, { key, id: channel.id, name: channel.name, line: false,
+      unique.set(key, { key, id: channel.id, name: channel.name, line: false, apiKeyId: id,
         path: `/team-agents/${teamId}/convohub/channels/${id}/conversations` });
     }
   }
@@ -43,7 +44,7 @@ function parseWebSources(value: unknown): Source[] {
     if (!isRow(row) || typeof row.team_id !== "number" || typeof row.id !== "number" || typeof row.name !== "string") {
       throw new Error("Invalid Web Chat source");
     }
-    return { key: `web:${row.team_id}:${row.id}`, id: row.id, name: row.name, line: false,
+    return { key: `web:${row.team_id}:${row.id}`, id: row.id, name: row.name, line: false, apiKeyId: row.id,
       path: `/team-agents/${row.team_id}/convohub/channels/${row.id}/conversations` };
   });
 }
@@ -71,6 +72,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   const [selected, setSelected] = useState<string | null>(null);
   const [mobileChat, setMobileChat] = useState(false);
   const [chatTick, setChatTick] = useState(0);
+  const live = useLiveInbox();
 
   useEffect(() => {
     if (!selected) return;
@@ -126,7 +128,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, revision]);
+  }, [sources, revision, live.revision]);
 
   useEffect(() => {
     if (filter !== "web" || !connectedOnly || !sources) return;
@@ -151,7 +153,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sources, filter, connectedOnly, revision]);
+  }, [sources, filter, connectedOnly, revision, live.revision]);
 
   const rows = useMemo(() => (sources ?? []).flatMap(channel => {
     const page = pages.get(channel.key);
@@ -175,6 +177,8 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
       const before = (history.get(source.key) ?? pages.get(source.key))?.before;
       return before ? [{ source, before }] : [];
     });
+  const liveChats = live.online ? (sources ?? []).reduce((total, source) =>
+    total + (source.apiKeyId === undefined ? 0 : live.counts.get(source.apiKeyId) ?? 0), 0) : 0;
   const channelFilter = filters.filter(type => type === "all" || sources?.some(source => matches(source.line, type)));
 
   async function loadOlder() {
@@ -232,8 +236,16 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
             : <Icon aria-hidden />}
           {label}
           <span className="rounded-full bg-current/10 px-1.5 tabular-nums">{count}</span>
+          {type === "web" && liveChats > 0 && <span data-live-chats className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-1.5 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+            <span className="size-1.5 rounded-full bg-emerald-500 motion-safe:animate-pulse" aria-hidden />
+            <span className="tabular-nums">{liveChats}</span><span className="sr-only">{t(" กำลังแชตอยู่", " chatting now")}</span>
+          </span>}
         </Button>;
       })}
+      {live.online && <span role="status" className="inline-flex items-center gap-1.5 text-xs text-fg-2"
+        title={t("Web Chat อัปเดตทันทีที่มีความเคลื่อนไหว", "Web Chat updates as soon as something changes")}>
+        <Radio size={14} className="text-emerald-600" aria-hidden />{t("อัปเดตสด", "Live updates")}
+      </span>}
       {active?.line && <Button size="sm" variant="ghost" className="ms-auto" onClick={() => openAttachments(active.channel)}>
         <Paperclip aria-hidden />{t("ไฟล์แนบ LINE", "LINE attachments")}
       </Button>}
@@ -253,7 +265,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
             <input type="checkbox" checked={connectedOnly} onChange={event => {
               setConnectedPages(undefined); setConnectedError(false); setConnectedOnly(event.target.checked);
             }} />
-            {t("กำลังเชื่อมต่อเท่านั้น", "Connected only")}
+            {t("กำลังเชื่อมต่อเท่านั้น", "Connected only")}{liveChats > 0 && <span className="tabular-nums"> ({liveChats})</span>}
           </label>}
           <label className="flex items-center gap-2 rounded-lg border border-border px-2.5">
             <Search size={15} className="shrink-0 text-fg-2" aria-hidden />
@@ -316,7 +328,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
         </div>
       </section>
       {active ? <div className={`${mobileChat ? "flex" : "hidden lg:flex"} min-h-0 min-w-0 flex-1`}>
-        {renderChat(active, revision + chatTick, () => setMobileChat(false), onRead)}
+        {renderChat(active, revision + chatTick + live.revision, () => setMobileChat(false), onRead)}
       </div> : <div className="hidden flex-1 place-content-center justify-items-center gap-2 text-sm text-fg-2 lg:grid">
         <Inbox size={24} aria-hidden />{t("เลือกบทสนทนา", "Select a conversation")}
       </div>}
