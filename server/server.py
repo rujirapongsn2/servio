@@ -932,7 +932,7 @@ async def admin_monitor_endpoint(
                         continue
                     if target_session.reply_busy:
                         continue
-                    session_manager.set_mode(target_session_id, mode, operator=target_session.operator_username)
+                    session_manager.set_mode(target_session_id, mode, operator=current_user if mode == "MANUAL" else None)
 
             elif data.get("type") == "admin_message":
                 target_session_id = data.get("session_id")
