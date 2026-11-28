@@ -69,6 +69,18 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   const [latestFirst, setLatestFirst] = useState(true);
   const [selected, setSelected] = useState<string | null>(null);
   const [mobileChat, setMobileChat] = useState(false);
+  const [chatTick, setChatTick] = useState(0);
+
+  useEffect(() => {
+    if (!selected) return;
+    const tick = () => { if (!document.hidden) setChatTick(value => value + 1); };
+    const timer = setInterval(tick, 3000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [selected]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -154,6 +166,8 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     && (!normalized || `${row.title ?? ""} ${row.channel.name} #${row.id}`.toLocaleLowerCase().includes(normalized)))
     .sort((a, b) => (latestFirst ? 1 : -1) * (Date.parse(b.at) - Date.parse(a.at)) || a.key.localeCompare(b.key));
   const active = [...rows, ...connectedRows].find(row => row.key === selected);
+  const activeAt = active?.at;
+  useEffect(() => { if (activeAt) setChatTick(value => value + 1); }, [activeAt]);
   const pageable = (showingConnected ? [] : sources ?? []).filter(source => pages.has(source.key) && matches(source.line, filter))
     .flatMap(source => {
       const before = (history.get(source.key) ?? pages.get(source.key))?.before;
@@ -296,7 +310,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
         </div>
       </section>
       {active ? <div className={`${mobileChat ? "flex" : "hidden lg:flex"} min-h-0 min-w-0 flex-1`}>
-        {renderChat(active, revision, () => setMobileChat(false), onRead)}
+        {renderChat(active, revision + chatTick, () => setMobileChat(false), onRead)}
       </div> : <div className="hidden flex-1 place-content-center justify-items-center gap-2 text-sm text-fg-2 lg:grid">
         <Inbox size={24} aria-hidden />{t("เลือกบทสนทนา", "Select a conversation")}
       </div>}
