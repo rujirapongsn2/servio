@@ -922,7 +922,8 @@ def test_convosight_counts_and_exports_only_managed_workspace_channels(fixture, 
     assert body["first_day"] == "2026-01-02"
     assert body["daily"][0] == {"day": "2026-01-02", "incoming": 2, "human": 1, "ai": 1}
     assert body["totals"] == {"incoming": 4, "human": 1, "ai": 1, "conversations": 3,
-                              "awaiting": 3, "reply_samples": 1, "first_reply_seconds": 120}
+                              "awaiting": 3, "overdue": None, "reply_samples": 1, "first_reply_seconds": 120,
+                              "first_reply_p50_seconds": 120, "first_reply_p90_seconds": 120}
     assert {row["id"] for row in body["channels"]} == {channel_a, channel_a2}
     assert api.get(path, params={"channel_id": channel_b}).status_code == 404
     assert api.get(path, params={"channel_id": legacy}).status_code == 404
@@ -1027,7 +1028,8 @@ def test_convosight_merges_only_pinned_web_chat_and_attributes_team_replies(fixt
     assert report.status_code == 200, report.text
     data = report.json()
     assert data["totals"] == {"incoming": 2, "human": 1, "ai": 3, "conversations": 2, "awaiting": 0,
-                              "reply_samples": 2, "first_reply_seconds": 90}
+                              "overdue": None, "reply_samples": 2, "first_reply_seconds": 90,
+                              "first_reply_p50_seconds": 60, "first_reply_p90_seconds": 120}
     assert {row["kind"] for row in data["breakdown"]} == {"line", "web_chat"}
     assert [row for row in data["daily"] if row["incoming"]] == [{"day": "2026-01-03", "incoming": 2, "human": 1, "ai": 3}]
     assert data["teams"] == [
@@ -1055,3 +1057,147 @@ def test_convosight_merges_only_pinned_web_chat_and_attributes_team_replies(fixt
     with get_db() as db:
         db.get(ApiKey, 20).team_agent_id = 8
     assert api.get(path_a, params={"channel_id": web_a}).status_code == 404
+
+
+def test_convosight_queue_targets_percentiles_and_hours_follow_channel_scope(fixture, monkeypatch):
+    api, actor, _, get_db = fixture
+    monkeypatch.setattr(convosight, "utc_now", lambda: datetime(2026, 1, 8, 12))
+    monkeypatch.setenv("CONVOSIGHT_WEB_TIMEZONE", "Asia/Bangkok")
+    with get_db() as db:
+        db.get(Admin, 1).is_super_admin = True
+        db.add_all([ApiKey(id=20, name="Shop A Web", key="fixture-a", team_agent_id=7, channel_type="web_widget"),
+                    TeamUserMembership(admin_id=1, team_agent_id=7, role="owner")])
+    base = "/api/admin/workspaces"
+    a = api.post(base, json={"name": "Shop A", "owner": "owner"}).json()["id"]
+    b = api.post(base, json={"name": "Shop B", "owner": "other"}).json()["id"]
+    path, path_b = f"{base}/{a}/convosight", f"{base}/{b}/convosight"
+    web = api.post(path + "/web-sources", json={"api_key_id": 20}).json()["id"]
+    line_a = api.post(f"{base}/{a}/channels", json={"name": "Shop LINE"}).json()["id"]
+    access = f"{base}/{a}/channels/{line_a}/access"
+    assert api.put(access, json={"username": "operator", "role": "manager"}).status_code == 200
+    actor[0] = "other"
+    line_b = api.post(f"{base}/{b}/channels", json={"name": "Shop B LINE"}).json()["id"]
+    actor[0] = "owner"
+
+    with get_db() as db:
+        db.add_all(registry.HubLineAccount(channel_id=channel, credentials="", enabled=False) for channel in (line_a, line_b))
+        db.flush()
+
+        def seed_line(channel, recipient, records, **thread_fields):
+            thread = line.HubLineThread(channel_id=channel, kind="user", recipient=recipient, **thread_fields)
+            db.add(thread)
+            db.flush()
+            ids = []
+            for at, role, status in records:
+                message = line.HubLineMessage(thread_id=thread.id, at=datetime.fromisoformat(at), text="private content",
+                                              role=role, status=status)
+                db.add(message)
+                db.flush()
+                ids.append(message.id)
+            return thread.id, ids
+
+        def seed_web(session, records):
+            conversation = Conversation(session_id=session, api_key_id=20, team_agent_id=7, channel_type="web_widget",
+                                        started_at=datetime.fromisoformat(records[0][0]))
+            db.add(conversation)
+            db.flush()
+            ids = []
+            for local, role in records:
+                message = ConversationMessage(conversation_id=conversation.id, timestamp=datetime.fromisoformat(local),
+                                              role=role, content="private customer text")
+                db.add(message)
+                db.flush()
+                ids.append(message.id)
+            return conversation.id, ids
+
+        repeat, repeat_ids = seed_line(line_a, "repeat", [("2026-01-08T02:00:00", "user", "received"),
+                                                         ("2026-01-08T02:30:00", "user", "received")],
+                                       display_name="Customer A", operator_id=2)
+        seed_line(line_a, "cleared", [("2026-01-08T03:00:00", "user", "received"),
+                                      ("2026-01-08T03:05:00", "assistant", "accepted")])
+        _, returned_ids = seed_line(line_a, "returned", [
+            ("2026-01-07T01:00:00", "user", "received"), ("2026-01-07T01:10:00", "assistant", "accepted"),
+            ("2026-01-08T10:00:00", "user", "received"), ("2026-01-08T10:30:00", "user", "received"),
+        ])
+        seed_line(line_a, "failed-reply", [("2026-01-08T11:50:00", "user", "received"),
+                                           ("2026-01-08T11:51:00", "assistant", "failed")])
+        seed_line(line_b, "elsewhere", [("2026-01-08T11:00:00", "user", "received")])
+        waiting_web, waiting_web_ids = seed_web("waiting", [("2026-01-08T08:00:00", "user")])
+        seed_web("quick", [("2026-01-08T14:00:00", "user"), ("2026-01-08T14:01:00", "assistant")])
+        seed_web("slow", [("2026-01-08T15:00:00", "user"), ("2026-01-08T15:20:00", "assistant")])
+
+    report = api.get(path, params={"target_minutes": 60})
+    assert report.status_code == 200, report.text
+    data = report.json()
+    assert data["target_seconds"] == 3600
+    assert data["totals"] == {"incoming": 10, "human": 0, "ai": 4, "conversations": 7, "awaiting": 4, "overdue": 3,
+                              "reply_samples": 4, "first_reply_seconds": 540,
+                              "first_reply_p50_seconds": 300, "first_reply_p90_seconds": 1200}
+    queue = data["queue"]
+    assert (queue["total"], queue["limit"]) == (4, 100)
+    assert [(item["kind"], item["waiting_seconds"], item["pending"], item["overdue"]) for item in queue["items"]] == [
+        ("web_chat", 39600, 1, True), ("line", 36000, 2, True), ("line", 7200, 2, True), ("line", 600, 1, False),
+    ]
+    assert queue["items"][0] == {
+        "channel_id": web, "channel_name": "Shop A Web", "kind": "web_chat", "thread_id": waiting_web, "title": None,
+        "waiting_since": "2026-01-08T01:00:00+00:00", "waiting_seconds": 39600, "pending": 1, "assignee": None,
+        "overdue": True, "open": {"kind": "web_chat", "team_agent_id": 7, "web_source_id": 20,
+                                  "conversation_id": waiting_web, "message_id": waiting_web_ids[0]},
+    }
+    assert queue["items"][1] == {
+        "channel_id": line_a, "channel_name": "Shop LINE", "kind": "line", "thread_id": repeat, "title": "Customer A",
+        "waiting_since": "2026-01-08T02:00:00+00:00", "waiting_seconds": 36000, "pending": 2, "assignee": "operator",
+        "overdue": True, "open": {"kind": "line", "line_channel_id": line_a, "thread_id": repeat,
+                                  "message_id": repeat_ids[0]},
+    }
+    assert queue["items"][2]["waiting_since"] == "2026-01-08T10:00:00+00:00"
+    assert queue["items"][2]["open"]["message_id"] == returned_ids[2]
+    assert {row["kind"]: (row["awaiting"], row["overdue"], row["reply_samples"], row["first_reply_p50_seconds"],
+                          row["first_reply_p90_seconds"]) for row in data["breakdown"]} == {
+        "line": (3, 2, 2, 300, 600), "web_chat": (1, 1, 2, 60, 1200)}
+    assert [row["hour"] for row in data["hourly"]] == list(range(24))
+    assert {row["hour"]: row["incoming"] for row in data["hourly"] if row["incoming"]} == {
+        8: 2, 9: 2, 10: 1, 14: 1, 15: 1, 17: 2, 18: 1}
+
+    untargeted = api.get(path).json()
+    assert untargeted["target_seconds"] is None and untargeted["totals"]["overdue"] is None
+    assert {row["overdue"] for row in untargeted["breakdown"]} == {None}
+    assert {item["overdue"] for item in untargeted["queue"]["items"]} == {None}
+    for endpoint in (path, path + "/export"):
+        for minutes in (0, 10081):
+            assert api.get(endpoint, params={"target_minutes": minutes}).status_code == 422
+    blank = {row["source_type"]: row for row in csv.DictReader(StringIO(
+        api.get(path + "/export").content.decode("utf-8-sig")))}
+    assert (blank["line"]["overdue_now"], blank["line"]["target_seconds"]) == ("", "")
+    exported = api.get(path + "/export", params={"target_minutes": 60})
+    rows = {row["source_type"]: row for row in csv.DictReader(StringIO(exported.content.decode("utf-8-sig")))}
+    added = ["overdue_now", "target_seconds", "p50_first_reply_seconds", "p90_first_reply_seconds"]
+    assert list(rows["line"])[-4:] == added
+    assert [rows["line"][key] for key in added] == ["2", "3600", "300", "600"]
+    assert [rows["web_chat"][key] for key in added] == ["1", "3600", "60", "1200"]
+    assert "private" not in exported.text
+
+    actor[0] = "other"
+    other = api.get(path_b).json()
+    assert other["totals"]["awaiting"] == 1
+    assert [other["totals"][key] for key in ("reply_samples", "first_reply_seconds", "first_reply_p50_seconds",
+                                             "first_reply_p90_seconds")] == [0, None, None, None]
+    assert api.get(path, params={"target_minutes": 60}).status_code == 404
+    assert api.get(path + "/export").status_code == 404
+
+    actor[0] = "operator"
+    manager = api.get(path, params={"target_minutes": 60}).json()
+    assert [row["id"] for row in manager["breakdown"]] == [line_a]
+    assert {item["channel_id"] for item in manager["queue"]["items"]} == {line_a}
+    assert (manager["queue"]["total"], manager["totals"]["awaiting"], manager["totals"]["overdue"]) == (3, 3, 2)
+    assert sum(row["incoming"] for row in manager["hourly"]) == manager["totals"]["incoming"] == 7
+    assert api.get(path, params={"channel_id": web}).status_code == 404
+    assert api.get(path + "/export", params={"channel_id": web}).status_code == 404
+    manager_csv = list(csv.DictReader(StringIO(api.get(path + "/export").content.decode("utf-8-sig"))))
+    assert [row["source_type"] for row in manager_csv] == ["line"]
+
+    actor[0] = "owner"
+    assert api.delete(access, params={"username": "operator"}).status_code == 204
+    actor[0] = "operator"
+    assert api.get(path).status_code == 404
+    assert api.get(path + "/export").status_code == 404
