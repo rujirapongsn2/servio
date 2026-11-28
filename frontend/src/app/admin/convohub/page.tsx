@@ -397,11 +397,11 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
       </div>
     </div>
     {actionError && <p role="alert" className="border-t border-border p-3 text-sm text-red-700">{actionError}</p>}
-    {platform && standalone && canOperate && !failed && <div role="tablist" aria-label={th ? "ตอบลูกค้าหรือจดบันทึก" : "Reply or take notes"}
+    {platform && standalone && canOperate && !failed && <div role="group" aria-label={th ? "ตอบลูกค้าหรือจดบันทึก" : "Reply or take notes"}
       className="flex shrink-0 gap-4 border-t border-border px-3 text-sm">
-      <button type="button" role="tab" aria-selected={!notes} onClick={() => setNotes(false)} className={tabStyle(!notes)}>
+      <button type="button" aria-pressed={!notes} onClick={() => setNotes(false)} className={tabStyle(!notes)}>
         {th ? "ตอบกลับ" : "Reply"}</button>
-      <button type="button" role="tab" aria-selected={notes} onClick={() => setNotes(open => !open)} className={tabStyle(notes)}>
+      <button type="button" aria-pressed={notes} aria-expanded={notes} onClick={() => setNotes(open => !open)} className={tabStyle(notes)}>
         <LockKeyhole aria-hidden />{th ? "บันทึกภายใน" : "Internal note"}
         {!!data?.noteCount && <span data-note-count className="min-w-5 rounded-full bg-current/15 px-1.5 text-center text-xs font-semibold tabular-nums">
           {data.noteCount}<span className="sr-only">{th ? " รายการ" : data.noteCount === 1 ? " note" : " notes"}</span>

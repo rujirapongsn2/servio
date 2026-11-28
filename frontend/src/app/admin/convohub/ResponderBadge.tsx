@@ -10,11 +10,14 @@ export function responder(mode: Mode, operator: string | null): Responder {
   return operator ? "staff" : "unassigned";
 }
 
-const noSubscription = () => () => {};
+function onStorage(change: () => void) {
+  window.addEventListener("storage", change);
+  return () => window.removeEventListener("storage", change);
+}
 
 /** The signed-in admin, so a badge can say "you" instead of repeating your own username. */
 export function useCurrentUser() {
-  return useSyncExternalStore(noSubscription, () => localStorage.getItem("adminUsername"), () => null);
+  return useSyncExternalStore(onStorage, () => localStorage.getItem("adminUsername"), () => null);
 }
 
 const styles: Record<Responder, { icon: LucideIcon; tone: string }> = {

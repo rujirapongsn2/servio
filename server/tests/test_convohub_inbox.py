@@ -197,6 +197,20 @@ def test_web_rooms_are_named_by_the_customer_opening_message(workspace):
     assert (item["title"], item["last_message"]) == ("Hello 10", "Second\n question")
 
 
+def test_first_page_keeps_connected_rooms_older_than_the_page(workspace, monkeypatch):
+    client, _, _, _ = workspace
+    monkeypatch.setattr(inbox, "PAGE_SIZE", 1)
+    with inbox.get_db() as db:
+        db.add(Conversation(id=13, session_id="ended-13", team_agent_id=1, channel_type="web_widget", api_key_id=10,
+                            started_at=datetime(2026, 11, 26)))
+        db.add(ConversationMessage(conversation_id=13, role="user", content="Newer but ended", timestamp=datetime(2026, 11, 26)))
+        db.commit()
+    first = client.get(QUEUE).json()
+    assert [(row["id"], row["mode"]) for row in first["items"]] == [(13, "OFFLINE"), (10, "AI")]
+    older = client.get(QUEUE, params={"before": first["next_before"]}).json()["items"]
+    assert [row["id"] for row in older] == [10]
+
+
 def test_connected_web_queue_uses_live_session_identity_and_leaves_history_intact(workspace):
     client, _, manager, helper = workspace
     manager.sessions["live-11"] = SessionInfo(

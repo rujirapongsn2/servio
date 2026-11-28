@@ -131,18 +131,23 @@ def conversations(
     with get_db() as db:
         check_channel(db, team_id, channel_id)
         query = query.add_columns(ConversationMessage.id, opening).order_by(ConversationMessage.id.desc())
+        active_sessions = [
+            session.session_id for session in session_manager.get_all_sessions(team_agent_id=team_id)
+            if session.channel_type == CHAT_CHANNEL and session.api_key_id == channel_id
+            and session.session_id in session_manager.active_helpers
+        ]
+        live_rows = list(db.execute(query.where(Conversation.session_id.in_(active_sessions)))) if active_sessions else []
         if active_only:
-            active_sessions = [
-                session.session_id for session in session_manager.get_all_sessions(team_agent_id=team_id)
-                if session.channel_type == CHAT_CHANNEL and session.api_key_id == channel_id
-                and session.session_id in session_manager.active_helpers
-            ]
-            rows = db.execute(query.where(Conversation.session_id.in_(active_sessions))) if active_sessions else []
             return {"items": [conversation_summary(record, preview, timestamp, first)
-                              for record, preview, timestamp, _, first in rows if live_chat(record)], "next_before": None}
+                              for record, preview, timestamp, _, first in live_rows if live_chat(record)], "next_before": None}
         rows = list(db.execute(query.limit(PAGE_SIZE + 1)))
+        page = rows[:PAGE_SIZE]
+        if before is None:
+            # A connected customer whose last message is older than the first page must still reach the queue.
+            shown = {record.id for record, *_ in page}
+            page += [row for row in live_rows if row[0].id not in shown and live_chat(row[0])]
         return {
-            "items": [conversation_summary(record, preview, timestamp, first) for record, preview, timestamp, _, first in rows[:PAGE_SIZE]],
+            "items": [conversation_summary(record, preview, timestamp, first) for record, preview, timestamp, _, first in page],
             "next_before": rows[PAGE_SIZE - 1][3] if len(rows) > PAGE_SIZE else None,
         }
 

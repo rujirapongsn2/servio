@@ -80,7 +80,7 @@ export function InboxAssistant({ id, open, onToggle, path, thai, messages, canIn
         <h2 id={`${id}-heading`} className="m-0 flex min-w-0 items-center gap-2 font-semibold">
           {open ? <><Sparkles size={17} className="shrink-0 text-brand" aria-hidden />{t("ผู้ช่วย AI", "AI Assistant")}</>
             // Collapsed, the sparkle opens the panel too, so the rail never shows an icon that does nothing.
-            : <button type="button" onClick={onToggle} title={t("ผู้ช่วย AI: ช่วยร่างคำตอบ", "AI Assistant: drafts replies")}
+            : <button type="button" onClick={onToggle} aria-expanded={false} aria-controls={id} title={t("ผู้ช่วย AI: ช่วยร่างคำตอบ", "AI Assistant: drafts replies")}
               className="flex items-center gap-2 rounded-md xl:p-1.5 xl:hover:bg-hover">
               <Sparkles size={17} className="shrink-0 text-brand" aria-hidden />
               <span className="xl:sr-only">{t("ผู้ช่วย AI", "AI Assistant")}</span>
