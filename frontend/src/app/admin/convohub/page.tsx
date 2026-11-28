@@ -22,6 +22,7 @@ import { UnifiedInbox } from "./UnifiedInbox";
 type Channel = ReturnType<typeof parseChannels>[number];
 type Queue = ReturnType<typeof parseQueue>;
 type Conversation = ReturnType<typeof parseConversation>;
+type ChatTarget = { threadId: number; messageId?: number };
 const EMOJIS = ["😊", "😁", "😂", "🥰", "🙏", "👍", "👌", "🎉", "💚", "❤️", "🤔", "😢"];
 
 const channelLabels = { web_widget: "Web Chat · Bubble", line: "LINE", facebook: "Facebook Messenger" };
@@ -470,7 +471,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
 }
 
 function ChannelInbox({ channel, path, revision, standalone = false, onBack, target }: {
-  channel: Channel; path: string; revision: number; standalone?: boolean; onBack?: () => void; target?: AttachmentTarget;
+  channel: Channel; path: string; revision: number; standalone?: boolean; onBack?: () => void; target?: ChatTarget;
 }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
@@ -569,7 +570,7 @@ function ChannelInbox({ channel, path, revision, standalone = false, onBack, tar
   </div>;
 }
 
-function InboxWorkspace({ teamId, sourceId }: { teamId: number; sourceId?: number }) {
+function InboxWorkspace({ teamId, sourceId, target }: { teamId: number; sourceId?: number; target?: ChatTarget }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
   const [channelKey, setChannelKey] = useState<string | null>(sourceId ? `web_widget:${sourceId}` : null);
@@ -611,7 +612,7 @@ function InboxWorkspace({ teamId, sourceId }: { teamId: number; sourceId?: numbe
         </div>
       </nav>
       {selected ? <div className={`${listVisible ? "hidden lg:flex" : "flex"} min-h-0 min-w-0 flex-1`}>
-        <ChannelInbox key={channelKey} channel={selected} path={`${teamPath}/${selected.type === "line" ? "line-channels" : "channels"}/${selected.id}/conversations`} revision={revision} onBack={() => setMobileChannel(false)} />
+        <ChannelInbox key={channelKey} channel={selected} path={`${teamPath}/${selected.type === "line" ? "line-channels" : "channels"}/${selected.id}/conversations`} revision={revision} target={target} onBack={() => setMobileChannel(false)} />
       </div> : <div className="hidden flex-1 place-items-center text-sm text-fg-2 lg:grid">
         <div className="flex items-center gap-2"><Inbox size={18} aria-hidden />{th ? "เลือกช่องทางเพื่อเปิดคิวสนทนา" : "Select a channel to open its inbox"}</div>
       </div>}
@@ -660,7 +661,8 @@ export default function ConvoHubPage() {
   const [openLineLibrary, setOpenLineLibrary] = useState(false);
   const [lineTarget, setLineTarget] = useState<AttachmentTarget>();
   const [lineLinkFailed, setLineLinkFailed] = useState(false);
-  const [linked, setLinked] = useState<{ id: number; teamId: number; name: string } | null>(null);
+  const [linked, setLinked] = useState<{ id: number; teamId: number; name: string; target?: ChatTarget } | null>(null);
+  const [roomLinkFailed, setRoomLinkFailed] = useState(false);
   useEffect(() => {
     if (loading || linkHandled.current) return;
     linkHandled.current = true;
@@ -680,6 +682,20 @@ export default function ConvoHubPage() {
       return;
     }
     const team = Number(params.get("team_agent_id"));
+    const sourceId = Number(params.get("web_source_id"));
+    const conversationId = Number(params.get("conversation_id"));
+    if ([team, sourceId, conversationId].every(value => Number.isSafeInteger(value) && value > 0)) {
+      const teamPath = `/team-agents/${team}/convohub`;
+      void Promise.all([
+        workflowRequest(`${teamPath}/channels`).then(parseChannels),
+        workflowRequest(`${teamPath}/channels/${sourceId}/conversations/${conversationId}`).then(parseConversation),
+      ]).then(([channels]) => {
+        const channel = channels.find(row => row.type === "web_widget" && row.id === sourceId && row.inboxAvailable);
+        if (!channel) throw new Error("Source unavailable");
+        setLinked({ id: sourceId, teamId: team, name: channel.name, target: { threadId: conversationId } });
+      }).catch(() => setRoomLinkFailed(true));
+      return;
+    }
     if (teams.some(item => item.id === team)) {
       setSelectedTeamId(team);
       setView("legacy");
@@ -706,7 +722,11 @@ export default function ConvoHubPage() {
       </div>
     </div>
     {lineLinkFailed && <p role="alert">{th ? "เปิดช่องทางของข้อความต้นทางไม่ได้" : "The source message channel is unavailable."}</p>}
-    {linked ? <InboxWorkspace key={`linked:${linked.teamId}:${linked.id}`} teamId={linked.teamId} sourceId={linked.id} />
+    {roomLinkFailed && <p role="alert" className="rounded-xl border border-hairline bg-surface p-4 text-sm text-danger">
+      {th ? "เปิดห้องสนทนานี้ด้วยสิทธิ์ปัจจุบันไม่ได้ ห้องอาจถูกย้าย ลบ หรือคุณไม่มีสิทธิ์ดูแลช่องทางนี้"
+        : "This conversation cannot be opened with your current access. It may have moved or been removed, or you may not operate this channel."}
+    </p>}
+    {linked ? <InboxWorkspace key={`linked:${linked.teamId}:${linked.id}`} teamId={linked.teamId} sourceId={linked.id} target={linked.target} />
       : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} initialTarget={lineTarget} startWithAttachments={openLineLibrary} />
       : view === "registry" ? <ChannelRegistry onOpen={setLinked} onOpenLine={channel => { setOpenLineLibrary(false); setLinkedLine(channel); }} />
       : view === "inbox" ? <UnifiedInbox thai={th} locale={locale} openAttachments={channel => { setOpenLineLibrary(true); setLinkedLine(channel); }}

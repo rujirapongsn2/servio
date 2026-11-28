@@ -2,8 +2,8 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { Bot, Clock3, Download, Inbox, MessageSquare, Users } from "lucide-react";
-import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { AlarmClock, Bot, Clock3, Download, Inbox, MessageSquare, RefreshCw, Timer, Users } from "lucide-react";
+import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/Button";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { isRow } from "@/lib/convohub-inbox";
@@ -16,6 +16,32 @@ const input = "mt-1 block w-full rounded-lg border border-control bg-surface px-
 const card = "rounded-xl border border-hairline bg-surface";
 const periods = ["7d", "30d", "90d"] as const;
 type Period = (typeof periods)[number];
+const targetMinutes = [5, 15, 30, 60, 240, 1440] as const;
+type TargetMinutes = (typeof targetMinutes)[number] | null;
+const targetKey = (workspace: string) => `convosight-target:${workspace}`;
+
+function storedTarget(workspace: string): TargetMinutes {
+  if (!workspace) return null;
+  try {
+    const value = Number(localStorage.getItem(targetKey(workspace)));
+    return targetMinutes.find(minutes => minutes === value) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+type QueueOpen =
+  | { kind: "line"; lineChannelId: number; threadId: number; messageId: number }
+  | { kind: "web_chat"; teamAgentId: number; webSourceId: number; conversationId: number; messageId: number };
+
+function convohubHref(open: QueueOpen) {
+  const params = open.kind === "line"
+    ? { line_channel_id: open.lineChannelId, thread_id: open.threadId, message_id: open.messageId }
+    : { team_agent_id: open.teamAgentId, web_source_id: open.webSourceId, conversation_id: open.conversationId, message_id: open.messageId };
+  return `/admin/convohub?${new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)]))}`;
+}
+
+const isNullableNumber = (value: unknown): value is number | null => value === null || typeof value === "number";
 
 function parseChannel(value: unknown) {
   if (!isRow(value) || typeof value.id !== "number" || typeof value.name !== "string") throw new Error("Invalid channel");
@@ -32,18 +58,61 @@ function parseVolume(value: unknown) {
 
 function parseMetrics(value: unknown) {
   if (!isRow(value) || typeof value.conversations !== "number" || typeof value.awaiting !== "number"
-    || typeof value.reply_samples !== "number" || !(value.first_reply_seconds === null || typeof value.first_reply_seconds === "number")) {
+    || typeof value.reply_samples !== "number" || !isNullableNumber(value.first_reply_seconds) || !isNullableNumber(value.overdue)
+    || !isNullableNumber(value.first_reply_p50_seconds) || !isNullableNumber(value.first_reply_p90_seconds)) {
     throw new Error("Invalid report metrics");
   }
   return { ...parseVolume(value), conversations: value.conversations, awaiting: value.awaiting,
-    firstReply: value.first_reply_seconds, samples: value.reply_samples };
+    firstReply: value.first_reply_seconds, samples: value.reply_samples, overdue: value.overdue,
+    p50: value.first_reply_p50_seconds, p90: value.first_reply_p90_seconds };
+}
+
+function parseOpen(value: unknown): QueueOpen {
+  if (isRow(value) && value.kind === "line" && typeof value.line_channel_id === "number"
+    && typeof value.thread_id === "number" && typeof value.message_id === "number") {
+    return { kind: "line", lineChannelId: value.line_channel_id, threadId: value.thread_id, messageId: value.message_id };
+  }
+  if (isRow(value) && value.kind === "web_chat" && typeof value.team_agent_id === "number" && typeof value.web_source_id === "number"
+    && typeof value.conversation_id === "number" && typeof value.message_id === "number") {
+    return { kind: "web_chat", teamAgentId: value.team_agent_id, webSourceId: value.web_source_id,
+      conversationId: value.conversation_id, messageId: value.message_id };
+  }
+  throw new Error("Invalid queue link");
+}
+
+function parseQueueItem(value: unknown) {
+  if (!isRow(value) || typeof value.channel_id !== "number" || typeof value.channel_name !== "string"
+    || (value.kind !== "line" && value.kind !== "web_chat") || typeof value.thread_id !== "number"
+    || !(value.title === null || typeof value.title === "string") || typeof value.waiting_since !== "string"
+    || typeof value.waiting_seconds !== "number" || typeof value.pending !== "number"
+    || !(value.assignee === null || typeof value.assignee === "string")
+    || !(value.overdue === null || typeof value.overdue === "boolean")) throw new Error("Invalid queue item");
+  return { channelId: value.channel_id, channelName: value.channel_name, kind: value.kind, threadId: value.thread_id,
+    title: value.title, waitingSeconds: value.waiting_seconds, pending: value.pending, assignee: value.assignee,
+    overdue: value.overdue, open: parseOpen(value.open) };
+}
+
+function parseQueue(value: unknown) {
+  if (!isRow(value) || typeof value.total !== "number" || !Array.isArray(value.items)) throw new Error("Invalid queue");
+  return { total: value.total, items: value.items.map(parseQueueItem) };
+}
+
+function parseHourly(value: unknown) {
+  if (!Array.isArray(value) || value.length !== 24) throw new Error("Invalid hourly volume");
+  return value.map((row: unknown, index) => {
+    if (!isRow(row) || row.hour !== index || typeof row.incoming !== "number") throw new Error("Invalid hourly volume");
+    return { hour: index, incoming: row.incoming };
+  });
 }
 
 function parseReport(value: unknown) {
   if (!isRow(value) || !Array.isArray(value.channels) || !Array.isArray(value.daily) || !Array.isArray(value.breakdown)
     || typeof value.first_day !== "string" || typeof value.last_day !== "string"
-    || typeof value.as_of !== "string" || typeof value.timezone !== "string") throw new Error("Invalid report");
+    || typeof value.as_of !== "string" || typeof value.timezone !== "string" || !isNullableNumber(value.target_seconds)) {
+    throw new Error("Invalid report");
+  }
   return {
+    targetSeconds: value.target_seconds, hourly: parseHourly(value.hourly), queue: parseQueue(value.queue),
     workspace: parseChannel(value.workspace), channels: value.channels.map(parseChannel), totals: parseMetrics(value.totals),
     firstDay: value.first_day, lastDay: value.last_day, timezone: value.timezone, asOf: value.as_of,
     daily: value.daily.map((row: unknown) => {
@@ -58,6 +127,12 @@ function parseReport(value: unknown) {
   };
 }
 
+function OverdueBadge({ label }: { label: string }) {
+  return <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-danger/10 px-1.5 py-0.5 text-xs font-medium text-danger">
+    <span className="size-1.5 rounded-full bg-current" aria-hidden />{label}
+  </span>;
+}
+
 export default function ConvoSightPage() {
   const { locale } = useAdminLocale();
   const thai = locale === "th";
@@ -66,7 +141,8 @@ export default function ConvoSightPage() {
   const [workspace, setWorkspace] = useState("");
   const [channel, setChannel] = useState("");
   const [period, setPeriod] = useState<Period>("7d");
-  const [report, setReport] = useState<{ path: string; data: ReturnType<typeof parseReport> }>();
+  const [targets, setTargets] = useState<Record<string, TargetMinutes>>({});
+  const [report, setReport] = useState<{ path: string; revision: number; data: ReturnType<typeof parseReport> }>();
   const [loadError, setLoadError] = useState<string>();
   const [exportError, setExportError] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -75,9 +151,12 @@ export default function ConvoSightPage() {
   const calendarDate = new Intl.DateTimeFormat(thai ? "th-TH" : "en", {
     day: "numeric", month: "short", timeZone: "UTC",
   });
-  const query = new URLSearchParams({ period, ...(channel ? { channel_id: channel } : {}) });
+  const target = workspace in targets ? targets[workspace] : storedTarget(workspace);
+  const query = new URLSearchParams({ period, ...(channel ? { channel_id: channel } : {}),
+    ...(target ? { target_minutes: String(target) } : {}) });
   const path = `/workspaces/${workspace}/convosight?${query}`;
   const data = report?.path === path ? report.data : undefined;
+  const refreshing = Boolean(data) && report?.revision !== refresh;
   const channels = String(report?.data.workspace.id) === workspace ? report?.data.channels : undefined;
   const canManageSources = workspaces?.some(row => String(row.id) === workspace && row.canManageSources);
   const sourceName = (kind: string) => kind === "web_chat" ? "Web Chat" : "LINE";
@@ -85,8 +164,12 @@ export default function ConvoSightPage() {
     if (seconds === null) return "—";
     if (seconds < 60) return `${number.format(seconds)} ${tr("วิ", "sec")}`;
     if (seconds < 3600) return `${number.format(Math.round(seconds / 60))} ${tr("นาที", "min")}`;
-    return `${number.format(Math.round(seconds / 360) / 10)} ${tr("ชม.", "hr")}`;
+    if (seconds < 86400) return `${number.format(Math.round(seconds / 360) / 10)} ${tr("ชม.", "hr")}`;
+    return `${number.format(Math.round(seconds / 8640) / 10)} ${tr("วัน", "days")}`;
   };
+  const targetLabel = (minutes: number) => minutes < 60
+    ? `${number.format(minutes)} ${tr("นาที", "min")}` : `${number.format(minutes / 60)} ${tr("ชั่วโมง", minutes === 60 ? "hour" : "hours")}`;
+  const hourRange = (hour: number) => `${String(hour).padStart(2, "0")}:00–${String(hour + 1).padStart(2, "0")}:00`;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -104,7 +187,7 @@ export default function ConvoSightPage() {
     if (!workspace) return;
     const controller = new AbortController();
     workflowRequest(path, { signal: controller.signal }).then(parseReport).then(data => {
-      if (!controller.signal.aborted) setReport({ path, data });
+      if (!controller.signal.aborted) setReport({ path, revision: refresh, data });
     }).catch(() => { if (!controller.signal.aborted) setLoadError(path); });
     return () => controller.abort();
   }, [path, workspace, refresh]);
@@ -135,12 +218,26 @@ export default function ConvoSightPage() {
 
   const outbound = data ? data.totals.human + data.totals.ai : 0;
   const aiShare = data && outbound > 0 ? new Intl.NumberFormat(thai ? "th-TH" : "en", { style: "percent" }).format(data.totals.ai / outbound) : null;
-  const cards = data ? [
-    { label: tr("บทสนทนาที่มีข้อความเข้า", "Conversations with incoming messages"), value: number.format(data.totals.conversations), icon: Inbox },
+  const firstReplyDetail = data && data.totals.samples > 0 ? [
+    `P90 ${duration(data.totals.p90)} · ${tr("เฉลี่ย", "Avg.")} ${duration(data.totals.firstReply)}`,
+    tr(`คำนวณจาก ${number.format(data.totals.samples)} ห้อง`, `From ${number.format(data.totals.samples)} conversations`),
+  ] : [tr(`ห้องที่ใช้คำนวณ ${number.format(data?.totals.samples ?? 0)} ห้อง`, `${number.format(data?.totals.samples ?? 0)} conversations sampled`)];
+  const headline = data ? [
+    { label: tr("ห้องรอตอบ", "Rooms awaiting reply"), value: number.format(data.totals.awaiting), icon: Clock3, detail: [] },
+    data.totals.overdue === null || data.targetSeconds === null
+      ? { label: tr("ห้องเกินเวลาตอบเป้าหมาย", "Rooms over reply target"), value: tr("ยังไม่ตั้งเป้าหมาย", "No target set"), icon: AlarmClock,
+        muted: true, detail: [tr("เลือกเป้าหมายในตัวกรองด้านบน", "Choose a target in the filters above")] }
+      : { label: tr("ห้องเกินเวลาตอบเป้าหมาย", "Rooms over reply target"), value: number.format(data.totals.overdue), icon: AlarmClock,
+        detail: [tr(`เป้าหมาย ${duration(data.targetSeconds)}`, `Target ${duration(data.targetSeconds)}`)] },
+    { label: tr("บทสนทนาที่มีข้อความเข้า", "Conversations with incoming messages"), value: number.format(data.totals.conversations), icon: Inbox, detail: [] },
+    data.totals.samples > 0
+      ? { label: tr("เวลาตอบครั้งแรก", "First reply time"), value: `P50 ${duration(data.totals.p50)}`, icon: Timer, detail: firstReplyDetail }
+      : { label: tr("เวลาตอบครั้งแรก", "First reply time"), value: tr("ข้อมูลไม่พอคำนวณ", "Not enough data"), icon: Timer, muted: true, detail: firstReplyDetail },
+  ] : [];
+  const volume = data ? [
     { label: tr("ข้อความเข้า", "Incoming messages"), value: number.format(data.totals.incoming), icon: MessageSquare },
     { label: tr("คำตอบจากเจ้าหน้าที่", "Human replies"), value: number.format(data.totals.human), icon: Users },
     { label: tr("คำตอบจาก AI", "AI replies"), value: number.format(data.totals.ai), icon: Bot, detail: aiShare ? tr(`${aiShare} ของคำตอบ`, `${aiShare} of replies`) : undefined },
-    { label: tr("รอตอบตอนนี้", "Awaiting reply now"), value: number.format(data.totals.awaiting), icon: Clock3 },
   ] : [];
   const names = { incoming: tr("ข้อความเข้า", "Incoming"), human: tr("เจ้าหน้าที่", "Human replies"), ai: tr("AI", "AI replies") };
   const colors = { incoming: "var(--brand)", human: "#078567", ai: "#8b5bd1" };
@@ -150,6 +247,9 @@ export default function ConvoSightPage() {
     { key: "ai", color: colors.ai, label: names.ai },
   ];
   const peak = data?.daily.length ? data.daily.reduce((maximum, day) => day.incoming > maximum.incoming ? day : maximum) : undefined;
+  const busiest = data?.hourly.reduce((maximum, row) => row.incoming > maximum.incoming ? row : maximum);
+  const timestampFormat = data && new Intl.DateTimeFormat(thai ? "th-TH" : "en", { dateStyle: "medium", timeStyle: "short", timeZone: data.timezone });
+  const roomTitle = (item: ReturnType<typeof parseQueueItem>) => item.title || `${sourceName(item.kind)} #${item.threadId}`;
 
   return <section className="min-w-0 space-y-4">
     <header className="flex flex-wrap items-end justify-between gap-3">
@@ -167,7 +267,7 @@ export default function ConvoSightPage() {
       </div>
     </header>
 
-    {Boolean(workspaces?.length) && <div className={`${card} grid gap-3 p-4 sm:grid-cols-3`}>
+    {Boolean(workspaces?.length) && <div className={`${card} grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-4`}>
       <label className="min-w-0 text-sm">Workspace
         <select className={input} value={workspace} onChange={event => {
           setWorkspace(event.target.value); setChannel(""); setLoadError(undefined); setExportError(false);
@@ -188,6 +288,20 @@ export default function ConvoSightPage() {
           setLoadError(undefined); setExportError(false);
         }}>{periods.map(value => <option key={value} value={value}>{tr(`${value.slice(0, -1)} วันล่าสุด`, `Last ${value.slice(0, -1)} days`)}</option>)}</select>
       </label>
+      <label className="min-w-0 text-sm">{tr("เป้าหมายเวลาตอบ", "Reply target")}
+        <select className={input} value={target ?? ""} onChange={event => {
+          const next = targetMinutes.find(minutes => String(minutes) === event.target.value) ?? null;
+          setTargets(current => ({ ...current, [workspace]: next }));
+          try {
+            if (next) localStorage.setItem(targetKey(workspace), String(next));
+            else localStorage.removeItem(targetKey(workspace));
+          } catch {}
+          setLoadError(undefined); setExportError(false);
+        }}>
+          <option value="">{tr("ไม่ตั้งเป้าหมาย", "No target")}</option>
+          {targetMinutes.map(minutes => <option key={minutes} value={minutes}>{targetLabel(minutes)}</option>)}
+        </select>
+      </label>
     </div>}
 
     {canManageSources && <WebReportSources key={workspace} workspaceId={Number(workspace)} onChange={() => {
@@ -207,24 +321,81 @@ export default function ConvoSightPage() {
     </p>}
 
     {data && !error && <>
-      <p className="m-0 text-xs text-fg-2">{calendarDate.format(new Date(data.firstDay))} – {calendarDate.format(new Date(data.lastDay))}
-        {" · "}{data.timezone}{" · "}{tr("ข้อมูลถึง", "As of")}{" "}
-        {new Intl.DateTimeFormat(thai ? "th-TH" : "en", { timeStyle: "short", timeZone: data.timezone }).format(new Date(data.asOf))}</p>
       {data.breakdown.length === 0 ? <p className={`${card} p-4 text-sm text-fg-2`}>
         {tr("ยังไม่มีช่องทางในรายงาน Workspace นี้", "No reporting channels in this workspace yet.")}
       </p> : <>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 2xl:grid-cols-6">
-          {cards.map(({ label, value, icon: Icon, detail }) => <div className={`${card} min-w-0 p-3 sm:p-4`} key={label}>
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {headline.map(({ label, value, icon: Icon, detail, muted }) => <div className={`${card} min-w-0 p-3 sm:p-4`} key={label}>
             <p className="m-0 flex items-start gap-2 text-sm text-fg-2"><Icon size={16} className="mt-0.5 shrink-0 text-brand" aria-hidden />{label}</p>
-            <p className="m-0 mt-2 text-2xl font-semibold tabular-nums">{value}</p>
+            <p className={`m-0 mt-2 font-semibold tabular-nums ${muted ? "text-base text-fg-2" : "text-2xl"}`}>{value}</p>
+            {detail.map(line => <p className="m-0 text-xs text-fg-2" key={line}>{line}</p>)}
+          </div>)}
+        </div>
+        <div className="flex flex-wrap items-start justify-between gap-2 text-xs text-fg-2">
+          <div className="min-w-0 space-y-0.5">
+            <p className="m-0">{tr("อัปเดตเมื่อ", "Updated")} {timestampFormat?.format(new Date(data.asOf))} ({data.timezone})
+              {" · "}{tr("ช่วงรายงาน", "Period")} {calendarDate.format(new Date(data.firstDay))} – {calendarDate.format(new Date(data.lastDay))}</p>
+            <p className="m-0 break-words">{tr("ช่องทางในรายงาน", "Channels in report")}: {data.breakdown.map(row => `${row.name} (${sourceName(row.kind)})`).join(", ")}</p>
+          </div>
+          <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={() => setRefresh(count => count + 1)}>
+            <RefreshCw aria-hidden className={refreshing ? "animate-spin" : undefined} />{refreshing ? tr("กำลังอัปเดต…", "Refreshing…") : tr("อัปเดตข้อมูล", "Refresh")}
+          </Button>
+        </div>
+        <div className="grid grid-cols-3 gap-2 sm:gap-3">
+          {volume.map(({ label, value, icon: Icon, detail }) => <div className={`${card} min-w-0 px-3 py-2`} key={label}>
+            <p className="m-0 flex items-start gap-1.5 text-xs text-fg-2"><Icon size={14} className="mt-0.5 shrink-0" aria-hidden />{label}</p>
+            <p className="m-0 mt-1 text-lg font-semibold tabular-nums">{value}</p>
             {detail && <p className="m-0 text-xs text-fg-2">{detail}</p>}
           </div>)}
-          <div className={`${card} min-w-0 p-3 sm:p-4`}>
-            <p className="m-0 text-sm text-fg-2">{tr("เวลาตอบครั้งแรกเฉลี่ย", "Average first reply")}</p>
-            <p className="m-0 mt-2 text-2xl font-semibold tabular-nums">{duration(data.totals.firstReply)}</p>
-            <p className="m-0 text-xs text-fg-2">{tr("ห้องใหม่ที่ตอบแล้ว", "New conversations answered")} {number.format(data.totals.samples)}</p>
-          </div>
         </div>
+
+        <section className={`${card} min-w-0 overflow-hidden`} aria-labelledby="sight-queue">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 px-4 py-3">
+            <h2 id="sight-queue" className="font-semibold">{tr("คิวที่ต้องตอบ", "Reply queue")}</h2>
+            {data.queue.total > data.queue.items.length && <p className="m-0 text-xs text-fg-2">
+              {tr(`แสดง ${number.format(data.queue.items.length)} จาก ${number.format(data.queue.total)} ห้อง`,
+                `Showing ${number.format(data.queue.items.length)} of ${number.format(data.queue.total)} rooms`)}
+            </p>}
+          </div>
+          {data.queue.items.length === 0 ? <p className="m-0 px-4 pb-4 text-sm text-fg-2">
+            {tr("ไม่มีห้องที่รอตอบตอนนี้", "No rooms are waiting for a reply.")}
+          </p> : <>
+            <div className="divide-y divide-hairline border-t border-hairline md:hidden">
+              {data.queue.items.map(item => <div key={`${item.kind}:${item.threadId}`} className="space-y-1 px-4 py-3 text-sm">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="m-0 min-w-0 break-words font-medium">{roomTitle(item)}</p>
+                  {item.overdue && <OverdueBadge label={tr("เกินเป้าหมาย", "Overdue")} />}
+                </div>
+                <p className="m-0 text-xs text-fg-2">{item.channelName} · {sourceName(item.kind)}</p>
+                <p className="m-0 tabular-nums">{tr("รอมาแล้ว", "Waiting")} {duration(item.waitingSeconds)}
+                  {" · "}{tr(`ค้าง ${number.format(item.pending)} ข้อความ`, `${number.format(item.pending)} pending`)}
+                  {" · "}{item.assignee ?? "—"}</p>
+                <Link href={convohubHref(item.open)} className="inline-block pt-1 text-sm font-medium text-brand underline-offset-2 hover:underline">
+                  {tr("เปิดใน ConvoHub", "Open in ConvoHub")}</Link>
+              </div>)}
+            </div>
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-sm tabular-nums">
+                <thead className="bg-app text-xs text-fg-2">
+                  <tr>{[tr("ห้อง", "Room"), tr("ช่องทาง", "Channel"), tr("รอมาแล้ว", "Waiting"), tr("ข้อความค้าง", "Pending"),
+                    tr("ผู้รับผิดชอบ", "Assignee")].map(label => <th key={label} scope="col" className="px-4 py-2 font-medium">{label}</th>)}
+                    <th scope="col" className="px-4 py-2"><span className="sr-only">{tr("เปิดห้อง", "Open room")}</span></th></tr>
+                </thead>
+                <tbody className="divide-y divide-hairline">{data.queue.items.map(item => <tr key={`${item.kind}:${item.threadId}`}>
+                  <th scope="row" className="max-w-56 break-words px-4 py-3 font-medium">{roomTitle(item)}</th>
+                  <td className="max-w-48 break-words px-4 py-3">{item.channelName}<span className="block text-xs text-fg-2">{sourceName(item.kind)}</span></td>
+                  <td className="whitespace-nowrap px-4 py-3">{duration(item.waitingSeconds)}
+                    {item.overdue && <span className="ml-2"><OverdueBadge label={tr("เกินเป้าหมาย", "Overdue")} /></span>}</td>
+                  <td className="px-4 py-3">{number.format(item.pending)}</td>
+                  <td className="max-w-40 break-words px-4 py-3">{item.assignee ?? "—"}</td>
+                  <td className="whitespace-nowrap px-4 py-3 text-right">
+                    <Link href={convohubHref(item.open)} className="font-medium text-brand underline-offset-2 hover:underline">{tr("เปิดใน ConvoHub", "Open in ConvoHub")}</Link>
+                  </td>
+                </tr>)}</tbody>
+              </table>
+            </div>
+          </>}
+        </section>
 
         <section className={`${card} min-w-0 p-4`} aria-labelledby="sight-trend">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -253,13 +424,33 @@ export default function ConvoSightPage() {
           </> : <p className="m-0 py-8 text-sm text-fg-2">{tr("ไม่มีข้อความในช่วงที่เลือก", "No messages in this period.")}</p>}
         </section>
 
+        <section className={`${card} min-w-0 p-4`} aria-labelledby="sight-hours">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="sight-hours" className="font-semibold">{tr("ช่วงเวลาที่มีข้อความเข้าหนาแน่น", "Busy hours")}</h2>
+            {busiest && busiest.incoming > 0 && <p className="m-0 text-xs text-fg-2">
+              {tr("หนาแน่นที่สุด", "Busiest")} {hourRange(busiest.hour)} · {number.format(busiest.incoming)} {tr("ข้อความ", "messages")}
+            </p>}
+          </div>
+          {busiest && busiest.incoming > 0 ? <div className="mt-3 h-32 min-w-0">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={data.hourly} margin={{ top: 4, right: 4, bottom: 0, left: 0 }}>
+                <XAxis dataKey="hour" ticks={[0, 6, 12, 18, 23]} tickFormatter={hour => `${String(hour).padStart(2, "0")}:00`} tick={{ fontSize: 11 }} />
+                <YAxis allowDecimals={false} width={30} tick={{ fontSize: 11 }} />
+                <Tooltip labelFormatter={hour => hourRange(Number(hour))} formatter={value => [value, names.incoming]} />
+                <Bar dataKey="incoming" fill={colors.incoming} radius={[2, 2, 0, 0]} isAnimationActive={false} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div> : <p className="m-0 py-4 text-sm text-fg-2">{tr("ไม่มีข้อความเข้าในช่วงที่เลือก", "No incoming messages in this period.")}</p>}
+        </section>
+
         <section className={`${card} min-w-0 overflow-hidden`} aria-labelledby="sight-channels">
           <h2 id="sight-channels" className="px-4 py-3 font-semibold">{tr("แยกตามช่องทาง", "Channel breakdown")}</h2>
           <div className="overflow-x-auto">
             <table className="w-full whitespace-nowrap text-left text-sm tabular-nums">
               <thead className="bg-app text-xs text-fg-2">
                 <tr>{[tr("ช่องทาง", "Channel"), tr("บทสนทนา", "Conversations"), names.incoming, names.human, names.ai,
-                  tr("รอตอบตอนนี้", "Awaiting now"), tr("ตอบครั้งแรกเฉลี่ย", "Avg. first reply")].map(label =>
+                  tr("รอตอบตอนนี้", "Awaiting now"), tr("เกินเป้าหมาย", "Overdue"), tr("ตอบครั้งแรกเฉลี่ย", "Avg. first reply"),
+                  "P50", "P90"].map(label =>
                   <th key={label} scope="col" className="px-4 py-2 font-medium">{label}</th>)}</tr>
               </thead>
               <tbody className="divide-y divide-hairline">{data.breakdown.map(row =>
@@ -270,7 +461,10 @@ export default function ConvoSightPage() {
                   <td className="px-4 py-3">{number.format(row.human)}</td>
                   <td className="px-4 py-3">{number.format(row.ai)}</td>
                   <td className="px-4 py-3">{number.format(row.awaiting)}</td>
+                  <td className="px-4 py-3">{row.overdue === null ? "—" : number.format(row.overdue)}</td>
                   <td className="px-4 py-3">{duration(row.firstReply)}</td>
+                  <td className="px-4 py-3">{duration(row.p50)}</td>
+                  <td className="px-4 py-3">{duration(row.p90)}</td>
                 </tr>)}</tbody>
             </table>
           </div>
