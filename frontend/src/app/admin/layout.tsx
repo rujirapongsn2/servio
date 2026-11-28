@@ -75,6 +75,8 @@ function AdminLayoutInner({
   const publicPage = pathname === "/admin/login" || pathname === "/admin/accept-invite";
   const isWorkflow = /^\/admin\/teams\/\d+\/workflow$/.test(pathname);
   const isConvoFlow = pathname === "/admin/convoflow";
+  // Work surfaces that need the full height: no top bar on desktop, language in the sidebar.
+  const compactChrome = isConvoFlow || pathname === "/admin/convohub";
   const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels" || pathname === "/admin/convohub" || pathname === "/admin/people-access" || pathname.startsWith("/admin/analytics") || isConvoFlow;
 
   useEffect(() => {
@@ -266,7 +268,7 @@ function AdminLayoutInner({
       >
         <div className="flex flex-col h-full">
           {/* Header with logo */}
-          <div className={`flex items-center border-b border-hairline ${isConvoFlow && collapsed ? "h-16 flex-col justify-center gap-1" : "h-20 justify-between px-4"}`}>
+          <div className={`flex items-center border-b border-hairline ${compactChrome && collapsed ? "h-16 flex-col justify-center gap-1" : "h-20 justify-between px-4"}`}>
             <img
               src="/servio_logo.png"
               alt="Servio"
@@ -285,8 +287,8 @@ function AdminLayoutInner({
           </div>
 
           {/* Navigation */}
-          <nav aria-label={copy.navigation} data-compact-rail={isConvoFlow && collapsed}
-            className={`group/nav flex-1 space-y-1 overflow-y-auto ${isConvoFlow && collapsed ? "px-2 py-3" : "px-3 py-4"}`}>
+          <nav aria-label={copy.navigation} data-compact-rail={compactChrome && collapsed}
+            className={`group/nav flex-1 space-y-1 overflow-y-auto ${compactChrome && collapsed ? "px-2 py-3" : "px-3 py-4"}`}>
             {navigation.map(group => {
               const items = group.items.filter(item => item.visible !== false);
               if (!items.length) return null;
@@ -308,10 +310,10 @@ function AdminLayoutInner({
           </nav>
 
           {/* User info and logout */}
-          <div className={`border-t border-hairline ${isConvoFlow && collapsed ? "p-2" : "p-4"}`}>
+          <div className={`border-t border-hairline ${compactChrome && collapsed ? "p-2" : "p-4"}`}>
             <Link
               href="/admin/account"
-              className={`flex items-center gap-2 rounded-md p-1.5 hover:bg-hover transition-colors ${isConvoFlow && collapsed ? "justify-center" : "-mx-1.5"}`}
+              className={`flex items-center gap-2 rounded-md p-1.5 hover:bg-hover transition-colors ${compactChrome && collapsed ? "justify-center" : "-mx-1.5"}`}
               title={copy.accountSettings}
             >
               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-hover text-sm font-semibold text-fg ring-1 ring-hairline">
@@ -321,16 +323,16 @@ function AdminLayoutInner({
                 {username}
               </div>
             </Link>
-            {isConvoFlow && <label className={`mt-2 hidden items-center gap-2 text-xs font-medium text-fg-2 lg:flex ${collapsed ? "justify-center" : ""}`}>
+            {compactChrome && <label className={`mt-2 hidden items-center gap-2 text-xs font-medium text-fg-2 lg:flex ${collapsed ? "justify-center" : ""}`}>
               {!collapsed && <span>{copy.language}</span>}{language}
             </label>}
             <button
               onClick={handleLogout}
               aria-label={copy.logout}
               title={copy.logout}
-              className={`mt-2 flex w-full items-center gap-1.5 text-sm font-medium text-fg-2 hover:text-fg ${isConvoFlow && collapsed ? "min-h-8 justify-center rounded-md hover:bg-hover" : ""}`}
+              className={`mt-2 flex w-full items-center gap-1.5 text-sm font-medium text-fg-2 hover:text-fg ${collapsed ? "min-h-8 justify-center rounded-md hover:bg-hover" : ""}`}
             >
-              {isConvoFlow && collapsed ? <LogOut size={17} aria-hidden /> : <span>{copy.logout}</span>}
+              {collapsed ? <LogOut size={17} aria-hidden /> : <span>{copy.logout}</span>}
             </button>
           </div>
         </div>
@@ -342,7 +344,7 @@ function AdminLayoutInner({
         style={responsiveNavigation ? undefined : { "--admin-sidebar-width": collapsed ? "4rem" : "16rem" } as React.CSSProperties}
       >
         {/* Top bar */}
-        <div className={`sticky top-0 z-10 flex items-center justify-end border-b border-hairline px-4 ${isConvoFlow ? "h-11 bg-surface lg:hidden" : "h-16 bg-app sm:px-8"}`}>
+        <div className={`sticky top-0 z-10 flex items-center justify-end border-b border-hairline px-4 ${compactChrome ? "h-11 bg-surface lg:hidden" : "h-16 bg-app sm:px-8"}`}>
           {responsiveNavigation && <button type="button" aria-label={copy.openNavigation} aria-expanded={mobileSidebarOpen} onClick={() => setMobileSidebarOpen(true)} className="mr-auto inline-flex items-center gap-2 rounded-lg p-2 text-sm lg:hidden"><Menu className="h-5 w-5" />{copy.navigation}</button>}
           <label className="mr-3 flex items-center gap-2 text-xs font-medium text-fg-2">
             <span className="sr-only sm:not-sr-only">{copy.language}</span>
@@ -352,7 +354,7 @@ function AdminLayoutInner({
             <TeamSwitcher label={copy.teamAgent} />
           )}
         </div>
-        <main className={isConvoFlow ? undefined : responsiveNavigation ? "p-4 sm:p-6 lg:p-8" : "p-8"}>{children}</main>
+        <main className={isConvoFlow ? undefined : compactChrome ? "p-3 sm:p-4" : responsiveNavigation ? "p-4 sm:p-6 lg:p-8" : "p-8"}>{children}</main>
       </div>
     </div>
   );
@@ -381,8 +383,8 @@ function NavLink({ item, active, collapsed }: { item: NavigationItem; active: bo
         ? "bg-selected text-fg shadow-[inset_3px_0_0_var(--brand)]"
         : "text-charcoal hover:bg-hover hover:text-fg"
         }`}
-      title={label}
-      aria-label={collapsed ? label : undefined}
+      title={beta ? `${label} (Beta)` : label}
+      aria-label={collapsed ? (beta ? `${label} (Beta)` : label) : undefined}
       aria-current={active ? "page" : undefined}
     >
       {collapsed ? (

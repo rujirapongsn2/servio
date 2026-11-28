@@ -6,7 +6,7 @@ import { isRow, parseQueue } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 import { parseRegistryChannels } from "./ChannelRegistry";
 import { LineChatAvatar } from "./LineChatAvatar";
-import { ResponderBadge, ResponderSummary } from "./ResponderBadge";
+import { responder, ResponderBadge, ResponderSummary, type Responder } from "./ResponderBadge";
 import { useLiveInbox } from "./live-inbox";
 
 type Source = { key: string; id: number; name: string; line: boolean; path: string; apiKeyId?: number };
@@ -112,9 +112,6 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   const [sources, setSources] = useState<Source[] | null>(null);
   const [registryError, setRegistryError] = useState(false);
   const [pages, setPages] = useState<Map<string, Queue>>(new Map());
-  const [connectedPages, setConnectedPages] = useState<Map<string, Queue>>();
-  const [connectedError, setConnectedError] = useState(false);
-  const [connectedOnly, setConnectedOnly] = useState(false);
   const [history, setHistory] = useState<Map<string, Queue>>(new Map());
   const [failed, setFailed] = useState<string[]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -123,6 +120,9 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   // Marking a room read reloads only the room lists; the open room already has the messages it just marked.
   const [listRevision, setListRevision] = useState(0);
   const [filter, setFilter] = useState<Filter>("all");
+  // Ended Web Chat rooms move to history so the default list is only rooms someone may need to answer.
+  const [view, setView] = useState<"active" | "history">("active");
+  const [who, setWho] = useState<Responder | null>(null);
   const [search, setSearch] = useState("");
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [latestFirst, setLatestFirst] = useState(true);
@@ -184,36 +184,21 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     setFailed(unavailable);
   }, revision + listRevision, live.revision);
 
-  usePoller(filter === "web" && connectedOnly && sourceKey ? `connected:${sourceKey}` : null, async signal => {
-    const web = (sources ?? []).filter(source => !source.line);
-    const results = await Promise.allSettled(web.map(async source => ({
-      key: source.key,
-      page: parseQueue(await workflowRequest(source.path + "?active_only=true", { signal })),
-    })));
-    if (signal.aborted) return;
-    const next = new Map<string, Queue>();
-    for (const result of results) {
-      if (result.status === "fulfilled") next.set(result.value.key, result.value.page);
-    }
-    setConnectedPages(next);
-    setConnectedError(results.some(result => result.status === "rejected"));
-  }, revision + listRevision, live.revision);
-
   const rows = useMemo(() => (sources ?? []).flatMap(channel => {
     const page = pages.get(channel.key);
     if (!page) return [];
     const ids = new Set(page.items.map(item => item.id));
     return queueRows(channel, [...page.items, ...(history.get(channel.key)?.items ?? []).filter(item => !ids.has(item.id))]);
   }), [sources, pages, history]);
-  const showingConnected = filter === "web" && connectedOnly;
-  const connectedRows = (sources ?? []).flatMap(channel => queueRows(channel,
-    (connectedPages?.get(channel.key)?.items ?? []).filter(item => item.mode === "AI" || item.mode === "MANUAL")));
   const matches = (line: boolean, type: Filter) => type === "all" || line === (type === "line");
+  const inView = (row: Row) => (row.mode === "OFFLINE") === (view === "history");
+  const viewRows = rows.filter(row => matches(row.line, filter) && inView(row));
   const normalized = search.trim().toLocaleLowerCase();
-  const visible = (showingConnected ? connectedRows : rows).filter(row => matches(row.line, filter) && (!unreadOnly || row.unreadCount > 0)
-    && (!normalized || `${row.title ?? ""} ${row.channel.name} #${row.id}`.toLocaleLowerCase().includes(normalized)))
+  const visible = viewRows.filter(row => (view === "history" || !who || responder(row.mode, row.operator) === who)
+    && (!unreadOnly || row.unreadCount > 0)
+    && (!normalized || `${row.title ?? ""} ${row.preview} ${row.channel.name} #${row.id}`.toLocaleLowerCase().includes(normalized)))
     .sort((a, b) => (latestFirst ? 1 : -1) * (Date.parse(b.at) - Date.parse(a.at)) || a.key.localeCompare(b.key));
-  const active = [...rows, ...connectedRows].find(row => row.key === selected);
+  const active = rows.find(row => row.key === selected);
   const activeAt = active?.at;
   const seenActivity = useRef<{ key: string | null; at?: string }>({ key: null });
   useEffect(() => {
@@ -221,7 +206,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     seenActivity.current = { key: selected, at: activeAt };
     if (previous.key === selected && previous.at && activeAt && previous.at !== activeAt) setChatTick(value => value + 1);
   }, [selected, activeAt]);
-  const pageable = (showingConnected ? [] : sources ?? []).filter(source => pages.has(source.key) && matches(source.line, filter))
+  const pageable = (sources ?? []).filter(source => pages.has(source.key) && matches(source.line, filter))
     .flatMap(source => {
       const before = (history.get(source.key) ?? pages.get(source.key))?.before;
       return before ? [{ source, before }] : [];
@@ -263,7 +248,6 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     };
     setPages(clear);
     setHistory(clear);
-    setConnectedPages(current => current ? clear(current) : current);
     setListRevision(value => value + 1);
   }, [activeSource]);
 
@@ -272,12 +256,9 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
       {channelFilter.map(type => {
         const Icon = type === "all" ? MessageCircle : Monitor;
         const label = type === "all" ? t("ทั้งหมด", "All") : type === "line" ? "LINE" : "Web Chat / Bubble";
-        const count = rows.filter(row => matches(row.line, type)).length;
+        const count = rows.filter(row => matches(row.line, type) && inView(row)).length;
         return <Button key={type} size="sm" className="h-9" variant={filter === type ? "primary" : "outline"} aria-pressed={filter === type}
-          onClick={() => {
-            if (type !== filter) { setConnectedPages(undefined); setConnectedError(false); }
-            setFilter(type); setMobileChat(false);
-          }}>
+          onClick={() => { setFilter(type); setMobileChat(false); }}>
           {type === "line"
             ? <Image src="/icons8-line-48.png" alt="" width={18} height={18} className="shrink-0" unoptimized />
             : <Icon aria-hidden />}
@@ -298,22 +279,23 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
       </Button>}
     </nav>
     {registryError && <p role="alert" className="text-sm text-danger">{t("โหลดช่องทางไม่สำเร็จ", "Could not load channels.")}</p>}
-    <div className="flex h-[calc(100dvh-13rem)] min-h-[28rem] min-w-0 overflow-hidden rounded-xl border border-border bg-surface">
+    <div className="flex min-h-[24rem] min-w-0 flex-1 overflow-hidden rounded-xl border border-border bg-surface">
       <section aria-label={t("คิวสนทนา", "Conversation queue")}
         className={`${mobileChat && active ? "hidden lg:flex" : "flex"} min-h-0 w-full flex-col lg:w-72 lg:shrink-0 lg:border-e lg:border-border`}>
         <header className="grid gap-2 border-b border-border p-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="font-semibold">{t("บทสนทนา", "Conversations")} <span className="text-sm text-fg-2">({visible.length})</span></h2>
+            <div role="tablist" aria-label={t("มุมมองคิว", "Queue view")} className="flex rounded-lg bg-muted p-0.5 text-sm">
+              {(["active", "history"] as const).map(name => <button key={name} type="button" role="tab" aria-selected={view === name}
+                onClick={() => { setView(name); setWho(null); }}
+                className={`rounded-md px-2.5 py-1 font-medium ${view === name ? "bg-surface text-fg shadow-sm" : "text-fg-2 hover:text-fg"}`}>
+                {name === "active" ? t("กำลังดูแล", "Open") : t("ประวัติ", "History")}
+                <span className="ms-1 text-xs tabular-nums text-fg-2">{rows.filter(row => matches(row.line, filter) && (row.mode === "OFFLINE") === (name === "history")).length}</span>
+              </button>)}
+            </div>
             <Button size="iconSmall" variant="ghost" onClick={() => setRevision(value => value + 1)}
               aria-label={t("อัปเดตคิว", "Refresh queue")} title={t("อัปเดตคิว", "Refresh queue")}><RefreshCw aria-hidden /></Button>
           </div>
-          <ResponderSummary items={(showingConnected ? connectedRows : rows).filter(row => matches(row.line, filter) && row.mode !== "OFFLINE")} thai={thai} />
-          {filter === "web" && <label className="flex w-fit items-center gap-1.5 text-xs">
-            <input type="checkbox" checked={connectedOnly} onChange={event => {
-              setConnectedPages(undefined); setConnectedError(false); setConnectedOnly(event.target.checked);
-            }} />
-            {t("กำลังเชื่อมต่อเท่านั้น", "Connected only")}
-          </label>}
+          {view === "active" && <ResponderSummary items={viewRows} thai={thai} selected={who} onSelect={setWho} />}
           <label className="flex items-center gap-2 rounded-lg border border-border px-2.5">
             <Search size={15} className="shrink-0 text-fg-2" aria-hidden />
             <input type="search" className="min-w-0 flex-1 bg-transparent py-1.5 text-sm"
@@ -331,29 +313,30 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
           </div>
         </header>
         <div className="flex-1 overflow-y-auto">
-          {(showingConnected ? connectedError : !!failed.length) &&
+          {!!failed.length &&
             <p role="alert" className="p-2 text-xs text-danger">{t("บางช่องทางโหลดไม่สำเร็จ", "Some channels could not be loaded.")}</p>}
           {sources === null && !registryError && <p role="status" className="p-3 text-sm text-fg-2">{t("กำลังโหลด…", "Loading…")}</p>}
           {sources?.length === 0 && <p className="p-3 text-sm text-fg-2">{t("เชื่อมช่องทางเพื่อเปิดกล่องข้อความ", "Connect a channel to open the inbox.")}</p>}
-          {showingConnected && !connectedPages && <p role="status" className="p-3 text-sm text-fg-2">
-            {t("กำลังตรวจเซสชัน…", "Checking connections…")}</p>}
-          {!!sources?.length && (showingConnected ? !!connectedPages?.size : pages.size + failed.length > 0) && visible.length === 0 &&
-            <p className="p-3 text-sm text-fg-2">{t("ไม่พบบทสนทนา", "No conversations found.")}</p>}
+          {!!sources?.length && pages.size + failed.length > 0 && visible.length === 0 &&
+            <p className="p-3 text-sm text-fg-2">{view === "active" && !normalized && !unreadOnly && !who
+              ? t("ไม่มีห้องที่ต้องดูแลตอนนี้ ห้องที่จบแล้วอยู่ในประวัติ", "No open rooms right now. Ended rooms are in History.")
+              : t("ไม่พบบทสนทนา", "No conversations found.")}</p>}
           <div className="divide-y divide-border">
             {visible.map(row => {
-              const title = row.title || t(`บทสนทนา #${row.id}`, `Conversation #${row.id}`);
+              const title = row.title || row.preview || t(`บทสนทนา #${row.id}`, `Conversation #${row.id}`);
+              const ended = row.mode === "OFFLINE";
               return <button key={row.key} type="button" aria-current={row.key === selected ? "true" : undefined}
                 onClick={() => { setSelected(row.key); setMobileChat(true); }}
-                className={`flex w-full items-center gap-2.5 px-3 py-2.5 text-start hover:bg-hover ${row.key === selected ? "bg-selected" : ""}`}>
+                className={`flex w-full items-center gap-2.5 px-3 py-2.5 text-start hover:bg-hover ${row.key === selected ? "bg-selected" : ""} ${ended && row.key !== selected ? "opacity-70" : ""}`}>
                 {row.line ? <LineChatAvatar path={row.path} group={row.sourceKind === "group"} />
                   : <span className="grid size-8 shrink-0 place-items-center rounded-full bg-selected text-brand"><Monitor size={17} aria-hidden /></span>}
                 <span className="min-w-0 flex-1">
                   <span className={`block truncate text-sm ${row.unreadCount ? "font-semibold" : "font-medium"}`} title={title}>{title}</span>
-                  <span className="flex min-w-0 items-center gap-1.5 text-xs text-fg-2">
-                    <ResponderBadge mode={row.mode} operator={row.operator} thai={thai} />
-                    <span className="min-w-0 truncate">{row.channel.name} · {row.line ? "LINE" : "Web Chat / Bubble"}</span>
+                  {row.preview && row.preview !== title && <span className="block truncate text-xs text-fg">{row.preview}</span>}
+                  <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-fg-2">
+                    {!ended && <ResponderBadge mode={row.mode} operator={row.operator} thai={thai} />}
+                    <span className="min-w-0 truncate">{row.channel.name} · {row.line ? "LINE" : "Web Chat"}</span>
                   </span>
-                  {!row.line && row.preview && <span className="block truncate text-xs">{row.preview}</span>}
                 </span>
                 <span className="grid shrink-0 justify-items-end gap-0.5 text-xs text-fg-2">
                   <time dateTime={row.at} title={new Date(row.at).toLocaleString(locale)}>

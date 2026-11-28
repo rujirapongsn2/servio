@@ -187,6 +187,16 @@ def test_channels_and_history_are_scoped_and_do_not_expose_keys_or_tool_outputs(
     assert [message["text"] for message in chat["messages"]] == ["Hello 10"]
 
 
+def test_web_rooms_are_named_by_the_customer_opening_message(workspace):
+    client, _, _, _ = workspace
+    with inbox.get_db() as db:
+        db.add(ConversationMessage(conversation_id=10, role="assistant", content="How can I help?", timestamp=datetime(2026, 11, 26)))
+        db.add(ConversationMessage(conversation_id=10, role="user", content="Second\n question", timestamp=datetime(2026, 11, 26, 1)))
+        db.commit()
+    item = client.get(QUEUE).json()["items"][0]
+    assert (item["title"], item["last_message"]) == ("Hello 10", "Second\n question")
+
+
 def test_connected_web_queue_uses_live_session_identity_and_leaves_history_intact(workspace):
     client, _, manager, helper = workspace
     manager.sessions["live-11"] = SessionInfo(

@@ -78,8 +78,13 @@ export function InboxAssistant({ id, open, onToggle, path, thai, messages, canIn
       open ? "xl:w-[clamp(16rem,24vw,22rem)]" : "xl:w-12"}`}>
       <div className={`flex items-center justify-between gap-2 px-3 py-2 ${open ? "" : "xl:flex-col xl:justify-start xl:gap-3 xl:px-1.5 xl:py-3"}`}>
         <h2 id={`${id}-heading`} className="m-0 flex min-w-0 items-center gap-2 font-semibold">
-          <Sparkles size={17} className="shrink-0 text-brand" aria-hidden />
-          <span className={open ? "" : "xl:sr-only"}>{t("ผู้ช่วย AI", "AI Assistant")}</span>
+          {open ? <><Sparkles size={17} className="shrink-0 text-brand" aria-hidden />{t("ผู้ช่วย AI", "AI Assistant")}</>
+            // Collapsed, the sparkle opens the panel too, so the rail never shows an icon that does nothing.
+            : <button type="button" onClick={onToggle} title={t("ผู้ช่วย AI: ช่วยร่างคำตอบ", "AI Assistant: drafts replies")}
+              className="flex items-center gap-2 rounded-md xl:p-1.5 xl:hover:bg-hover">
+              <Sparkles size={17} className="shrink-0 text-brand" aria-hidden />
+              <span className="xl:sr-only">{t("ผู้ช่วย AI", "AI Assistant")}</span>
+            </button>}
         </h2>
         <Button size="iconSmall" variant="ghost" aria-expanded={open} aria-controls={id} aria-label={toggleLabel}
           title={toggleLabel} onClick={onToggle} className={open ? "" : "xl:order-first"}>

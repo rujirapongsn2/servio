@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import case, func, select
+from sqlalchemy.orm import aliased
 
 from app.auth import get_current_user
 from app.channel_overview import FIELDS as MESSAGING_FIELDS
@@ -42,10 +43,11 @@ def live_chat(conversation: Conversation):
     return None
 
 
-def conversation_summary(conversation: Conversation, preview: str | None, time: datetime | None):
+def conversation_summary(conversation: Conversation, preview: str | None, time: datetime | None, opening: str | None = None):
     live = live_chat(conversation)
     return {
         "id": conversation.id,
+        "title": " ".join((opening or "").split())[:80] or None,
         "last_message": (preview or "")[:160],
         "last_at": (time or conversation.started_at).isoformat(),
         "mode": live.mode if live else "OFFLINE",
@@ -116,6 +118,11 @@ def conversations(
         (ConversationMessage.role == "assistant", func.replace(ConversationMessage.content, MARKER, "")),
         else_=ConversationMessage.content,
     )
+    opening_message = aliased(ConversationMessage)
+    # The customer's first message names the room better than its number.
+    opening = select(func.substr(opening_message.content, 1, 200)).where(
+        opening_message.conversation_id == Conversation.id, opening_message.role == "user",
+    ).order_by(opening_message.id).limit(1).correlate(Conversation).scalar_subquery()
     query = select(Conversation, func.substr(preview, 1, 160), ConversationMessage.timestamp).join(
         ConversationMessage, ConversationMessage.id == latest,
     ).where(*channel_filter(team_id, channel_id))
@@ -123,7 +130,7 @@ def conversations(
         query = query.where(ConversationMessage.id < before)
     with get_db() as db:
         check_channel(db, team_id, channel_id)
-        query = query.add_columns(ConversationMessage.id).order_by(ConversationMessage.id.desc())
+        query = query.add_columns(ConversationMessage.id, opening).order_by(ConversationMessage.id.desc())
         if active_only:
             active_sessions = [
                 session.session_id for session in session_manager.get_all_sessions(team_agent_id=team_id)
@@ -131,11 +138,11 @@ def conversations(
                 and session.session_id in session_manager.active_helpers
             ]
             rows = db.execute(query.where(Conversation.session_id.in_(active_sessions))) if active_sessions else []
-            return {"items": [conversation_summary(record, preview, timestamp)
-                              for record, preview, timestamp, _ in rows if live_chat(record)], "next_before": None}
+            return {"items": [conversation_summary(record, preview, timestamp, first)
+                              for record, preview, timestamp, _, first in rows if live_chat(record)], "next_before": None}
         rows = list(db.execute(query.limit(PAGE_SIZE + 1)))
         return {
-            "items": [conversation_summary(record, preview, timestamp) for record, preview, timestamp, _ in rows[:PAGE_SIZE]],
+            "items": [conversation_summary(record, preview, timestamp, first) for record, preview, timestamp, _, first in rows[:PAGE_SIZE]],
             "next_before": rows[PAGE_SIZE - 1][3] if len(rows) > PAGE_SIZE else None,
         }
 
