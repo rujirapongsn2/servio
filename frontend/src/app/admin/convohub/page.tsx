@@ -475,7 +475,16 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         className="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-hover" aria-expanded={picker === "sticker"}
         aria-label={th ? "สติกเกอร์" : "Stickers"} title={th ? "สติกเกอร์" : "Stickers"}><Sticker size={19} aria-hidden /></button>}
       <textarea ref={composer} aria-label={th ? "ข้อความตอบกลับ" : "Reply message"} rows={line ? 1 : 2} maxLength={2000} value={text}
-        onChange={event => setText(event.target.value)} disabled={busy} placeholder={line ? (th ? "พิมพ์ข้อความ" : "Type a message") : undefined}
+        onChange={event => setText(event.target.value)}
+        onKeyDown={event => {
+          // Phone keyboards keep Enter as a new line, like the LINE app; Shift+Enter and IME confirmation never send.
+          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229
+            || window.matchMedia("(pointer: coarse)").matches) return;
+          event.preventDefault();
+          event.currentTarget.form?.requestSubmit();
+        }}
+        title={th ? "Enter เพื่อส่ง · Shift+Enter ขึ้นบรรทัดใหม่" : "Enter to send · Shift+Enter for a new line"}
+        disabled={busy} placeholder={line ? (th ? "พิมพ์ข้อความ" : "Type a message") : undefined}
         className={line ? "max-h-36 min-h-9 min-w-0 flex-1 resize-none rounded-[20px] border border-border bg-white px-4 py-1.5 text-sm leading-relaxed text-slate-900 [field-sizing:content]"
           : "min-w-0 flex-1 resize-y rounded-lg border border-border bg-white px-3 py-2 text-sm text-slate-900"} />
       <button type="submit" disabled={busy || (!draftSticker && !text.trim())} aria-label={line ? (th ? "ส่ง" : "Send") : undefined}
