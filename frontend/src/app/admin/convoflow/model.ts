@@ -346,6 +346,54 @@ export function nodeOutputs(step: Step) {
   return outputs[step.kind];
 }
 
+const decisionKinds: StepKind[] = ["semantic", "choice", "condition", "summary"];
+
+export type ConnectionBlocker =
+  | { code: "self" | "manual_input" | "target_has_input" | "branch_used" | "action_input" | "artifacts_input"
+      | "summary_output" | "terminal" | "cycle" | "keyword_first" }
+  | { code: "order"; expected: StepKind[] };
+
+export function connectionBlocker(graph: Definition, sourceId: string, targetId: string, branch: string | null): ConnectionBlocker | null {
+  const source = graph.nodes.find(item => item.id === sourceId);
+  const target = graph.nodes.find(item => item.id === targetId);
+  if (!source || !target || source.id === target.id) return { code: "self" };
+  if (target.kind === "manual") return { code: "manual_input" };
+  if (source.kind === "action" || source.kind === "artifacts") return { code: "terminal" };
+  if (graph.edges.some(edge => edge.target === target.id)) return { code: "target_has_input" };
+  if (graph.edges.some(edge => edge.source === source.id && edge.branch === branch)) return { code: "branch_used" };
+  if (target.kind === "action") return source.kind === "summary" && branch === "success" ? null : { code: "action_input" };
+  if (target.kind === "artifacts") return source.kind === "summary" && branch === "artifacts" ? null : { code: "artifacts_input" };
+  if (source.kind === "summary") return { code: "summary_output" };
+  const branches = nodeOutputs(source);
+  if (branches) {
+    if (!nodeOutputs(target) || !branch || !branches.includes(branch)) return { code: "order", expected: decisionKinds };
+    const reachable = new Set([target.id]);
+    for (let i = 0; i < graph.nodes.length; i++) {
+      for (const edge of graph.edges) if (reachable.has(edge.source)) reachable.add(edge.target);
+    }
+    return reachable.has(source.id) ? { code: "cycle" } : null;
+  }
+  switch (source.kind) {
+    case "manual": return target.kind === "source" ? null : { code: "order", expected: ["source"] };
+    case "source": return target.kind === "window" ? null : { code: "order", expected: ["window"] };
+    case "window":
+      if (target.kind === "keyword") return null;
+      if (graph.nodes.some(node => node.kind === "keyword")) return { code: "keyword_first" };
+      return nodeOutputs(target) ? null : { code: "order", expected: ["keyword", ...decisionKinds] };
+    case "keyword": return nodeOutputs(target) ? null : { code: "order", expected: decisionKinds };
+  }
+  return { code: "order", expected: [] };
+}
+
+export const acceptedInputs: Record<StepKind, StepKind[]> = {
+  manual: [], source: ["manual"], window: ["source"], keyword: ["window"],
+  semantic: ["window", "keyword", "semantic", "choice", "condition"],
+  choice: ["window", "keyword", "semantic", "choice", "condition"],
+  condition: ["window", "keyword", "semantic", "choice", "condition"],
+  summary: ["window", "keyword", "semantic", "choice", "condition"],
+  action: ["summary"], artifacts: ["summary"],
+};
+
 export function nodeBranchName(step: Step, key: string, tr: Translate) {
   if (step.kind === "condition" && conditionMinimum(step) === null) return conditionOutcomeName(key, tr);
   return (step.kind === "choice" && step.decision?.options.find(option => option.key === key)?.label) || branchName(key, tr);

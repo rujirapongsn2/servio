@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import ts from "typescript";
+
+const source = readFileSync(new URL("../src/app/admin/convoflow/model.ts", import.meta.url), "utf8");
+const model = {};
+new Function("exports", "require", ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText)(
+  model, () => ({ isRow: value => typeof value === "object" && value !== null }),
+);
+const { connectionBlocker, nodeOutputs } = model;
+
+const step = (kind, id = kind, settings = {}) => ({ id, kind, x: 0, y: 0, ...settings });
+const edge = (source, target, branch = null) => ({ source, target, branch });
+const graph = (nodes, edges = []) => ({ version: 1, nodes, edges });
+const code = (flow, from, to, branch = null) => connectionBlocker(flow, from, to, branch)?.code ?? null;
+
+// The rule set as it stood before blockers carried reasons; blockers must reject exactly these connections.
+function previousCanConnect(graph, connection) {
+  const source = graph.nodes.find(item => item.id === connection.source);
+  const target = graph.nodes.find(item => item.id === connection.target);
+  if (!source || !target || source.id === target.id) return false;
+  if (graph.edges.some(edge => edge.target === target.id || (edge.source === source.id && edge.branch === connection.sourceHandle))) return false;
+  if (target.kind === "action") return source.kind === "summary" && connection.sourceHandle === "success";
+  if (target.kind === "artifacts") return source.kind === "summary" && connection.sourceHandle === "artifacts";
+  if (source.kind === "summary" || source.kind === "action" || source.kind === "artifacts") return false;
+  const branches = nodeOutputs(source);
+  if (branches) {
+    if (!nodeOutputs(target) || !connection.sourceHandle || !branches.includes(connection.sourceHandle)) return false;
+    const reachable = new Set([target.id]);
+    for (let i = 0; i < graph.nodes.length; i++) {
+      for (const edge of graph.edges) if (reachable.has(edge.source)) reachable.add(edge.target);
+    }
+    return !reachable.has(source.id);
+  }
+  switch (source.kind) {
+    case "manual": return target.kind === "source";
+    case "source": return target.kind === "window";
+    case "window": return target.kind === "keyword" || (!graph.nodes.some(node => node.kind === "keyword") && Boolean(nodeOutputs(target)));
+    case "keyword": return Boolean(nodeOutputs(target));
+  }
+  return false;
+}
+
+test("blockers accept exactly the connections the canvas accepted before", () => {
+  const kinds = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "summary", "action", "artifacts"];
+  let seed = 7;
+  const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  let checked = 0;
+  for (let round = 0; round < 300; round++) {
+    const nodes = kinds.filter(() => random() < 0.7).map(kind => step(kind, kind, { decision: null, conditions: null }));
+    nodes.push(step("condition", "condition-2", { conditions: null }));
+    const edges = [];
+    for (let i = 0; i < nodes.length; i++) {
+      if (random() < 0.4) {
+        const from = nodes[Math.floor(random() * nodes.length)];
+        const to = nodes[Math.floor(random() * nodes.length)];
+        const handles = nodeOutputs(from);
+        edges.push(edge(from.id, to.id, handles?.length ? handles[Math.floor(random() * handles.length)] : null));
+      }
+    }
+    const flow = graph(nodes, edges);
+    for (const from of nodes) for (const to of nodes) {
+      for (const branch of [null, ...(nodeOutputs(from) ?? [])]) {
+        assert.equal(connectionBlocker(flow, from.id, to.id, branch) === null, previousCanConnect(flow, { source: from.id, target: to.id, sourceHandle: branch }),
+          `${from.id}:${branch} -> ${to.id} in ${JSON.stringify(edges)}`);
+        checked++;
+      }
+    }
+  }
+  assert.ok(checked > 10000);
+});
+
+test("each rejected connection names the rule that blocks it", () => {
+  const flow = graph(
+    [step("manual"), step("source"), step("window"), step("keyword"), step("semantic"), step("condition"), step("summary"), step("action"), step("artifacts")],
+    [edge("manual", "source"), edge("semantic", "condition", "match")],
+  );
+  assert.equal(code(flow, "summary", "summary"), "self");
+  assert.equal(code(flow, "source", "manual"), "manual_input");
+  assert.equal(code(flow, "action", "semantic"), "terminal");
+  assert.equal(code(flow, "keyword", "condition"), "target_has_input");
+  assert.equal(code(flow, "semantic", "summary", "match"), "branch_used");
+  assert.equal(code(flow, "summary", "action", "artifacts"), "action_input");
+  assert.equal(code(flow, "keyword", "artifacts"), "artifacts_input");
+  assert.equal(code(flow, "summary", "semantic", "success"), "summary_output");
+  assert.equal(code(flow, "condition", "semantic", "true"), "cycle");
+  assert.equal(code(flow, "window", "semantic"), "keyword_first");
+  assert.deepEqual(connectionBlocker(flow, "source", "keyword", null), { code: "order", expected: ["window"] });
+  assert.equal(code(flow, "summary", "action", "success"), null);
+  assert.equal(code(flow, "summary", "artifacts", "artifacts"), null);
+});

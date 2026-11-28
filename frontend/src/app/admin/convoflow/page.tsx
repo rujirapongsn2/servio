@@ -3,13 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, CalendarDays, Check, ChevronDown, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Workflow as WorkflowIcon, X } from "lucide-react";
-import ReactFlow, { Background, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type NodeProps } from "reactflow";
+import ReactFlow, { Background, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type NodeProps, type OnConnectStartParams } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { artifactFormats, branchName, canAddStep, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type Definition, type RunNodeProgress, type Step, type StepKind, type Workflow, type WorkflowScope } from "./model";
+import { acceptedInputs, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type RunNodeProgress, type Step, type StepKind, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
@@ -53,13 +53,17 @@ const stepIcons = {
   choice: Split, condition: GitBranch, summary: FileOutput, action: Send, artifacts: Files,
 } satisfies Record<StepKind, typeof Play>;
 
-function FlowStep({ id, data, selected }: NodeProps<{ label: string; detail: string; issue?: string; step: Step; tr: Translate; status?: CanvasStatus }>) {
+type DropState = { ok: true } | { ok: false; reason: string };
+
+function FlowStep({ id, data, selected }: NodeProps<{ label: string; detail: string; issue?: string; step: Step; tr: Translate; status?: CanvasStatus; drop?: DropState }>) {
   const branches = nodeOutputs(data.step);
   const handleIds = branches?.join(",");
   const updateNodeInternals = useUpdateNodeInternals();
   useEffect(() => { updateNodeInternals(id); }, [id, handleIds, updateNodeInternals]);
   const Icon = stepIcons[data.step.kind];
-  return <div data-run-status={data.status} className={`w-44 rounded-xl border bg-surface p-2.5 shadow-sm ${data.status ? statusStyle[data.status] : "border-border"} ${selected ? "border-brand ring-2 ring-brand/25 bg-selected" : ""}`}>
+  const drop = data.drop;
+  return <div data-run-status={data.status} data-drop={drop ? (drop.ok ? "ok" : "blocked") : undefined} title={drop && !drop.ok ? drop.reason : undefined}
+    className={`w-44 rounded-xl border bg-surface p-2.5 shadow-sm transition-opacity ${data.status ? statusStyle[data.status] : "border-border"} ${selected ? "border-brand ring-2 ring-brand/25 bg-selected" : ""} ${drop?.ok ? "border-emerald-500! ring-2 ring-emerald-500/40" : ""} ${drop && !drop.ok ? "opacity-45" : ""}`}>
     {data.step.kind !== "manual" && <Handle type="target" position={Position.Left} />}
     <div className="flex items-center gap-2">
       <span className="grid size-7 shrink-0 place-items-center rounded-md bg-selected text-brand"><Icon size={15} aria-hidden /></span>
@@ -196,6 +200,37 @@ function issueCopy(issue: ReturnType<typeof workflowIssues>[number], tr: Transla
     case "condition_keyword": return tr("ระบุคำค้นของเงื่อนไข", "Enter a keyword for the condition.");
     case "condition_branch": return tr("เลือกกิ่งจากโหนดต้นทางในเส้นทางเดียวกัน", "Select a branch from an upstream node on this path.");
   }
+}
+
+function kindList(kinds: StepKind[], tr: Translate) {
+  const names = kinds.map(kind => stepName(kind, tr));
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} ${tr("หรือ", "or")} ${names.at(-1)}`;
+}
+
+function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, target: Step | undefined, branch: string | null, tr: Translate) {
+  const from = source ? stepTitle(source, tr) : "";
+  const to = target ? stepTitle(target, tr) : "";
+  switch (blocker.code) {
+    case "self": return tr("เชื่อม node กับตัวเองไม่ได้", "A node cannot connect to itself.");
+    case "manual_input": return tr("รันด้วยตนเองเป็นจุดเริ่มของ flow จึงรับเส้นเข้าไม่ได้", "Manual trigger starts the flow, so it has no input.");
+    case "terminal": return tr(`${from} เป็นปลายทางของ flow จึงส่งต่อไม่ได้`, `${from} ends the flow, so it has no output.`);
+    case "target_has_input": return tr(`${to} มีเส้นรับเข้าอยู่แล้ว แต่ละ node รับเข้าได้ทางเดียว ลบเส้นเดิมก่อน`, `${to} already has an input. Each node takes one input, so remove the existing line first.`);
+    case "branch_used": {
+      const name = source && branch ? ` "${nodeBranchName(source, branch, tr)}"` : "";
+      return tr(`ทางออก${name}ของ ${from} ต่อไปที่อื่นอยู่แล้ว ลบเส้นเดิมก่อน`, `The${name} output of ${from} is already connected. Remove that line first.`);
+    }
+    case "action_input": return tr(`Action รับได้จากทางออก "${branchName("success", tr)}" ของ LLM Summary เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of LLM Summary.`);
+    case "artifacts_input": return tr(`Artifacts รับได้จากทางออก "${branchName("artifacts", tr)}" ของ LLM Summary เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of LLM Summary.`);
+    case "summary_output": return tr("LLM Summary ส่งต่อได้เฉพาะ Action และ Artifacts", "LLM Summary only connects to Action and Artifacts.");
+    case "cycle": return tr("เส้นนี้จะทำให้ flow วนกลับมาที่เดิม", "This line would make the flow loop back on itself.");
+    case "keyword_first": return tr("flow นี้มีคำค้นอยู่ ช่วงเวลาจึงต้องต่อกับคำค้นก่อน", "This flow has a Keyword node, so Time range must connect to it first.");
+    case "order": return tr(`${from} ต่อได้เฉพาะ ${kindList(blocker.expected, tr)}`, `${from} can only connect to ${kindList(blocker.expected, tr)}.`);
+  }
+}
+
+function acceptedOutputs(source: Step, branch: string | null): StepKind[] {
+  if (source.kind === "summary") return branch === "artifacts" ? ["artifacts"] : branch === "success" ? ["action"] : ["action", "artifacts"];
+  return (Object.keys(acceptedInputs) as StepKind[]).filter(kind => kind !== "action" && kind !== "artifacts" && acceptedInputs[kind].includes(source.kind));
 }
 
 const nodeGroups: StepKind[][] = [
@@ -405,6 +440,13 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [drag, setDrag] = useState<OnConnectStartParams | null>(null);
+  const [connectHint, setConnectHint] = useState("");
+  useEffect(() => {
+    if (!connectHint) return;
+    const timer = setTimeout(() => setConnectHint(""), 6000);
+    return () => clearTimeout(timer);
+  }, [connectHint]);
   const [error, setError] = useState("");
   const step = definition.nodes.find(node => node.id === selected);
   const dirty = !saved || name !== saved.name || JSON.stringify(definition) !== JSON.stringify(saved.definition);
@@ -512,36 +554,46 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   }
 
   function canConnect(connection: Pick<Connection, "source" | "target" | "sourceHandle">, graph: Definition = definition) {
-    const source = graph.nodes.find(item => item.id === connection.source);
-    const target = graph.nodes.find(item => item.id === connection.target);
-    if (!source || !target || source.id === target.id) return false;
-    if (graph.edges.some(edge => edge.target === target.id || (edge.source === source.id && edge.branch === connection.sourceHandle))) return false;
-    if (target.kind === "action") return source.kind === "summary" && connection.sourceHandle === "success";
-    if (target.kind === "artifacts") return source.kind === "summary" && connection.sourceHandle === "artifacts";
-    if (source.kind === "summary" || source.kind === "action" || source.kind === "artifacts") return false;
-    const branches = nodeOutputs(source);
-    if (branches) {
-      if (!nodeOutputs(target) || !connection.sourceHandle || !branches.includes(connection.sourceHandle)) return false;
-      const reachable = new Set([target.id]);
-      for (let i = 0; i < graph.nodes.length; i++) {
-        for (const edge of graph.edges) if (reachable.has(edge.source)) reachable.add(edge.target);
-      }
-      return !reachable.has(source.id);
-    }
-    switch (source.kind) {
-      case "manual": return target.kind === "source";
-      case "source": return target.kind === "window";
-      case "window": return target.kind === "keyword" || (!graph.nodes.some(node => node.kind === "keyword") && Boolean(nodeOutputs(target)));
-      case "keyword": return Boolean(nodeOutputs(target));
-    }
-    return false;
+    return !connection.source || !connection.target ? false
+      : !connectionBlocker(graph, connection.source, connection.target, connection.sourceHandle ?? null);
   }
 
   function connect({ source, target, sourceHandle }: Pick<Connection, "source" | "target" | "sourceHandle">) {
-    if (!source || !target || !canConnect({ source, target, sourceHandle })) return;
-    setDefinition(previous => ({
-      ...previous, edges: [...previous.edges, { source, target, branch: sourceHandle }],
-    }));
+    if (!source || !target) return;
+    setDefinition(previous => connectionBlocker(previous, source, target, sourceHandle ?? null) ? previous
+      : { ...previous, edges: [...previous.edges, { source, target, branch: sourceHandle ?? null }] });
+  }
+
+  function dropOn(drag: OnConnectStartParams, nodeId: string): { connection: Connection; blocker: ConnectionBlocker | null } {
+    const fromSource = drag.handleType !== "target";
+    const other = definition.nodes.find(node => node.id === nodeId);
+    const handles = fromSource ? [drag.handleId] : other && nodeOutputs(other)?.length ? nodeOutputs(other)! : [null];
+    const attempts = handles.map(handle => {
+      const connection = fromSource
+        ? { source: drag.nodeId, target: nodeId, sourceHandle: handle, targetHandle: null }
+        : { source: nodeId, target: drag.nodeId, sourceHandle: handle, targetHandle: null };
+      return { connection, blocker: connectionBlocker(definition, connection.source ?? "", connection.target ?? "", handle) };
+    });
+    const open = attempts.find(attempt => !attempt.blocker);
+    return open ?? attempts[0];
+  }
+
+  function finishDrag(event: MouseEvent | TouchEvent) {
+    const started = drag;
+    setDrag(null);
+    if (!started?.nodeId) return;
+    const point = "changedTouches" in event ? event.changedTouches[0] : event;
+    const nodeId = point && document.elementFromPoint(point.clientX, point.clientY)?.closest(".react-flow__node")?.getAttribute("data-id");
+    if (!nodeId || nodeId === started.nodeId) return;
+    const result = dropOn(started, nodeId);
+    if (result.blocker) {
+      const source = definition.nodes.find(node => node.id === result.connection.source);
+      const target = definition.nodes.find(node => node.id === result.connection.target);
+      setConnectHint(blockerCopy(result.blocker, source, target, result.connection.sourceHandle, tr));
+    } else {
+      connect(result.connection);
+      setConnectHint("");
+    }
   }
 
   function withoutBranch(graph: Definition, source: string, branch: string | null): Definition {
@@ -636,11 +688,16 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const nodes = definition.nodes.map(item => {
     const issue = issues.find(candidate => candidate.nodeId === item.id);
     const minimum = item.kind === "condition" ? conditionMinimum(item) : null;
+    const dropResult = drag?.nodeId && drag.nodeId !== item.id ? dropOn(drag, item.id) : null;
+    const drop: DropState | undefined = !dropResult ? undefined : dropResult.blocker ? {
+      ok: false, reason: blockerCopy(dropResult.blocker, definition.nodes.find(node => node.id === dropResult.connection.source),
+        definition.nodes.find(node => node.id === dropResult.connection.target), dropResult.connection.sourceHandle, tr),
+    } : { ok: true };
     return {
       id: item.id, type: "step", position: { x: item.x, y: item.y }, selected: selected === item.id,
       ...nodeDimensions[item.id],
       data: {
-        step: item, tr, label: stepTitle(item, tr), issue: issue && issueCopy(issue, tr),
+        step: item, tr, label: stepTitle(item, tr), issue: issue && issueCopy(issue, tr), drop,
         status: visibleExecution?.nodes.get(item.id)?.status ?? (visibleExecution ? "pending" : undefined),
         detail: item.kind === "window" ? tr(`ย้อนหลัง ${item.days} วัน`, `Last ${item.days} ${item.days === 1 ? "day" : "days"}`)
           : item.kind === "source" ? channels.find(channel => channel.id === item.channel_id)?.name ?? ""
@@ -661,6 +718,31 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
       canConnect({ source: node.id, target: step.id, sourceHandle: handle }) ? [{ node, handle }] : [],
     );
   }) : [];
+  const noInputReason = step && !incoming && step.kind !== "manual" && !suggestedFrom.length ? (() => {
+    const candidates = definition.nodes.filter(node => acceptedInputs[step.kind].includes(node.kind));
+    if (!candidates.length) return tr(`ยังไม่มี node ที่เชื่อมเข้ามาได้ เพิ่ม ${kindList(acceptedInputs[step.kind], tr)} ก่อน`,
+      `Nothing can connect here yet. Add ${kindList(acceptedInputs[step.kind], tr)} first.`);
+    for (const node of candidates) {
+      for (const handle of nodeOutputs(node)?.length ? nodeOutputs(node)! : [null]) {
+        const blocker = connectionBlocker(definition, node.id, step.id, handle);
+        if (blocker) return blockerCopy(blocker, node, step, handle, tr);
+      }
+    }
+    return "";
+  })() : "";
+  const connectionGuide = step && [
+    step.kind === "manual" ? tr("จุดเริ่มของ flow", "Starts the flow") : tr(`รับจาก ${kindList(acceptedInputs[step.kind], tr)}`, `Input from ${kindList(acceptedInputs[step.kind], tr)}`),
+    step.kind === "action" || step.kind === "artifacts" ? tr("ปลายทางของ flow", "Ends the flow") : tr(`ส่งต่อไป ${kindList(acceptedOutputs(step, null), tr)}`, `Output to ${kindList(acceptedOutputs(step, null), tr)}`),
+  ].join(" · ");
+  const dragSource = drag?.nodeId ? definition.nodes.find(node => node.id === drag.nodeId) : undefined;
+  const dragOpen = nodes.some(node => node.data.drop?.ok);
+  const canvasHint = dragSource ? (dragOpen ? tr("วางบน node ที่มีกรอบสีเขียว", "Drop on a node with a green border.")
+    : drag?.handleType === "target"
+      ? tr(`ยังไม่มี node ที่ต่อเข้า ${stepTitle(dragSource, tr)} ได้ ต้องมาจาก ${kindList(acceptedInputs[dragSource.kind], tr)}`,
+        `Nothing can connect into ${stepTitle(dragSource, tr)}. It needs ${kindList(acceptedInputs[dragSource.kind], tr)}.`)
+      : tr(`ยังไม่มี node ที่ต่อจาก ${stepTitle(dragSource, tr)} ได้ ต้องเป็น ${kindList(acceptedOutputs(dragSource, drag?.handleId ?? null), tr)}`,
+        `Nothing can connect from ${stepTitle(dragSource, tr)}. It needs ${kindList(acceptedOutputs(dragSource, drag?.handleId ?? null), tr)}.`))
+    : connectHint;
   const selectedIssue = issues.find(issue => issue.nodeId === selected);
   const oldRun = lastRun && (dirty || lastRun.revision !== saved?.revision);
   const shownMessages = lastRun?.messages.filter(message => !branchFilter || branchFilter.ids.includes(message.id));
@@ -794,6 +876,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
             nodeTypes={nodeTypes} fitView minZoom={0.25} fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
             autoPanOnNodeDrag={false} selectNodesOnDrag={false}
             nodesDraggable={!busy} nodesConnectable={!busy} isValidConnection={canConnect}
+            onConnectStart={(_, params) => { setDrag(params); setConnectHint(""); }}
+            onConnectEnd={finishDrag}
             onNodeClick={(_, node) => selectNode(node.id)}
             onPaneClick={() => selectNode(null)}
             onNodesChange={changes => {
@@ -825,6 +909,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               ariaLabel={tr("แผนที่กราฟ", "Workflow minimap")} />}
 
           </ReactFlow>
+          <p role="status" aria-live="polite" className={canvasHint ? `pointer-events-none absolute left-1/2 top-2 z-10 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-lg border px-3 py-1.5 text-sm shadow-sm ${dragSource && dragOpen ? "border-emerald-500/50 bg-surface text-fg" : "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"}` : "sr-only"}>
+            {canvasHint}
+          </p>
         </div>
       </div>
       {step && <aside aria-labelledby="convoflow-node-settings"
@@ -841,10 +928,12 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
         {previous && <span className="rounded-md bg-muted px-2.5 py-2 text-xs text-fg-2">
           {tr("รับจาก", "Input from")} <strong className="font-medium text-fg">{stepTitle(previous, tr)}</strong>{incoming?.branch ? ` · ${nodeBranchName(previous, incoming.branch, tr)}` : ""}
         </span>}
-        {step && suggestedFrom.length === 1 && <Button variant="outline" size="sm" className="h-auto min-h-7 whitespace-normal py-1" onClick={() => connect({
-          source: suggestedFrom[0].node.id, target: step.id, sourceHandle: suggestedFrom[0].handle,
-        })}>{tr(`เชื่อมจาก ${stepTitle(suggestedFrom[0].node, tr)}`, `Connect from ${stepTitle(suggestedFrom[0].node, tr)}`)}
-          {suggestedFrom[0].handle && ` · ${nodeBranchName(suggestedFrom[0].node, suggestedFrom[0].handle, tr)}`}</Button>}
+        {connectionGuide && <p className="text-xs text-fg-2">{connectionGuide}</p>}
+        {suggestedFrom.slice(0, 4).map(({ node, handle }) => <Button key={`${node.id}:${handle}`} variant="outline" size="sm" className="h-auto min-h-7 whitespace-normal py-1" onClick={() => step && connect({
+          source: node.id, target: step.id, sourceHandle: handle,
+        })}>{tr(`เชื่อมจาก ${stepTitle(node, tr)}`, `Connect from ${stepTitle(node, tr)}`)}
+          {handle && ` · ${nodeBranchName(node, handle, tr)}`}</Button>)}
+        {noInputReason && <p className="text-xs text-amber-800 dark:text-amber-300">{noInputReason}</p>}
         {step?.kind === "source" && <SourceSettings key={step.channel_id ?? "none"} step={step} update={update} channels={channels} tr={tr} scope={scope} />}
         {step?.kind === "window" && <label className="grid gap-1">{tr("ย้อนหลัง", "Lookback")}
           <select className={control} value={step.days} onChange={event => update({ ...step, days: event.target.value === "7" ? 7 : 1 })}>
