@@ -86,7 +86,8 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   useEffect(() => {
     const controller = new AbortController();
     const options = { signal: controller.signal };
-    const teamSources = localStorage.getItem("isOperatorOnly") === "1" && localStorage.getItem("isWorkspaceOnly") !== "1"
+    // Team Web Chat sources that were never registered as channels are still operated through their team.
+    const teamSources = localStorage.getItem("isWorkspaceOnly") !== "1"
       ? workflowRequest("/convohub/registry/team-sources", options).then(parseWebSources) : Promise.resolve([]);
     Promise.allSettled([workflowRequest("/convohub/registry", options).then(parseRegistryChannels), teamSources]).then(([registry, web]) => {
       if (controller.signal.aborted) return;
