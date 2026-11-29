@@ -1,6 +1,6 @@
 """ConvoHub channel registry. Team Agent links point to existing inboxes."""
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -178,17 +178,19 @@ def source_info(db, source_id: int | None):
     )).one_or_none()
 
 
-def info(channel, source, manage, *, line_enabled=False, workspace_id=None, can_delete=None):
-    status = "draft"
+def info(channel, source, manage, *, line_enabled=False, webhook_at=None, workspace_id=None, can_delete=None):
+    status, reason = "draft", None
     if channel.kind == "team_agent":
-        active = bool(source and source.is_active and source.team_status == "active" and
-                      (source.expires_at is None or source.expires_at > datetime.utcnow()))
-        status = "linked" if active else "unavailable"
+        reason = ("source_missing" if source is None else "team_inactive" if source.team_status != "active"
+                  else "source_inactive" if not source.is_active
+                  else "source_expired" if source.expires_at is not None and source.expires_at <= datetime.utcnow() else None)
+        status = "unavailable" if reason else "linked"
     elif line_enabled:
         status = "linked"
     return {
         "id": channel.id, "type": channel.kind, "name": channel.name,
-        "external_id": channel.external_id, "status": status, "can_manage": manage,
+        "external_id": channel.external_id, "status": status, "unavailable_reason": reason, "can_manage": manage,
+        "last_webhook_at": webhook_at.replace(tzinfo=timezone.utc).isoformat() if status == "linked" and webhook_at else None,
         "workspace_id": workspace_id, "can_delete": manage if can_delete is None else can_delete,
         "source": {"id": source.id, "name": source.name, "team_id": source.team_id,
                    "team_name": source.team_name} if source else None,
@@ -216,7 +218,7 @@ def manage_channel(db, channel_id: int, username: str, *, owner_only=False):
 def list_channels(username: str = Depends(get_current_user)):
     with get_db() as db:
         actor = principal(db, username)
-        query = select(HubChannel, HubLineAccount.enabled).outerjoin(HubLineAccount).where(
+        query = select(HubChannel, HubLineAccount.enabled, HubLineAccount.last_webhook_at).outerjoin(HubLineAccount).where(
             HubChannel.deleted_at.is_(None), HubChannel.id.not_in(select(WorkspaceWebSource.channel_id)),
         )
         operator_only = workspace_only_request.get()
@@ -230,7 +232,7 @@ def list_channels(username: str = Depends(get_current_user)):
                 allowed = allowed | (HubChannel.owner_id == actor.id) | HubChannel.id.in_(grants)
             query = query.where(allowed)
         result = []
-        for row, line_enabled in db.execute(query.order_by(HubChannel.name, HubChannel.id)):
+        for row, line_enabled, webhook_at in db.execute(query.order_by(HubChannel.name, HubChannel.id)):
             role = channel_role(db, row, actor, operator_only=operator_only)
             if not role:
                 continue
@@ -242,7 +244,7 @@ def list_channels(username: str = Depends(get_current_user)):
             ):
                 continue
             link = db.get(WorkspaceChannel, row.id)
-            result.append(info(row, source, manage, line_enabled=line_enabled,
+            result.append(info(row, source, manage, line_enabled=line_enabled, webhook_at=webhook_at,
                                workspace_id=link.workspace_id if link else None, can_delete=role == "owner"))
         return result
 
@@ -292,7 +294,8 @@ def rename_channel(channel_id: int, action: ChannelName, username: str = Depends
         row, source = manage_channel(db, channel_id, username)
         row.name = action.name
         account = db.get(HubLineAccount, channel_id) if row.kind == "line" else None
-        return info(row, source, True, line_enabled=bool(account and account.enabled))
+        return info(row, source, True, line_enabled=bool(account and account.enabled),
+                    webhook_at=account.last_webhook_at if account else None)
 
 
 @router.delete("/{channel_id}", status_code=204)

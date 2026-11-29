@@ -134,7 +134,8 @@ def test_registry_line_webhook_and_operator_push_destinations(fixture):
     assert SECRET not in enabled.text and TOKEN not in enabled.text
     path = enabled.json()["webhook_path"]
     assert enabled.json()["last_webhook_at"] is None
-    assert api.get(REGISTRY).json()[0]["status"] == "linked"
+    listed, = api.get(REGISTRY).json()
+    assert (listed["status"], listed["last_webhook_at"]) == ("linked", None)
     with get_db() as db:
         account = db.get(registry.HubLineAccount, channel_id)
         assert SECRET not in account.credentials and TOKEN not in account.credentials
@@ -142,6 +143,7 @@ def test_registry_line_webhook_and_operator_push_destinations(fixture):
     assert webhook(api, path, bot=CUSTOMER).status_code == 403
     assert webhook(api, path).status_code == 200
     assert api.get(settings).json()["last_webhook_at"] is not None
+    assert api.get(REGISTRY).json()[0]["last_webhook_at"] == api.get(settings).json()["last_webhook_at"]
     direct = event(1, "Direct message")
     group = event(2, "Open project chat", source={"type": "group", "groupId": GROUP, "userId": CUSTOMER})
     group_second_person = event(3, "Another group member", source={"type": "group", "groupId": GROUP})

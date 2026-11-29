@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/Button";
 import { ProductCarousel } from "@/components/ProductCarousel";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { useTeam } from "@/lib/team-context";
-import { ChannelRegistry } from "./ChannelRegistry";
+import { ChannelRegistry, parseRegistryChannels, type RegistryChannel } from "./ChannelRegistry";
 import { workflowRequest } from "@/lib/team-workflow";
 import { isRow, parseChannels, parseConversation, parseQueue } from "@/lib/convohub-inbox";
 import { findServioSticker, SERVIO_STICKERS, ServioSticker } from "@/components/messages/ServioSticker";
@@ -21,6 +21,23 @@ import { UnifiedInbox } from "./UnifiedInbox";
 import { useLiveInbox } from "./live-inbox";
 
 type Channel = ReturnType<typeof parseChannels>[number];
+type View = "inbox" | "registry" | "legacy";
+const viewParam: Record<View, string | null> = { inbox: null, registry: "channels", legacy: "legacy" };
+// View and open channel live in the URL so Back, reload and shared links land where the user was.
+function readLocation() {
+  const params = new URLSearchParams(window.location.search);
+  const name = params.get("view");
+  const view: View = name === "channels" || params.get("channels") === "1" ? "registry" : name === "legacy" ? "legacy" : "inbox";
+  const channel = Number(params.get("channel"));
+  return { view, channel: Number.isSafeInteger(channel) && channel > 0 ? channel : null };
+}
+function writeLocation(view: View, channel: number | null) {
+  const params = new URLSearchParams();
+  if (viewParam[view]) params.set("view", viewParam[view]);
+  if (channel) params.set("channel", String(channel));
+  const query = params.toString();
+  window.history.pushState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+}
 type Queue = ReturnType<typeof parseQueue>;
 type Conversation = ReturnType<typeof parseConversation>;
 type ChatTarget = { threadId: number; messageId?: number };
@@ -666,7 +683,7 @@ export default function ConvoHubPage() {
   const { locale } = useAdminLocale();
   const { teams, loading, selectedTeamId, setSelectedTeamId } = useTeam();
   const linkHandled = useRef(false);
-  const [view, setView] = useState<"inbox" | "registry" | "legacy">("inbox");
+  const [view, setView] = useState<View>("inbox");
   const [assistantOpen, setAssistantOpen] = useState(false);
   useEffect(() => {
     let saved: string | null = null;
@@ -683,11 +700,43 @@ export default function ConvoHubPage() {
   const [lineLinkFailed, setLineLinkFailed] = useState(false);
   const [linked, setLinked] = useState<{ id: number; teamId: number; name: string; target?: ChatTarget } | null>(null);
   const [roomLinkFailed, setRoomLinkFailed] = useState(false);
+  const [openFailed, setOpenFailed] = useState(false);
+  const openChannel = useCallback((channel: Pick<RegistryChannel, "id" | "name" | "type" | "source">, library = false) => {
+    setOpenFailed(false);
+    setLineTarget(undefined);
+    setOpenLineLibrary(library);
+    if (channel.type === "line") { setLinked(null); setLinkedLine({ id: channel.id, name: channel.name }); }
+    else if (channel.source) { setLinkedLine(null); setLinked({ id: channel.source.id, teamId: channel.source.teamId, name: channel.name }); }
+  }, []);
+  const restore = useCallback((id: number) => {
+    void workflowRequest("/convohub/registry").then(value => {
+      const channel = parseRegistryChannels(value).find(row => row.id === id && row.status === "linked");
+      if (!channel) throw new Error("Channel unavailable");
+      openChannel(channel);
+    }).catch(() => setOpenFailed(true));
+  }, [openChannel]);
+  const closeChannel = () => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); };
+  const go = (next: View, channel?: Pick<RegistryChannel, "id" | "name" | "type" | "source">, library = false) => {
+    setView(next);
+    if (channel) openChannel(channel, library); else { closeChannel(); setOpenFailed(false); }
+    writeLocation(next, channel?.id ?? null);
+  };
+  useEffect(() => {
+    const onPop = () => {
+      const { view: next, channel } = readLocation();
+      setView(next);
+      if (channel) restore(channel); else { closeChannel(); setOpenFailed(false); }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [restore]);
   useEffect(() => {
     if (loading || linkHandled.current) return;
     linkHandled.current = true;
     const params = new URLSearchParams(window.location.search);
-    if (params.get("channels") === "1") setView("registry");
+    const located = readLocation();
+    setView(located.view);
+    if (located.channel) restore(located.channel);
     const channelId = Number(params.get("line_channel_id"));
     const threadId = Number(params.get("thread_id"));
     const messageId = Number(params.get("message_id"));
@@ -720,19 +769,22 @@ export default function ConvoHubPage() {
       setSelectedTeamId(team);
       setView("legacy");
     }
-  }, [loading, teams, setSelectedTeamId]);
+  }, [loading, teams, setSelectedTeamId, restore]);
   const th = locale === "th";
   const fullHeight = view === "inbox" && !linked && !linkedLine;
   return <main className={`flex min-w-0 flex-col gap-2 ${fullHeight ? "h-[calc(100dvh-4.25rem)] sm:h-[calc(100dvh-4.75rem)] lg:h-[calc(100dvh-2rem)]" : ""}`}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h1 className="text-xl font-semibold">ConvoHub</h1>
       <div className="flex flex-wrap items-center gap-2">
-        {(view !== "inbox" || linked || linkedLine) && <Button size="sm" variant="outline" onClick={() => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); setView("inbox"); }}>
-          {th ? "กล่องข้อความรวม" : "Unified inbox"}</Button>}
-        {(view !== "registry" || linked || linkedLine) && <Button size="sm" variant="outline" onClick={() => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); setView("registry"); }}>
-          {th ? "จัดการช่องทาง" : "Manage channels"}</Button>}
-        {view !== "legacy" && !linked && !linkedLine && teams.length > 0 && <Button size="sm" variant="ghost" className="text-fg-2" onClick={() => setView("legacy")}
-          title={th ? "หน้าเดิมแบบแยกตามทีม จะเลิกใช้เมื่อย้ายครบ" : "The older per-team inbox, to be retired"}>{th ? "กล่องข้อความทีมเดิม" : "Existing team inbox"}</Button>}
+        <nav aria-label={th ? "มุมมอง ConvoHub" : "ConvoHub views"} className="inline-flex rounded-lg border border-hairline bg-surface p-0.5">
+          {([["inbox", th ? "กล่องข้อความรวม" : "Unified inbox"], ["registry", th ? "ช่องทาง" : "Channels"],
+            ["legacy", th ? "กล่องข้อความทีมเดิม" : "Existing team inbox"]] satisfies [View, string][])
+            .filter(([id]) => id !== "legacy" || teams.length > 0).map(([id, text]) =>
+            <button key={id} type="button" aria-current={view === id ? "page" : undefined} onClick={() => go(id)}
+              title={id === "legacy" ? (th ? "หน้าเดิมแบบแยกตามทีม จะเลิกใช้เมื่อย้ายครบ" : "The older per-team inbox, to be retired") : undefined}
+              className={`rounded-md px-3 py-1.5 text-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand ${view === id
+                ? "bg-muted font-semibold text-fg" : "text-fg-2 hover:text-fg"}`}>{text}</button>)}
+        </nav>
       {view === "legacy" && teams.length > 0 && <label className="flex items-center gap-2 text-sm">
         {th ? "ทีม" : "Team"}
         <select value={selectedTeamId ?? ""} onChange={event => setSelectedTeamId(Number(event.target.value))}
@@ -742,6 +794,14 @@ export default function ConvoHubPage() {
       </label>}
       </div>
     </div>
+    {(linked || linkedLine) && <nav aria-label={th ? "ตำแหน่ง" : "Breadcrumb"} className="flex min-w-0 items-center gap-1.5 text-sm">
+      <button type="button" className="inline-flex items-center gap-1 text-fg-2 hover:text-fg" onClick={() => go(view)}>
+        <ArrowLeft className="size-4" aria-hidden />{view === "registry" ? (th ? "ช่องทาง" : "Channels") : (th ? "กล่องข้อความรวม" : "Unified inbox")}</button>
+      <span aria-hidden className="text-fg-2">/</span>
+      <span aria-current="page" className="min-w-0 truncate font-medium">{linked?.name ?? linkedLine?.name}</span>
+    </nav>}
+    {openFailed && <p role="alert" className="rounded-xl border border-hairline bg-surface p-4 text-sm text-danger">
+      {th ? "เปิดช่องทางนี้ไม่ได้ ช่องทางอาจถูกลบ ยังไม่พร้อม หรือคุณไม่มีสิทธิ์" : "This channel cannot be opened. It may be removed, not ready, or outside your access."}</p>}
     {lineLinkFailed && <p role="alert">{th ? "เปิดช่องทางของข้อความต้นทางไม่ได้" : "The source message channel is unavailable."}</p>}
     {roomLinkFailed && <p role="alert" className="rounded-xl border border-hairline bg-surface p-4 text-sm text-danger">
       {th ? "เปิดห้องสนทนานี้ด้วยสิทธิ์ปัจจุบันไม่ได้ ห้องอาจถูกย้าย ลบ หรือคุณไม่มีสิทธิ์ดูแลช่องทางนี้"
@@ -749,8 +809,8 @@ export default function ConvoHubPage() {
     </p>}
     {linked ? <InboxWorkspace key={`linked:${linked.teamId}:${linked.id}`} teamId={linked.teamId} sourceId={linked.id} target={linked.target} />
       : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} initialTarget={lineTarget} startWithAttachments={openLineLibrary} />
-      : view === "registry" ? <ChannelRegistry onOpen={setLinked} onOpenLine={channel => { setOpenLineLibrary(false); setLinkedLine(channel); }} />
-      : view === "inbox" ? <UnifiedInbox thai={th} locale={locale} openAttachments={channel => { setOpenLineLibrary(true); setLinkedLine(channel); }}
+      : view === "registry" ? <ChannelRegistry onOpen={channel => go("registry", channel)} />
+      : view === "inbox" ? <UnifiedInbox thai={th} locale={locale} openAttachments={channel => go("inbox", { ...channel, type: "line", source: null }, true)}
         renderChat={(row, revision, onBack, onRead) => <Chat key={row.key} path={row.path} id={row.id}
           revision={revision} line={row.line} standalone={row.line} mobileChat onBack={onBack}
           onRead={onRead} platform={row.line ? "LINE" : "Web Chat / Bubble"}

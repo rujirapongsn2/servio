@@ -107,3 +107,20 @@ def test_delete_team_link_releases_source_without_deleting_native_channel(client
     assert api.get(PATH).json() == []
     assert api.delete(path).status_code == 404
     assert api.post(PATH, json=body).status_code == 201
+
+
+def test_list_explains_why_a_team_link_is_unavailable(client):
+    from datetime import datetime, timedelta
+    api, _, _ = client
+    api.post(PATH, json={"type": "team_agent", "name": "Store inbox", "source_id": 7})
+    listed = lambda: [(row["status"], row["unavailable_reason"]) for row in api.get(PATH).json()]
+    assert listed() == [("linked", None)]
+    changes = [
+        (lambda key, team: setattr(key, "expires_at", datetime.utcnow() - timedelta(days=1)), "source_expired"),
+        (lambda key, team: setattr(key, "is_active", False), "source_inactive"),
+        (lambda key, team: setattr(team, "status", "inactive"), "team_inactive"),
+    ]
+    for change, reason in changes:
+        with registry.get_db() as db:
+            change(db.get(ApiKey, 7), db.get(TeamAgent, 7))
+        assert listed() == [("unavailable", reason)]

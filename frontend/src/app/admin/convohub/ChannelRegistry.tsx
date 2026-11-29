@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -14,6 +14,9 @@ const path = "/convohub/registry";
 const input = "mt-1 block w-full rounded-lg border border-control bg-surface px-3 py-2 text-sm text-fg";
 const kinds = { team_agent: "Team Agent", line: "LINE", facebook: "Facebook Messenger" };
 type Kind = keyof typeof kinds;
+const reasons = ["source_missing", "source_inactive", "source_expired", "team_inactive"] as const;
+type Reason = typeof reasons[number];
+const isReason = (value: unknown): value is Reason => reasons.some(reason => reason === value);
 
 function parseSource(value: unknown) {
   if (!isRow(value) || typeof value.id !== "number" || typeof value.team_id !== "number"
@@ -30,6 +33,8 @@ export function parseRegistryChannels(value: unknown) {
       || !(row.external_id === null || typeof row.external_id === "string")) throw new Error("Invalid channel");
     const type: Kind = row.type;
     return { id: row.id, name: row.name, type, status: row.status, manage: row.can_manage, externalId: row.external_id,
+      webhookAt: typeof row.last_webhook_at === "string" ? row.last_webhook_at : null,
+      reason: isReason(row.unavailable_reason) ? row.unavailable_reason : null,
       workspaceId: typeof row.workspace_id === "number" ? row.workspace_id : null,
       canDelete: typeof row.can_delete === "boolean" ? row.can_delete : row.can_manage,
       source: row.source === null ? null : parseSource(row.source) };
@@ -37,18 +42,52 @@ export function parseRegistryChannels(value: unknown) {
 }
 
 type Source = ReturnType<typeof parseSource>;
-type Channel = ReturnType<typeof parseRegistryChannels>[number];
+export type RegistryChannel = ReturnType<typeof parseRegistryChannels>[number];
+type Channel = RegistryChannel;
 type Editor = { kind: "create" } | { kind: "edit"; channel: Channel };
 
-export function ChannelRegistry({ onOpen, onOpenLine }: {
-  onOpen: (source: Source) => void; onOpenLine: (channel: Pick<Channel, "id" | "name">) => void;
-}) {
+// The registry row only says whether a channel is linked; health also asks whether LINE has ever reached us.
+type Health = "unavailable" | "waiting" | "draft" | "ready";
+const healthOrder: Health[] = ["unavailable", "waiting", "draft", "ready"];
+function healthOf(channel: Channel): Health {
+  if (channel.status === "unavailable") return "unavailable";
+  if (channel.status === "draft") return "draft";
+  return channel.type === "line" && !channel.webhookAt ? "waiting" : "ready";
+}
+const healthStyle: Record<Health, string> = {
+  ready: "bg-success/10 text-success",
+  waiting: "bg-warning/10 text-warning",
+  draft: "bg-muted text-fg-2",
+  unavailable: "bg-danger/10 text-danger",
+};
+
+const reasonTone: Record<Health, string> = { ready: "text-fg-2", waiting: "text-warning", draft: "text-fg-2", unavailable: "text-danger" };
+
+export function ChannelRegistry({ onOpen }: { onOpen: (channel: Channel) => void }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
   const tr = (thai: string, english: string) => th ? thai : english;
   const [rows, setRows] = useState<Channel[] | null>(null);
   const [failure, setFailure] = useState(false);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const label = (health: Health) => ({
+    ready: tr("พร้อมใช้งาน", "Ready"), waiting: tr("รอ Webhook", "Awaiting webhook"),
+    draft: tr("ฉบับร่าง", "Draft"), unavailable: tr("ต้นทางไม่พร้อม", "Source unavailable"),
+  })[health];
+  const when = (iso: string) => new Date(iso).toLocaleString(th ? "th-TH" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
+  const reasonText = (channel: Channel) => {
+    const health = healthOf(channel);
+    if (health === "unavailable") return {
+      source_missing: tr("Web Chat ต้นทางถูกลบแล้ว", "The linked Web Chat was removed."),
+      source_inactive: tr("Web Chat ต้นทางถูกปิดใช้งาน", "The linked Web Chat is turned off."),
+      source_expired: tr("คีย์ของ Web Chat ต้นทางหมดอายุ", "The linked Web Chat key has expired."),
+      team_inactive: tr("Team Agent ต้นทางหยุดทำงาน", "The linked Team Agent is not active."),
+    }[channel.reason ?? "source_missing"];
+    if (health === "waiting") return tr("เปิดรับข้อความแล้ว แต่ยังไม่ได้รับ Webhook จาก LINE", "Receiving is on, but LINE has not sent a webhook yet.");
+    if (health === "draft") return channel.type === "line" ? tr("ยังไม่ได้เชื่อมบัญชี LINE OA", "No LINE OA connected yet.")
+      : tr("การเชื่อม Facebook Messenger ยังไม่เปิดให้ใช้", "Facebook Messenger connection is not available yet.");
+    return channel.webhookAt ? tr(`ได้รับข้อมูลจาก LINE ล่าสุด ${when(channel.webhookAt)}`, `Last heard from LINE ${when(channel.webhookAt)}`) : null;
+  };
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
       const data = parseRegistryChannels(await workflowRequest(path, { signal }));
@@ -67,41 +106,58 @@ export function ChannelRegistry({ onOpen, onOpenLine }: {
   }, [load]);
   return <section className="space-y-4" aria-labelledby="hub-registry-heading">
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <h2 id="hub-registry-heading" className="font-semibold">{tr("ช่องทาง ConvoHub", "ConvoHub channels")}</h2>
+      <div className="min-w-0">
+        <h2 id="hub-registry-heading" className="font-semibold">{tr("ช่องทาง ConvoHub", "ConvoHub channels")}</h2>
+        <p className="mt-0.5 text-sm text-fg-2">{tr("ช่องทางที่ ConvoHub รับและตอบข้อความ", "Channels ConvoHub receives and replies on.")}
+          <span className="[[data-operator-only=1]_&]:hidden [[data-workspace-only=1]_&]:hidden"> {tr("ตั้งค่า Web Chat ของแต่ละทีมได้ที่", "Team Web Chat settings live in")}{" "}
+            <Link className="text-brand underline-offset-2 hover:underline" href="/admin/tools/channels">{tr("ช่องทางสนทนา", "Conversation channels")}</Link></span></p>
+      </div>
       <Button className="[[data-workspace-only=1]_&]:hidden" disabled={editor !== null || rows === null} onClick={() => setEditor({ kind: "create" })}><Plus />{tr("สร้างช่องทาง", "Create channel")}</Button>
     </div>
     {editor && <ChannelEditor key={editor.kind === "create" ? "new" : editor.channel.id} editor={editor}
-      onClose={() => setEditor(null)} onSaved={() => { setEditor(null); void load(); }} onSettingsSaved={() => void load()}
+      onClose={() => setEditor(null)} onSaved={created => { setEditor(created ? { kind: "edit", channel: created } : null); void load(); }}
+      onSettingsSaved={() => void load()}
       onDeleted={id => { setRows(current => current?.filter(channel => channel.id !== id) ?? null); setEditor(null); }} />}
     {failure ? <div role="alert" className="space-y-2 text-sm text-danger"><p>{tr("โหลดช่องทางไม่สำเร็จ", "Could not load channels.")}</p>
       <Button variant="outline" onClick={() => void load()}>{tr("ลองอีกครั้ง", "Retry")}</Button></div>
       : rows === null ? <p role="status" className="text-sm text-fg-2">{tr("กำลังโหลด…", "Loading…")}</p>
       : rows.length === 0 ? <p className="rounded-xl border border-hairline bg-surface p-5 text-sm text-fg-2">{tr("ยังไม่มีช่องทางใน ConvoHub", "No ConvoHub channels yet.")}</p>
-      : <ul className="divide-y divide-hairline rounded-xl border border-hairline bg-surface">{rows.map(channel => <li key={channel.id} className="flex flex-wrap items-center gap-2 p-4">
-        <div className="min-w-36 flex-1">
-          <p className="break-words text-sm font-semibold">{channel.name}</p>
-          <p className="text-xs text-fg-2">{kinds[channel.type]}{channel.source ? ` · ${channel.source.teamName} · Web Chat / Bubble` : channel.externalId ? ` · ${channel.externalId}` : ""}</p>
-        </div>
-        <span className="rounded-full bg-app px-2 py-1 text-xs text-fg-2">{channel.status === "linked" ? tr("เชื่อมแล้ว", "Linked")
-          : channel.status === "draft" ? tr("ฉบับร่าง", "Draft") : tr("ต้นทางไม่พร้อม", "Source unavailable")}</span>
-        {channel.status === "linked" && channel.source && <Button variant="outline" size="sm" onClick={() => { if (channel.source) onOpen(channel.source); }}>{tr("เปิดบทสนทนา", "Open inbox")}</Button>}
-        {channel.status === "linked" && channel.type === "line" && <Button variant="outline" size="sm" onClick={() => onOpenLine(channel)}>{tr("เปิดบทสนทนา", "Open inbox")}</Button>}
-        {channel.manage && <Button disabled={editor !== null} variant="ghost" size="icon" onClick={() => setEditor({ kind: "edit", channel })}
-          aria-label={`${tr("จัดการ", "Manage")} ${channel.name}`}><Settings2 /></Button>}
-      </li>)}</ul>}
+      : <ul className="divide-y divide-hairline rounded-xl border border-hairline bg-surface">{sorted(rows).map(channel => {
+        const health = healthOf(channel);
+        const reason = reasonText(channel);
+        const fix = channel.manage && channel.type === "line" && (health === "draft" || health === "waiting");
+        return <li key={channel.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 p-4">
+          <div className="min-w-36 flex-1">
+            <p className="break-words text-sm font-semibold">{channel.name}</p>
+            <p className="text-xs text-fg-2">{kinds[channel.type]}{channel.source ? ` · ${channel.source.teamName} · Web Chat / Bubble` : channel.externalId ? ` · ${channel.externalId}` : ""}</p>
+            {reason && <p className={`mt-1 text-xs ${reasonTone[health]}`}>{reason}</p>}
+          </div>
+          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${healthStyle[health]}`}>
+            <span aria-hidden className="size-1.5 rounded-full bg-current" />{label(health)}</span>
+          {channel.status === "linked" && (channel.source || channel.type === "line") && <Button variant="outline" size="sm" onClick={() => onOpen(channel)}
+            aria-label={`${tr("เปิดบทสนทนา", "Open inbox")} ${channel.name}`}>{tr("เปิดบทสนทนา", "Open inbox")}</Button>}
+          {fix ? <Button size="sm" disabled={editor !== null} onClick={() => setEditor({ kind: "edit", channel })}>
+            {health === "draft" ? tr("ตั้งค่าต่อ", "Continue setup") : tr("ตรวจ Webhook", "Check webhook")}</Button>
+            : channel.manage && <Button disabled={editor !== null} variant="ghost" size="icon" onClick={() => setEditor({ kind: "edit", channel })}
+              aria-label={`${tr("จัดการ", "Manage")} ${channel.name}`}><Settings2 /></Button>}
+        </li>;
+      })}</ul>}
   </section>;
 }
 
+const sorted = (rows: Channel[]) => [...rows].sort((a, b) => healthOrder.indexOf(healthOf(a)) - healthOrder.indexOf(healthOf(b)));
+
 function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }: {
-  editor: Editor; onClose: () => void; onSaved: () => void; onSettingsSaved: () => void; onDeleted: (id: number) => void;
+  editor: Editor; onClose: () => void; onSaved: (created?: Channel) => void; onSettingsSaved: () => void; onDeleted: (id: number) => void;
 }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
   const tr = (thai: string, english: string) => th ? thai : english;
   const channel = editor.kind === "edit" ? editor.channel : null;
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
   const [type, setType] = useState<Kind>(channel?.type ?? "team_agent");
   const [name, setName] = useState(channel?.name ?? "");
-  const [externalId, setExternalId] = useState("");
   const [sourceId, setSourceId] = useState("");
   const [sources, setSources] = useState<Source[] | null>(null);
   const [members, setMembers] = useState<string[]>([]);
@@ -132,9 +188,10 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
     setError("");
     try {
       const data = channel ? { name } : type === "team_agent" ? { type, name, source_id: Number(sourceId) }
-        : { type, name, ...(externalId.trim() && { external_id: externalId.trim() }) };
-      await workflowRequest(channel ? `${path}/${channel.id}` : path, { method: channel ? "PATCH" : "POST", body: JSON.stringify(data) });
-      onSaved();
+        : { type, name };
+      const saved = await workflowRequest(channel ? `${path}/${channel.id}` : path, { method: channel ? "PATCH" : "POST", body: JSON.stringify(data) });
+      // A new LINE channel is only a name until its account is connected, so setup continues in place.
+      onSaved(!channel && type === "line" ? parseRegistryChannels([saved])[0] : undefined);
     } catch (error: unknown) {
       setError(error instanceof Error && error.message === "Channel already exists"
         ? tr("ช่องทางนี้มีอยู่แล้ว", "This channel already exists.")
@@ -173,8 +230,12 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
     <form className="space-y-3" onSubmit={event => { event.preventDefault(); if (!busy) void save(); }}>
       <fieldset disabled={busy} className="grid gap-3 sm:grid-cols-2">
         {!channel && <label className="text-sm">{tr("ประเภทช่องทาง", "Channel type")}<select className={input} value={type} onChange={event => {
-          switch (event.target.value) { case "line": setType("line"); break; case "facebook": setType("facebook"); break; default: setType("team_agent"); }
-        }}>{Object.entries(kinds).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
+          setType(event.target.value === "line" ? "line" : "team_agent");
+        }}>
+          <option value="team_agent">{tr("Web Chat / Bubble ของ Team Agent", "Team Agent Web Chat / Bubble")}</option>
+          <option value="line">LINE OA</option>
+          <option value="facebook" disabled>{tr("Facebook Messenger (เร็วๆ นี้)", "Facebook Messenger (coming soon)")}</option>
+        </select></label>}
         <label className="text-sm">{tr("ชื่อช่องทาง", "Channel name")}<input className={input} required value={name} maxLength={255} onChange={e => setName(e.target.value)} /></label>
         {!channel && type === "team_agent" && <label className="text-sm sm:col-span-2">{tr("Web Chat หรือ Bubble ที่จะเชื่อม", "Web Chat or Bubble to link")}
           <select className={input} required value={sourceId} onChange={event => setSourceId(event.target.value)}>
@@ -182,18 +243,15 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
             {sources?.map(source => <option key={source.id} value={source.id}>{source.teamName} · {source.name}</option>)}
           </select>
         </label>}
-        {!channel && type === "facebook" && <label className="text-sm">Page ID
-          <input className={input} required pattern={"[A-Za-z0-9_\\-]{1,128}"} value={externalId} onChange={event => setExternalId(event.target.value)} />
-        </label>}
       </fieldset>
-      {!channel && type !== "team_agent" && <p className="text-xs text-fg-2">{tr("บันทึกบัญชีเป็นฉบับร่าง การรับข้อความจะเปิดได้เมื่อเชื่อมบัญชี", "Save an account draft. Incoming messages require a connected account.")}</p>}
-      <div className="flex gap-2"><Button type="submit" data-viewer-action-bypass={channel?.workspaceId != null} disabled={busy || !name.trim()}>{!channel && type !== "team_agent" ? tr("บันทึกฉบับร่าง", "Save draft") : tr("บันทึก", "Save")}</Button>
+      {!channel && type === "line" && <p className="text-xs text-fg-2">{tr("ขั้นต่อไปคือเชื่อมบัญชี LINE OA ด้วย Channel Secret และ Access Token", "Next you connect the LINE OA with its Channel Secret and Access Token.")}</p>}
+      <div className="flex gap-2"><Button type="submit" data-viewer-action-bypass={channel?.workspaceId != null} disabled={busy || !name.trim()}>{!channel && type === "line" ? tr("บันทึกและเชื่อมบัญชี", "Save and connect") : tr("บันทึก", "Save")}</Button>
         {!channel && <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{tr("ปิด", "Close")}</Button>}</div>
     </form>
   );
   return <div className="space-y-4 rounded-xl border border-hairline bg-surface p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="min-w-0 break-words font-semibold">{channel ? channel.name : tr("สร้างช่องทาง", "Create channel")}</h3>
+      <h3 ref={heading} tabIndex={-1} className="min-w-0 break-words font-semibold outline-none">{channel ? channel.name : tr("สร้างช่องทาง", "Create channel")}</h3>
       {channel && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>{tr("ปิด", "Close")}</Button>}
     </div>
     {channel?.type === "line" && <RegistryLineSettings channelId={channel.id} workspaceId={channel.workspaceId} onSaved={onSettingsSaved} />}
