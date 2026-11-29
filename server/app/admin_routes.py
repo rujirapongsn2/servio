@@ -19,7 +19,6 @@ from app.convoflow import can_view_workspace_flows, router as convoflow_router
 from app.convohub_inbox import router as convohub_inbox_router
 from app.convohub_line import pilot_enabled, receive_webhook, router as convohub_line_router
 from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as convohub_line_setup_router
-from app.convohub_choice import ChoicePreviewRequest, ChoicePreviewResult, preview_choice
 from app.convohub_registry import router as convohub_registry_router
 from app.convohub_registry_line import public_router as convohub_registry_line_public, router as convohub_registry_line_router
 from app.db_config import get_db
@@ -653,14 +652,6 @@ async def get_team_workflow(team_id: int, current_user: str = Depends(get_curren
         raise HTTPException(status_code=404, detail="Team Agent not found")
     snapshot["can_edit"] = database.has_team_access(current_user, team_id, "admin")
     return snapshot
-
-
-@router.post("/team-agents/{team_id}/convohub/choice/preview", response_model=ChoicePreviewResult)
-async def preview_convohub_choice(
-    team_id: int, request: ChoicePreviewRequest, current_user: str = Depends(get_current_user),
-):
-    require_team_access(current_user, team_id, "admin")
-    return await preview_choice(request)
 
 
 @router.get("/team-agents/{team_id}/workflow/member-options")

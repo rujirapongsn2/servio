@@ -94,9 +94,9 @@ def _unique_fields(pairs: list) -> dict:
     return result
 
 
-def _accepted(body: bytes, config: _Config, *, topic: bool, workflow: tuple | None = None) -> str | None:
+def _accepted(body: bytes, config: _Config, *, workflow: tuple | None = None) -> str | None:
     data = json.loads(body, object_pairs_hook=_unique_fields)
-    if not valid_decision_result(data, topic=topic, workflow=workflow):
+    if not valid_decision_result(data, workflow=workflow):
         raise DecisionUnavailable("Invalid Decision Maker response")
     probabilities = data["probabilities"]
     ordered = sorted(probabilities.values(), reverse=True)
@@ -111,7 +111,7 @@ def _accepted(body: bytes, config: _Config, *, topic: bool, workflow: tuple | No
 
 
 async def _classify(
-    context: str, config: _Config, *, topic: bool,
+    context: str, config: _Config, *,
     transport: httpx.AsyncBaseTransport | None,
     workflow: tuple | None = None, rule: str | None = None, choice: WorkflowChoiceSettings | None = None,
 ) -> str | None:
@@ -138,7 +138,7 @@ async def _classify(
                         if len(body) + len(chunk) > 8192:
                             raise DecisionUnavailable("Decision Maker response too large")
                         body.extend(chunk)
-                    return _accepted(bytes(body), config, topic=topic, workflow=workflow)
+                    return _accepted(bytes(body), config, workflow=workflow)
     except (httpx.HTTPError, TimeoutError, ValueError, UnicodeError, OverflowError, RecursionError):
         raise DecisionUnavailable("Decision Maker request failed") from None
 
@@ -151,19 +151,9 @@ async def classify_intent(
     if config is None or context is None:
         return None
     try:
-        return await _classify(context, config, topic=False, transport=transport)
+        return await _classify(context, config, transport=transport)
     except DecisionUnavailable:
         return None
-
-
-async def classify_conversation_topic(
-    message: str, *, transport: httpx.AsyncBaseTransport | None = None,
-) -> str | None:
-    config = _config("/v1/conversation-topic")
-    context = _context([{"role": "user", "content": message}])
-    if config is None or context is None:
-        raise DecisionUnavailable("Decision Maker configuration or input invalid")
-    return await _classify(context, config, topic=True, transport=transport)
 
 
 async def classify_workflow_context(
@@ -182,5 +172,5 @@ async def classify_workflow_context(
             probability=config.probability if choice.min_probability is None else choice.min_probability,
             margin=config.margin if choice.min_margin is None else choice.min_margin,
         )
-    return await _classify(context, config, topic=False, transport=transport,
+    return await _classify(context, config, transport=transport,
                            workflow=workflow_question(rule, choice), rule=rule, choice=choice)
