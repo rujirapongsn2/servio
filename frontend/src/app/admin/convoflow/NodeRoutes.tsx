@@ -18,9 +18,9 @@ export function NextNodeField({ route, onChange, tr, branchLabel, required = fal
   required?: boolean;
 }) {
   const { destination, options } = route;
-  return <label className="grid gap-1">{tr("โหนดถัดไป", "Next node")}
+  return <label className="grid gap-1">{tr("ขั้นตอนถัดไป", "Next node")}
     <select className="min-w-0 w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm"
-      aria-label={branchLabel ? tr(`โหนดถัดไปของ ${branchLabel}`, `Next node for ${branchLabel}`) : undefined}
+      aria-label={branchLabel ? tr(`ขั้นตอนถัดไปของ ${branchLabel}`, `Next node for ${branchLabel}`) : undefined}
       value={destination?.id ?? ""} disabled={!destination && !options.length}
       onChange={event => onChange(event.target.value || null)}>
       <option value="">{required ? tr("ยังไม่ได้เชื่อม", "Not connected")
@@ -29,7 +29,7 @@ export function NextNodeField({ route, onChange, tr, branchLabel, required = fal
         <option value={destination.id}>{destination.label}</option>}
       {options.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
     </select>
-    {!destination && !options.length && <span className="text-xs text-fg-2">{tr("ยังไม่มีโหนดที่เชื่อมได้", "No available node to connect.")}</span>}
+    {!destination && !options.length && <span className="text-xs text-fg-2">{tr("ยังไม่มีขั้นตอนที่ต่อได้", "No available node to connect.")}</span>}
   </label>;
 }
 

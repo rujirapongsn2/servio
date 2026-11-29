@@ -2,14 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Undo2, Workflow as WorkflowIcon, X } from "lucide-react";
+import { ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Undo2, Workflow as WorkflowIcon, X, LayoutGrid } from "lucide-react";
 import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, NodeToolbar, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, getRectOfNodes, getViewportForBounds, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { acceptedInputs, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
@@ -104,7 +104,7 @@ function FlowStep({ id, data, selected }: NodeProps<{
       {statusCopy(data.status, data.tr)}
     </span>}
     {data.issue && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">{data.issue}</p>}
-    {branches?.length ? <ul className="mt-2 grid list-none gap-1 border-t border-border pt-2 text-end text-xs text-fg-2">
+    {branches?.length ? <ul style={{ listStyle: "none" }} className="mt-2 grid gap-1 border-t border-border pt-2 text-end text-xs text-fg-2">
       {branches.map(branch => <li key={branch} className="relative">
         <span className="block truncate" title={nodeBranchName(data.step, branch, data.tr)}>
           {nodeBranchName(data.step, branch, data.tr)}{data.roomCounts?.[branch] !== undefined && ` · ${data.roomCounts[branch]}`}
@@ -142,7 +142,7 @@ function stepPurpose(kind: StepKind, tr: Translate) {
     case "choice": return tr("ให้ AI แยกบทสนทนาเป็นหลายกลุ่ม", "AI sorts conversations into groups");
     case "condition": return tr("แยกทางตามกฎ เช่น จำนวนข้อความหรือคำค้น", "Branches on rules like message count or keywords");
     case "summary": return tr("ให้ AI สรุปบทสนทนาเป็นรายงาน", "AI writes a report from the conversations");
-    case "action": return tr("ส่งรายงานไปยังปลายทาง Custom API", "Sends the report to a Custom API");
+    case "action": return tr("ส่งรายงานไปยังระบบปลายทาง", "Sends the report to a Custom API");
     case "artifacts": return tr("บันทึกรายงานเป็นไฟล์", "Saves the report as files");
   }
 }
@@ -159,7 +159,7 @@ function StepRoutes({ step, routing, required, tr }: {
   const branches = nodeOutputs(step);
   if (!branches) return <NextNodeField route={routing.routeFor(null)} onChange={target => routing.onChange(null, target)}
     required={required} tr={tr} />;
-  if (!branches.length) return <p className="text-xs text-fg-2">{tr("เส้นทางจบที่โหนดนี้", "This path ends at this node.")}</p>;
+  if (!branches.length) return <p className="text-xs text-fg-2">{tr("เส้นทางจบที่ขั้นตอนนี้", "This path ends at this node.")}</p>;
   const outcomes = step.kind === "semantic" ? branches.slice(0, 2) : branches;
   const minimum = step.kind === "condition" ? conditionMinimum(step) : null;
   function card(key: string, description?: string) {
@@ -176,20 +176,42 @@ function StepRoutes({ step, routing, required, tr }: {
     {step.kind === "semantic" && <>
       <h3 className="mt-1 font-medium">{tr("กิ่งสำรอง", "Fallback branches")}</h3>
       {card("uncertain", tr("เมื่อหลักฐานไม่พอหรือคะแนนต่ำกว่าเกณฑ์", "When evidence is insufficient or the scores are below threshold."))}
-      {card("error", tr("เมื่อ Decision Model ประมวลผลไม่สำเร็จ", "When the Decision Model cannot complete the decision."))}
+      {card("error", tr("เมื่อ AI ตอบไม่ได้เพราะระบบขัดข้อง", "When the Decision Model cannot complete the decision."))}
     </>}
   </div>;
 }
 
 type FocusRequest = { nodeId?: string };
 
-/** Below this zoom node text drops under about 10px, so the first view stops shrinking and starts at the trigger. */
+/** The first view fits the whole flow down to FIT_FLOOR; a larger flow opens at READABLE_ZOOM from the trigger instead. */
+const FIT_FLOOR = 0.7;
 const READABLE_ZOOM = 0.85;
 const VIEW_MARGIN = 24;
 
-function CanvasControls({ request, selectedId, initialView, onViewport, showMap, onToggleMap, tr }: {
+/** Says how much of the flow is on screen, so a view that starts zoomed in never hides steps silently. */
+function VisibleSteps({ tr }: { tr: Translate }) {
+  const { fitView } = useReactFlow();
+  const counts = useStore(state => {
+    const [x, y, zoom] = state.transform;
+    const nodes = [...state.nodeInternals.values()];
+    const shown = nodes.filter(node => {
+      const left = node.position.x * zoom + x, top = node.position.y * zoom + y;
+      return left + (node.width ?? 176) * zoom > 0 && left < state.width && top + (node.height ?? 60) * zoom > 0 && top < state.height;
+    }).length;
+    return `${shown}/${nodes.length}`;
+  });
+  const [shown, total] = counts.split("/").map(Number);
+  if (!total || shown >= total) return null;
+  return <div className="absolute bottom-3 right-3 z-5 flex items-center gap-2 rounded-lg border border-border bg-surface py-1 pe-1 ps-3 text-sm text-fg-2 shadow-sm">
+    <span>{tr(`เห็น ${shown} จาก ${total} ขั้นตอน`, `${shown} of ${total} steps in view`)}</span>
+    <Button size="sm" variant="ghost" className="h-7 px-2 text-brand" onClick={() => fitView({ padding: 0.12, maxZoom: 1 })}>
+      {tr("ดูทั้งหมด", "Show all")}</Button>
+  </div>;
+}
+
+function CanvasControls({ request, selectedId, initialView, onViewport, onArrange, arrangeDisabled, showMap, onToggleMap, tr }: {
   request: FocusRequest | null; selectedId: string | null; initialView: boolean; onViewport: (viewport: Viewport) => void;
-  showMap: boolean; onToggleMap: () => void; tr: Translate;
+  onArrange: () => void; arrangeDisabled: boolean; showMap: boolean; onToggleMap: () => void; tr: Translate;
 }) {
   const initialized = useNodesInitialized();
   const { fitView, zoomIn, zoomOut, getNode, getNodes, getViewport, setViewport } = useReactFlow();
@@ -206,7 +228,7 @@ function CanvasControls({ request, selectedId, initialView, onViewport, showMap,
     const bounds = getRectOfNodes(getNodes());
     const fitted = getViewportForBounds(bounds, width, height, 0.25, 1, 0.12);
     const zoom = READABLE_ZOOM;
-    const next = fitted.zoom >= zoom ? fitted : {
+    const next = fitted.zoom >= FIT_FLOOR ? fitted : {
       zoom, x: VIEW_MARGIN - bounds.x * zoom,
       y: bounds.height * zoom <= height - 2 * VIEW_MARGIN
         ? height / 2 - (bounds.y + bounds.height / 2) * zoom : VIEW_MARGIN - bounds.y * zoom,
@@ -254,12 +276,17 @@ function CanvasControls({ request, selectedId, initialView, onViewport, showMap,
         aria-label={tr("ซูมเข้า", "Zoom in")} title={tr("ซูมเข้า", "Zoom in")} onClick={() => zoomIn()}><Plus aria-hidden /></Button>
     </div>
     <Button size="sm" variant="outline" className="px-2 max-sm:h-9" disabled={!initialized}
-      aria-label={tr("จัดกราฟให้พอดี", "Fit to view")} title={tr("จัดกราฟให้พอดี", "Fit to view")}
+      aria-label={tr("ย่อให้เห็นทุกขั้นตอน", "Fit to view")} title={tr("ย่อให้เห็นทุกขั้นตอน", "Fit to view")}
       onClick={() => fitView({ padding: 0.12 })}>
       <Maximize aria-hidden /><span className="hidden sm:inline">{tr("พอดีจอ", "Fit to view")}</span>
     </Button>
+    <Button size="sm" variant="outline" className="px-2 max-sm:h-9" disabled={!initialized || arrangeDisabled}
+      aria-label={tr("จัดเรียงขั้นตอนอัตโนมัติ", "Tidy layout")} title={tr("จัดเรียงขั้นตอนอัตโนมัติ", "Tidy layout")}
+      onClick={() => { onArrange(); requestAnimationFrame(() => requestAnimationFrame(() => fitView({ padding: 0.12, maxZoom: 1 }))); }}>
+      <LayoutGrid aria-hidden /><span className="hidden sm:inline">{tr("จัดเรียง", "Tidy")}</span>
+    </Button>
     <Button size="sm" variant={showMap ? "primary" : "outline"} className="px-2 max-sm:h-9" disabled={!initialized}
-      aria-pressed={showMap} aria-label={tr("แผนที่กราฟ", "Map")} title={tr("แผนที่กราฟ", "Map")} onClick={onToggleMap}>
+      aria-pressed={showMap} aria-label={tr("แผนที่ภาพรวม", "Map")} title={tr("แผนที่ภาพรวม", "Map")} onClick={onToggleMap}>
       <MapIcon aria-hidden /><span className="hidden sm:inline">{tr("แผนที่", "Map")}</span>
     </Button>
   </div>;
@@ -270,16 +297,16 @@ function issueCopy(issue: ReturnType<typeof workflowIssues>[number], tr: Transla
     case "missing": return tr(`เพิ่ม ${stepName(issue.kind, tr)}`, `Add ${stepName(issue.kind, tr)}`);
     case "connect": return issue.from
       ? tr(`เชื่อมจาก ${stepName(issue.from, tr)}`, `Connect from ${stepName(issue.from, tr)}`)
-      : tr("เชื่อม node เข้ากับกราฟ", "Connect to the workflow");
+      : tr("ต่อขั้นนี้เข้ากับขั้นก่อนหน้า", "Connect to the workflow");
     case "channel": return tr("เลือกช่องทาง LINE", "Select a LINE channel");
-    case "rule": return tr("ระบุเกณฑ์ความหมาย", "Enter a semantic criterion");
-    case "integration": return tr("เลือกปลายทาง Custom API", "Select a Custom API destination");
+    case "rule": return tr("พิมพ์คำถามที่ให้ AI ตอบ", "Enter a semantic criterion");
+    case "integration": return tr("เลือกระบบปลายทาง", "Select a Custom API destination");
     case "formats": return tr("เลือกอย่างน้อยหนึ่งรูปแบบไฟล์", "Select at least one file format");
     case "keywords": return tr("ใช้ไม่เกิน 10 คำค้น คำละ 100 ตัวอักษร", "Use up to 10 keywords, 100 characters each");
     case "choice_names": return tr("ตั้งชื่อตัวเลือกให้ครบและไม่ซ้ำกัน", "Enter a distinct name for each option.");
-    case "choice_thresholds": return tr("เกณฑ์ของ Decision Model ต้องอยู่ระหว่าง 0 ถึง 1", "Decision Model thresholds must be between 0 and 1.");
+    case "choice_thresholds": return tr("ค่าความมั่นใจต้องอยู่ระหว่าง 0 ถึง 1", "Decision Model thresholds must be between 0 and 1.");
     case "condition_keyword": return tr("ระบุคำค้นของเงื่อนไข", "Enter a keyword for the condition.");
-    case "condition_branch": return tr("เลือกกิ่งจากโหนดต้นทางในเส้นทางเดียวกัน", "Select a branch from an upstream node on this path.");
+    case "condition_branch": return tr("เลือกกิ่งจากขั้นตอนก่อนหน้าในเส้นทางเดียวกัน", "Select a branch from an upstream node on this path.");
   }
 }
 
@@ -292,16 +319,16 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
   const from = source ? stepTitle(source, tr) : "";
   const to = target ? stepTitle(target, tr) : "";
   switch (blocker.code) {
-    case "self": return tr("เชื่อม node กับตัวเองไม่ได้", "A node cannot connect to itself.");
+    case "self": return tr("ต่อขั้นตอนเข้ากับตัวเองไม่ได้", "A node cannot connect to itself.");
     case "manual_input": return tr("รันด้วยตนเองเป็นจุดเริ่มของ flow จึงรับเส้นเข้าไม่ได้", "Manual trigger starts the flow, so it has no input.");
     case "terminal": return tr(`${from} เป็นปลายทางของ flow จึงส่งต่อไม่ได้`, `${from} ends the flow, so it has no output.`);
-    case "target_has_input": return tr(`${to} มีเส้นรับเข้าอยู่แล้ว แต่ละ node รับเข้าได้ทางเดียว ลบเส้นเดิมก่อน`, `${to} already has an input. Each node takes one input, so remove the existing line first.`);
+    case "target_has_input": return tr(`${to} มีเส้นรับเข้าอยู่แล้ว แต่ละขั้นตอนรับเข้าได้ทางเดียว ลบเส้นเดิมก่อน`, `${to} already has an input. Each node takes one input, so remove the existing line first.`);
     case "branch_used": {
       const name = source && branch ? ` "${nodeBranchName(source, branch, tr)}"` : "";
       return tr(`ทางออก${name}ของ ${from} ต่อไปที่อื่นอยู่แล้ว ลบเส้นเดิมก่อน`, `The${name} output of ${from} is already connected. Remove that line first.`);
     }
-    case "action_input": return tr(`โหนด "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of LLM Summary.`);
-    case "artifacts_input": return tr(`โหนด "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of LLM Summary.`);
+    case "action_input": return tr(`ขั้นตอน "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of LLM Summary.`);
+    case "artifacts_input": return tr(`ขั้นตอน "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of LLM Summary.`);
     case "summary_output": return tr(`"สรุปด้วย AI" ส่งต่อได้เฉพาะ "ส่งรายงาน" และ "บันทึกเป็นไฟล์"`, "LLM Summary only connects to Action and Artifacts.");
     case "cycle": return tr("เส้นนี้จะทำให้ flow วนกลับมาที่เดิม", "This line would make the flow loop back on itself.");
     case "keyword_first": return tr("flow นี้มีคำค้นอยู่ ช่วงเวลาจึงต้องต่อกับคำค้นก่อน", "This flow has a Keyword node, so Time range must connect to it first.");
@@ -600,6 +627,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const issues = useMemo(() => workflowIssues(definition), [definition]);
   const canRun = name.trim().length > 0 && issues.length === 0;
   const setupCount = issues.length + (name.trim() ? 0 : 1);
+  const needsSummary = canAddStep(definition.nodes, "summary") && !definition.nodes.some(node => node.kind === "summary");
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [sheetTall, setSheetTall] = useState(false);
   const nameField = useRef<HTMLInputElement>(null);
   const choiceInvalid = issues.some(issue => issue.code === "choice_names" || issue.code === "choice_thresholds");
   const draftChanged = saved ? dirty : !!name.trim() || JSON.stringify(definition) !== JSON.stringify(emptyDefinition);
@@ -669,28 +699,38 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   }
 
   function addNode(kind: StepKind) {
-    if (!canAddStep(definition.nodes, kind)) return;
+    if (busy || !canAddStep(definition.nodes, kind)) return;
     const draft = newStep(kind, definition.nodes);
     const node = scope && draft.kind === "source" ? { ...draft, channel_id: scope.channelId } : draft;
-    setDefinition(previous => {
-      if (!canAddStep(previous.nodes, kind) || previous.nodes.some(item => item.id === node.id)) return previous;
-      let edges = previous.edges;
-      const windowNode = previous.nodes.find(item => item.kind === "window");
-      if (kind === "keyword" && windowNode) {
-        const downstream = edges.find(edge => edge.source === windowNode.id && edge.branch === null);
-        edges = [...edges.filter(edge => edge !== downstream),
-          { source: windowNode.id, target: node.id, branch: null },
-          ...(downstream ? [{ ...downstream, source: node.id }] : [])];
+    const graph = { ...definition, nodes: [...definition.nodes, node] };
+    let edges = graph.edges;
+    let from: Step | undefined;
+    const windowNode = graph.nodes.find(item => item.kind === "window");
+    if (kind === "keyword" && windowNode) {
+      const downstream = edges.find(edge => edge.source === windowNode.id && edge.branch === null);
+      edges = [...edges.filter(edge => edge !== downstream),
+        { source: windowNode.id, target: node.id, branch: null },
+        ...(downstream ? [{ ...downstream, source: node.id }] : [])];
+    } else if (kind === "action" || kind === "artifacts") {
+      const branch = kind === "action" ? "success" : "artifacts";
+      const summaries = graph.nodes.filter(item => item.kind === "summary"
+        && !edges.some(edge => edge.source === item.id && edge.branch === branch));
+      const summary = summaries.find(item => item.id === selected) ?? (summaries.length === 1 ? summaries[0] : undefined);
+      if (summary) edges = [...edges, { source: summary.id, target: node.id, branch }];
+    } else {
+      // Join from the selected step, or from the only open output that accepts this kind.
+      const open = graph.nodes.flatMap(item => (nodeOutputs(item) ?? [null]).map(branch => ({ item, branch })))
+        .filter(({ item, branch }) => item.id !== node.id && !connectionBlocker(graph, item.id, node.id, branch));
+      const pick = open.find(({ item }) => item.id === selected) ?? (open.length === 1 ? open[0] : undefined);
+      if (pick) {
+        edges = [...edges, { source: pick.item.id, target: node.id, branch: pick.branch }];
+        from = pick.item;
       }
-      if (kind === "action" || kind === "artifacts") {
-        const branch = kind === "action" ? "success" : "artifacts";
-        const summaries = previous.nodes.filter(item => item.kind === "summary"
-          && !edges.some(edge => edge.source === item.id && edge.branch === branch));
-        const summary = summaries.find(item => item.id === selected) ?? (summaries.length === 1 ? summaries[0] : undefined);
-        if (summary) edges = [...edges, { source: summary.id, target: node.id, branch }];
-      }
-      return { ...previous, nodes: [...previous.nodes, node], edges };
-    });
+    }
+    const next = { ...graph, edges };
+    if (from) changeUndoably(tr(`เพิ่ม ${stepTitle(node, tr)} ต่อจาก ${stepTitle(from, tr)} แล้ว`,
+      `Added ${stepTitle(node, tr)} after ${stepTitle(from, tr)}`), () => next);
+    else setDefinition(next);
     if (addMenu.current) addMenu.current.open = false;
     setPanel("editor");
     selectNode(node.id);
@@ -744,7 +784,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     }
   }
 
-  function remove(label: string, change: (graph: Definition) => Definition) {
+  function changeUndoably(label: string, change: (graph: Definition) => Definition) {
     const after = change(definition);
     if (after === definition) return;
     setDefinition(after);
@@ -755,7 +795,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   function removeEdges(ids: Set<string>) {
     if (busy) return;
     setSelectedEdge(null);
-    remove(ids.size === 1 ? tr("ลบเส้นแล้ว", "Line removed") : tr(`ลบ ${ids.size} เส้นแล้ว`, `${ids.size} lines removed`), graph => {
+    changeUndoably(ids.size === 1 ? tr("ลบเส้นแล้ว", "Line removed") : tr(`ลบ ${ids.size} เส้นแล้ว`, `${ids.size} lines removed`), graph => {
       const edges = graph.edges.filter(edge => !ids.has(`${edge.source}:${edge.target}`));
       return edges.length === graph.edges.length ? graph : { ...graph, edges };
     });
@@ -798,7 +838,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   function removeSelected() {
     const node = definition.nodes.find(item => item.id === selected);
     if (!node || busy) return;
-    remove(tr(`ลบ ${stepTitle(node, tr)} แล้ว`, `${stepTitle(node, tr)} removed`), graph => ({
+    changeUndoably(tr(`ลบ ${stepTitle(node, tr)} แล้ว`, `${stepTitle(node, tr)} removed`), graph => ({
       ...graph,
       nodes: graph.nodes.filter(item => item.id !== node.id),
       edges: graph.edges.filter(edge => edge.source !== node.id && edge.target !== node.id),
@@ -816,7 +856,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   function stepActions(item: Step) {
     return <>
       <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy} onClick={removeSelected}
-        aria-label={tr("ลบ node", "Delete node")} title={tr("ลบ node", "Delete node")}><Trash2 aria-hidden /></Button>
+        aria-label={tr("ลบขั้นตอน", "Delete node")} title={tr("ลบขั้นตอน", "Delete node")}><Trash2 aria-hidden /></Button>
       <span title={duplicateBlocked || undefined}>
         <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy || !!duplicateBlocked}
           onClick={() => duplicateNode(item)} aria-label={tr("ทำสำเนา", "Duplicate")} title={tr("ทำสำเนา", "Duplicate")}><Copy aria-hidden /></Button>
@@ -948,7 +988,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   }) : [];
   const noInputReason = step && !incoming && step.kind !== "manual" && !suggestedFrom.length ? (() => {
     const candidates = definition.nodes.filter(node => acceptedInputs[step.kind].includes(node.kind));
-    if (!candidates.length) return tr(`ยังไม่มี node ที่เชื่อมเข้ามาได้ เพิ่ม ${kindList(acceptedInputs[step.kind], tr)} ก่อน`,
+    if (!candidates.length) return tr(`ยังไม่มีขั้นตอนที่ต่อเข้ามาได้ เพิ่ม ${kindList(acceptedInputs[step.kind], tr)} ก่อน`,
       `Nothing can connect here yet. Add ${kindList(acceptedInputs[step.kind], tr)} first.`);
     for (const node of candidates) {
       for (const handle of nodeOutputs(node)?.length ? nodeOutputs(node)! : [null]) {
@@ -964,11 +1004,11 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   ].filter(Boolean).join(" · ");
   const dragSource = drag?.nodeId ? definition.nodes.find(node => node.id === drag.nodeId) : undefined;
   const dragOpen = nodes.some(node => node.data.drop?.ok);
-  const canvasHint = dragSource ? (dragOpen ? tr("วางบน node ที่มีกรอบสีเขียว", "Drop on a node with a green border.")
+  const canvasHint = dragSource ? (dragOpen ? tr("วางบนขั้นตอนที่มีกรอบสีเขียว", "Drop on a node with a green border.")
     : drag?.handleType === "target"
-      ? tr(`ยังไม่มี node ที่ต่อเข้า ${stepTitle(dragSource, tr)} ได้ ต้องมาจาก ${kindList(acceptedInputs[dragSource.kind], tr)}`,
+      ? tr(`ยังไม่มีขั้นตอนที่ต่อเข้า ${stepTitle(dragSource, tr)} ได้ ต้องมาจาก ${kindList(acceptedInputs[dragSource.kind], tr)}`,
         `Nothing can connect into ${stepTitle(dragSource, tr)}. It needs ${kindList(acceptedInputs[dragSource.kind], tr)}.`)
-      : tr(`ยังไม่มี node ที่ต่อจาก ${stepTitle(dragSource, tr)} ได้ ต้องเป็น ${kindList(acceptedOutputs(dragSource, drag?.handleId ?? null), tr)}`,
+      : tr(`ยังไม่มีขั้นตอนที่ต่อจาก ${stepTitle(dragSource, tr)} ได้ ต้องเป็น ${kindList(acceptedOutputs(dragSource, drag?.handleId ?? null), tr)}`,
         `Nothing can connect from ${stepTitle(dragSource, tr)}. It needs ${kindList(acceptedOutputs(dragSource, drag?.handleId ?? null), tr)}.`))
     : connectHint;
   const selectedIssue = issues.find(issue => issue.nodeId === selected);
@@ -978,8 +1018,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const stepBlock = storedBlock && (storedBlock.code === "unsaved") === dirty ? storedBlock : null;
   const blockingNode = stepBlock?.code === "upstream_required" ? definition.nodes.find(node => node.id === stepBlock.nodeId) : undefined;
   const duplicateBlocked = step && !canAddStep(definition.nodes, step.kind) ? (definition.nodes.length >= maxWorkflowNodes
-    ? tr(`Workflow รองรับสูงสุด ${maxWorkflowNodes} โหนด`, `A workflow supports up to ${maxWorkflowNodes} nodes.`)
-    : tr("มีได้ node เดียวต่อ workflow", "Only one per workflow")) : "";
+    ? tr(`Workflow รองรับสูงสุด ${maxWorkflowNodes} ขั้นตอน`, `A workflow supports up to ${maxWorkflowNodes} nodes.`)
+    : tr("มีได้ขั้นตอนเดียวต่อ workflow", "Only one per workflow")) : "";
   const oldRun = lastRun && (dirty || lastRun.revision !== saved?.revision);
   const shownMessages = lastRun?.messages.filter(message => !branchFilter || branchFilter.ids.includes(message.id));
   const runningNodes = visibleExecution ? definition.nodes.filter(node => visibleExecution.nodes.get(node.id)?.status === "running") : [];
@@ -1033,6 +1073,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           variant="ghost" aria-pressed={panel === view}
           className={`h-10 rounded-none border-b-2 border-transparent px-2 text-sm sm:px-3 ${panel === view ? "border-brand text-brand" : ""}`}
           disabled={view !== "editor" && (!saved || execution?.phase === "running")}
+          title={view !== "editor" && !saved ? tr("บันทึก workflow ก่อน จึงจะมีผลรันและผลลัพธ์", "Save the workflow to see runs and output") : undefined}
           onClick={() => { if (view === "editor") setFocusRequest(null); setPanel(view); }}>
           {{ editor: tr("ออกแบบ", "Editor"), runs: tr("ผลรัน", "Runs"), files: tr("ผลลัพธ์", "Output") }[view]}
         </Button>)}
@@ -1060,21 +1101,37 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           : tr("หากตารางเวลาเปิดอยู่ การบันทึกจะพักตารางนั้น", "Saving pauses the schedule if it is active.")}
       </p>}
     {panel === "editor" && <>
-    {setupCount > 0 && <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-1.5 sm:px-4">
-      <span className="text-sm font-medium">{tr(`ตั้งค่าอีก ${setupCount} จุด`, `${setupCount} setup ${setupCount === 1 ? "item" : "items"}`)}</span>
+    {(setupCount > 0 || needsSummary) && <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-1.5 sm:px-4">
+      {setupCount > 0 && <>
+      <Button size="sm" variant="outline" className="lg:hidden" aria-expanded={setupOpen} onClick={() => setSetupOpen(open => !open)}>
+        {tr(`ตั้งค่าอีก ${setupCount} จุด`, `${setupCount} setup ${setupCount === 1 ? "item" : "items"}`)}
+        <ChevronDown aria-hidden className={setupOpen ? "rotate-180" : ""} /></Button>
+      <span className="hidden text-sm font-medium lg:inline">{tr(`ตั้งค่าอีก ${setupCount} จุด`, `${setupCount} setup ${setupCount === 1 ? "item" : "items"}`)}</span>
+      </>}
+      <div className={`${setupOpen || setupCount === 0 ? "flex" : "hidden lg:flex"} w-full flex-wrap items-center gap-2 lg:w-auto`}>
       {!name.trim() && <Button size="sm" variant="ghost" disabled={busy} onClick={() => nameField.current?.focus()}>
         {tr("ตั้งชื่อ Workflow ก่อนบันทึก", "Name the workflow before saving")}</Button>}
       {issues.map(issue => <Button key={`${issue.nodeId ?? issue.kind}:${issue.code}`} size="sm" variant="ghost" disabled={busy} onClick={() =>
         issue.nodeId ? selectNode(issue.nodeId, true) : addNode(issue.kind)
       }>{issue.nodeId ? stepTitle({ id: issue.nodeId, kind: issue.kind }, tr) : stepName(issue.kind, tr)} · {issueCopy(issue, tr)}</Button>)}
+      {needsSummary && <p className="flex flex-wrap items-center gap-1 text-sm text-fg-2">
+        {tr("ยังไม่มีขั้นสรุป ผลรันจะเป็นรายการข้อความ", "No summary step yet, so a run returns a list of messages.")}
+        <Button size="sm" variant="ghost" className="text-brand" disabled={busy} onClick={() => addNode("summary")}>
+          <Plus aria-hidden />{tr("ต่อด้วย สรุปด้วย AI", "Add LLM Summary")}</Button>
+      </p>}
+      </div>
     </div>}
     <ReactFlowProvider>
     <div className="relative isolate flex min-h-[26rem] min-w-0 flex-1">
       <div className="flex min-w-0 flex-1 flex-col bg-surface">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2 sm:px-4">
-          <details ref={addMenu} className="relative z-20">
+          <details ref={addMenu} className="relative z-20" onKeyDown={event => {
+            if (event.key !== "Escape" || !addMenu.current?.open) return;
+            addMenu.current.open = false;
+            addMenu.current.querySelector("summary")?.focus();
+          }}>
             <summary className="flex min-h-9 w-fit cursor-pointer list-none items-center gap-2 rounded-lg border border-border px-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand [&::-webkit-details-marker]:hidden">
-              <Plus size={15} aria-hidden />{tr("เพิ่ม node", "Add node")}<ChevronDown size={14} aria-hidden />
+              <Plus size={15} aria-hidden />{tr("เพิ่มขั้นตอน", "Add node")}<ChevronDown size={14} aria-hidden />
             </summary>
             <div className="absolute left-0 top-full mt-1 max-h-[60svh] w-[min(20rem,calc(100vw-2rem))] overflow-auto rounded-xl border border-border bg-surface p-1.5 shadow-lg">
               {nodeGroups.map((group, index) => {
@@ -1098,11 +1155,14 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
                 </div>;
               })}
               {definition.nodes.length >= maxWorkflowNodes && <p className="p-2 text-sm text-fg-2">
-                {tr(`Workflow รองรับสูงสุด ${maxWorkflowNodes} โหนด`, `A workflow supports up to ${maxWorkflowNodes} nodes.`)}
+                {tr(`Workflow รองรับสูงสุด ${maxWorkflowNodes} ขั้นตอน`, `A workflow supports up to ${maxWorkflowNodes} nodes.`)}
               </p>}
             </div>
           </details>
           <CanvasControls request={focusRequest} selectedId={selected} initialView={!viewport.current} onViewport={rememberViewport}
+            arrangeDisabled={busy || definition.nodes.length < 2}
+            onArrange={() => changeUndoably(tr("จัดเรียงขั้นตอนแล้ว", "Layout tidied"), graph => arrangeSteps(graph,
+              Object.fromEntries(Object.entries(nodeDimensions).map(([id, size]) => [id, size?.height]))))}
             showMap={showMap} onToggleMap={() => setShowMap(value => !value)} tr={tr} />
         </div>
         <div role="region" aria-label={tr("Canvas ของ Workflow", "Workflow canvas")} className="relative min-h-0 flex-1 bg-muted motion-reduce:[&_.animated_path]:animate-none!">
@@ -1154,10 +1214,11 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
             }}
             onConnect={connect}>
             <Background />
+            <VisibleSteps tr={tr} />
             {showMap && <MiniMap className="rounded-lg border border-border" pannable zoomable
               style={{ width: 148, height: 94, backgroundColor: "var(--bg-surface)" }}
               nodeColor="var(--text-secondary)" maskColor="color-mix(in srgb, var(--bg-app) 72%, transparent)"
-              ariaLabel={tr("แผนที่กราฟ", "Workflow minimap")} />}
+              ariaLabel={tr("แผนที่ภาพรวม", "Workflow minimap")} />}
             {step && <NodeToolbar nodeId={step.id} isVisible position={Position.Top}
               className="nodrag nopan hidden items-center gap-1 rounded-xl border border-border bg-surface p-1 shadow-md lg:flex">
               {step && stepActions(step)}
@@ -1190,12 +1251,15 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
         </div>
       </div>
       {step && <aside id="convoflow-node-panel" aria-labelledby="convoflow-node-settings"
-        className="absolute inset-x-0 bottom-0 z-10 flex max-h-[60%] min-w-0 flex-col overflow-hidden rounded-t-xl border border-border bg-surface shadow-lg lg:static lg:z-auto lg:max-h-none lg:w-[clamp(17rem,25vw,23rem)] lg:shrink-0 lg:rounded-none lg:border-y-0 lg:border-e-0 lg:shadow-none">
+        className={`absolute inset-x-0 bottom-0 z-10 flex ${sheetTall ? "max-h-[85%]" : "max-h-[42%]"} min-w-0 flex-col overflow-hidden rounded-t-xl border border-border bg-surface shadow-lg lg:static lg:z-auto lg:max-h-none lg:w-[clamp(17rem,25vw,23rem)] lg:shrink-0 lg:rounded-none lg:border-y-0 lg:border-e-0 lg:shadow-none`}>
+        <button type="button" className="grid h-5 shrink-0 place-items-center lg:hidden" aria-expanded={sheetTall}
+          aria-label={sheetTall ? tr("ย่อแผงตั้งค่า", "Shrink settings") : tr("ขยายแผงตั้งค่า", "Expand settings")} onClick={() => setSheetTall(tall => !tall)}>
+          <span className="h-1 w-10 rounded-full bg-border" /></button>
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2">
           <h2 id="convoflow-node-settings" className="font-semibold">{stepTitle(step, tr)}</h2>
           <div className="flex items-center gap-1">
             <div className="flex items-center gap-1 lg:hidden">{stepActions(step)}</div>
-            <Button variant="ghost" size="iconSmall" onClick={() => selectNode(null)} aria-label={tr("ปิดการตั้งค่าโหนด", "Close node settings")} title={tr("ปิดการตั้งค่าโหนด", "Close node settings")}><X aria-hidden /></Button>
+            <Button variant="ghost" size="iconSmall" onClick={() => selectNode(null)} aria-label={tr("ปิดการตั้งค่าขั้นตอน", "Close node settings")} title={tr("ปิดการตั้งค่าขั้นตอน", "Close node settings")}><X aria-hidden /></Button>
           </div>
         </div>
         <fieldset disabled={busy} aria-labelledby="convoflow-node-settings" className="grid min-h-0 min-w-0 content-start gap-3 overflow-y-auto overscroll-contain p-4 text-sm">
@@ -1219,8 +1283,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           <KeywordSettings key={step.id} step={step} update={update} tr={tr} />
           {!step.words.length && <p className="text-xs text-fg-2">{tr("ถ้าเว้นว่าง ข้อความทั้งหมดจะผ่านตัวกรองนี้", "With no keywords, all messages pass this filter.")}</p>}
         </>}
-        {step?.kind === "semantic" && <label className="grid gap-1">{tr("เกณฑ์ความหมาย", "Semantic criterion")}
-          <textarea className={control} rows={3} maxLength={240} value={step.rule} onChange={event => update({ ...step, rule: event.target.value })} />
+        {step?.kind === "semantic" && <label className="grid gap-1">{tr("คำถามที่ให้ AI ตอบ ใช่/ไม่ใช่", "Question for AI (yes/no)")}
+          <textarea className={control} rows={3} maxLength={240} value={step.rule}
+            placeholder={tr("เช่น ลูกค้าบ่นเรื่องการจัดส่งล่าช้าใช่หรือไม่", "e.g. Is the customer complaining about a late delivery?")} onChange={event => update({ ...step, rule: event.target.value })} />
         </label>}
         {step?.kind === "choice" && <ChoiceSettings key={step.id} decision={step.decision}
           routing={routingFor(step.id)}
@@ -1253,20 +1318,20 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           </label>)}
         </fieldset>}
         {step?.kind === "action" && <>
-          <label className="grid gap-1">{tr("ปลายทาง Custom API", "Custom API destination")}
+          <label className="grid gap-1">{tr("ระบบปลายทาง", "Custom API destination")}
             <select className={control} value={integrations.find(item => item.id === step.integration_id && item.version === step.integration_version)?.id ?? ""}
               onChange={event => {
                 const integration = integrations.find(item => item.id === Number(event.target.value));
                 update({ ...step, integration_id: integration?.id ?? null, integration_version: integration?.version ?? "" });
               }}>
-              <option value="">{tr("เลือก integration", "Select an integration")}</option>
+              <option value="">{tr("เลือกระบบปลายทาง", "Select an integration")}</option>
               {integrations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </label>
           {!integrations.length && <p className="text-xs text-fg-2">{integrationError
-            ? tr("โหลด integration ไม่สำเร็จ", "Integrations could not be loaded.")
+            ? tr("โหลดรายการระบบปลายทางไม่สำเร็จ", "Integrations could not be loaded.")
             : scope ? tr("ช่องทางนี้ยังไม่มีปลายทางที่อนุมัติ", "This channel has no approved report destinations.")
-            : tr("เลือกได้เฉพาะ Custom API ที่รองรับการส่งรายงาน", "Only report-compatible Custom APIs are available.")}</p>}
+            : tr("เลือกได้เฉพาะระบบที่รับรายงานได้", "Only report-compatible Custom APIs are available.")}</p>}
         </>}
         {step && selectedStep?.phase === "done" && !dirty && <StepResultView step={step} result={selectedStep.result}
           skippedBy={definition.nodes.find(node => node.id === selectedStep.result.skippedBy)} tr={tr} />}

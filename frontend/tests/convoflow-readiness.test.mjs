@@ -48,6 +48,19 @@ test("a new node sits one column after the furthest earlier stage", () => {
   assert.equal(model.newStep("keyword", flow.nodes).x, 615);
 });
 
+test("arranging lays the input tree out by depth and keeps the main path on one row", () => {
+  const flow = valid();
+  flow.nodes.push(step("condition", { x: 1230, y: 50, minimum: 1, conditions: null }),
+    step("summary", { id: "summary", x: 9, y: 9, language: "th", focus: "" }), step("keyword", { x: 3000, y: 900, words: [], match: "any" }));
+  flow.edges.push(edge("window", "condition"), edge("condition", "summary", "false"));
+  const arranged = model.arrangeSteps(flow, { condition: 110 });
+  const at = id => arranged.nodes.find(node => node.id === id);
+  assert.deepEqual(["manual", "source", "window", "condition", "summary"].map(id => at(id).x), [0, 205, 410, 615, 820]);
+  assert.deepEqual(new Set(["manual", "source", "window", "condition", "summary"].map(id => at(id).y)).size, 1);
+  assert.equal(at("keyword").x, 0, "an unconnected node starts its own tree");
+  assert.ok(at("keyword").y >= at("condition").y + 110, "it sits below the tallest node of the earlier tree");
+});
+
 test("If/Else validates keywords and branch references against its upstream path", () => {
   const flow = valid();
   const before = model.newStep("condition", flow.nodes);

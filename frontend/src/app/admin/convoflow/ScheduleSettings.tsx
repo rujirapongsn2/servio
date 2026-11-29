@@ -8,6 +8,18 @@ import { id } from "./model";
 import { isRow } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 
+const commonZones: [string, string, string][] = [
+  ["Asia/Bangkok", "เวลาประเทศไทย (Asia/Bangkok)", "Thailand (Asia/Bangkok)"],
+  ["Asia/Singapore", "สิงคโปร์ (Asia/Singapore)", "Singapore (Asia/Singapore)"],
+  ["Asia/Ho_Chi_Minh", "เวียดนาม (Asia/Ho_Chi_Minh)", "Vietnam (Asia/Ho_Chi_Minh)"],
+  ["Asia/Jakarta", "อินโดนีเซียตะวันตก (Asia/Jakarta)", "Western Indonesia (Asia/Jakarta)"],
+  ["Asia/Tokyo", "ญี่ปุ่น (Asia/Tokyo)", "Japan (Asia/Tokyo)"],
+  ["UTC", "UTC", "UTC"],
+];
+const otherZones = (typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [])
+  .filter(zone => !commonZones.some(([common]) => common === zone));
+const timeZones = [...commonZones.map(([zone]) => zone), ...otherZones];
+
 type Translate = (thai: string, english: string) => string;
 export type ScheduleStatus = "loading" | "unavailable" | "off" | "active" | "paused" | "blocked";
 
@@ -87,7 +99,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
       setMessage(tr("บันทึกตารางเวลาแล้ว", "Schedule saved"));
     } catch (error) {
       setError(error instanceof Error && error.message === "Workspace report destination is unavailable or changed."
-        ? tr("ตรวจสิทธิ์ปลายทาง แล้วเลือกปลายทางในโหนดส่งรายงานอีกครั้ง", "Check destination access and select it again in Action.")
+        ? tr("ตรวจสิทธิ์ปลายทาง แล้วเลือกปลายทางในขั้นตอนส่งรายงานอีกครั้ง", "Check destination access and select it again in Action.")
         : error instanceof Error ? error.message : tr("บันทึกไม่สำเร็จ", "Save failed."));
     } finally {
       setBusy(false);
@@ -111,7 +123,11 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     blocked: tr("ถูกระงับ", "Blocked"),
     loading: tr("กำลังโหลด", "Loading"), unavailable: tr("ตรวจสอบไม่ได้", "Unavailable"),
   }[status];
-  return <details onToggle={event => setExpanded(event.currentTarget.open)}>
+  return <details onToggle={event => setExpanded(event.currentTarget.open)} onKeyDown={event => {
+    if (event.key !== "Escape" || !event.currentTarget.open) return;
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary")?.focus();
+  }}>
     <summary className="flex min-h-9 w-fit cursor-pointer list-none items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand sm:px-3 [&::-webkit-details-marker]:hidden">
       <CalendarClock size={16} className="hidden sm:block" aria-hidden />
       <span>{tr("รันตามเวลา", "Schedule")}</span>
@@ -146,8 +162,14 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
           <input className={control} type="time" value={schedule.local_time}
             onChange={event => setSchedule({ ...schedule, local_time: event.target.value })} />
         </label>
-        <label className="grid gap-1">{tr("เขตเวลา (IANA)", "Time zone (IANA)")}
-          <input className={control} maxLength={64} value={schedule.timezone} onChange={event => setSchedule({ ...schedule, timezone: event.target.value })} />
+        <label className="grid gap-1">{tr("เขตเวลา", "Time zone")}
+          <select className={control} value={schedule.timezone} onChange={event => setSchedule({ ...schedule, timezone: event.target.value })}>
+            {!timeZones.includes(schedule.timezone) && <option value={schedule.timezone}>{schedule.timezone}</option>}
+            {commonZones.map(([zone, th, en]) => <option key={zone} value={zone}>{tr(th, en)}</option>)}
+            <optgroup label={tr("เขตเวลาอื่น", "Other time zones")}>
+              {otherZones.map(zone => <option key={zone} value={zone}>{zone}</option>)}
+            </optgroup>
+          </select>
         </label>
       </div>
       {hasAction && <label className="flex w-fit items-start gap-2">

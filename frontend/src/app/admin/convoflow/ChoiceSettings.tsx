@@ -92,11 +92,11 @@ export function ChoiceSettings({ decision, routing, onChange, tr }: {
           onChange={target => routing.onChange(key, target)}
           description={key === "uncertain"
               ? tr("เมื่อไม่มีตัวเลือกที่เหมาะสม หรือคะแนนต่ำกว่าเกณฑ์", "When no option fits or the scores are below threshold.")
-              : tr("เมื่อ Decision Model ประมวลผลไม่สำเร็จ", "When the Decision Model cannot complete the decision.")} />;
+              : tr("เมื่อ AI ตอบไม่ได้เพราะระบบขัดข้อง", "When the Decision Model cannot complete the decision.")} />;
       })}
     </section>
     <details className="rounded-lg border border-border px-2.5 py-2">
-      <summary className="cursor-pointer font-medium">{tr("ตั้งค่า Decision Model", "Decision Model settings")}</summary>
+      <summary className="cursor-pointer font-medium">{tr("ตั้งค่าการตัดสินของ AI", "Decision Model settings")}</summary>
       <div className="mt-2 grid gap-2">
         <label className="grid gap-1">{tr("คำสั่งจำแนก (ไม่บังคับ)", "Classification instructions (optional)")}
           <textarea className={control} rows={3} maxLength={240} value={config.instructions}

@@ -48,7 +48,7 @@ export function ConditionSettings({ minimum, conditions, upstream, title, onChan
         : rule.kind === "keyword" ? rule.term.trim()
           ? rule.match === "contains" ? tr(`มีคำว่า “${rule.term}”`, `Contains “${rule.term}”`) : tr(`ไม่มีคำว่า “${rule.term}”`, `Excludes “${rule.term}”`)
           : tr("ระบุคำค้น", "Enter a keyword")
-        : source && branch ? `${title(source)} · ${nodeBranchName(source, branch, tr)}` : tr("เลือกผลจากโหนดก่อนหน้า", "Select an upstream result");
+        : source && branch ? `${title(source)} · ${nodeBranchName(source, branch, tr)}` : tr("เลือกผลจากขั้นตอนก่อนหน้า", "Select an upstream result");
       return <div key={index} className="min-w-0 rounded-lg border border-border">
         <button type="button" aria-expanded={expanded === index} aria-controls={`${panelId}-${index}`}
           className="flex min-h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-start font-medium hover:bg-hover focus-visible:outline-2 focus-visible:outline-brand"
@@ -66,7 +66,7 @@ export function ConditionSettings({ minimum, conditions, upstream, title, onChan
           }}>
             <option value="count">{tr("จำนวนข้อความ", "Message count")}</option>
             <option value="keyword">{tr("คำค้นในข้อความ", "Keyword in messages")}</option>
-            <option value="branch">{tr("ผลจากโหนดก่อนหน้า", "Upstream branch result")}</option>
+            <option value="branch">{tr("ผลจากขั้นตอนก่อนหน้า", "Upstream branch result")}</option>
           </select>
         </label>
         {rule.kind === "count" && <label className="grid gap-1">{tr("จำนวนข้อความขั้นต่ำ", "Minimum messages")}
@@ -86,10 +86,10 @@ export function ConditionSettings({ minimum, conditions, upstream, title, onChan
           </label>
         </>}
         {rule.kind === "branch" && <>
-          <label className="grid gap-1">{tr("โหนดต้นทาง", "Upstream node")}
+          <label className="grid gap-1">{tr("ขั้นตอนต้นทาง", "Upstream node")}
             <select className={control} value={source?.id ?? ""} onChange={event =>
               update(index, { ...rule, node_id: event.target.value || null, branch: null })}>
-              <option value="">{tr("เลือกโหนด", "Select a node")}</option>
+              <option value="">{tr("เลือกขั้นตอน", "Select a node")}</option>
               {upstream.map(node => <option key={node.id} value={node.id}>{title(node)}</option>)}
             </select>
           </label>
@@ -100,7 +100,7 @@ export function ConditionSettings({ minimum, conditions, upstream, title, onChan
               {source && branches.map(key => <option key={key} value={key}>{nodeBranchName(source, key, tr)}</option>)}
             </select>
           </label>
-          {!upstream.length && <p className="text-xs text-fg-2">{tr("เชื่อมกับโหนดที่มีผลลัพธ์เป็นกิ่งก่อน", "Connect an upstream node with branch outcomes first.")}</p>}
+          {!upstream.length && <p className="text-xs text-fg-2">{tr("ต่อกับขั้นตอนที่แยกผลเป็นกิ่งก่อน", "Connect an upstream node with branch outcomes first.")}</p>}
         </>}
         {group.rules.length > 1 && <Button variant="ghost" size="sm" className="w-fit text-danger"
           aria-label={tr(`ลบเงื่อนไข ${number}`, `Remove condition ${number}`)}

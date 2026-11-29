@@ -456,7 +456,7 @@ export function branchName(key: string, tr: Translate) {
     case "match": return tr("ตรงเงื่อนไข", "Match");
     case "no_match": return tr("ไม่ตรงเงื่อนไข", "No match");
     case "uncertain": return tr("ยังตัดสินไม่ได้", "Uncertain");
-    case "error": return tr("รัน Decision ไม่สำเร็จ", "Decision error");
+    case "error": return tr("AI ตอบไม่ได้ (ระบบขัดข้อง)", "Decision error");
     case "complaint": return tr("ร้องเรียน", "Complaint");
     case "product_info": return tr("ขอข้อมูลสินค้า", "Product information");
     case "product_usage": return tr("ถามวิธีใช้สินค้า", "Product usage");
@@ -499,4 +499,37 @@ export function initialDefinition(): Definition {
     nodes: order.slice(0, 3).reduce<Step[]>((nodes, kind) => [...nodes, newStep(kind, nodes)], []),
     edges: [{ source: "manual", target: "source", branch: null }, { source: "source", target: "window", branch: null }],
   };
+}
+
+const COLUMN = 205;
+const ROW_GAP = 48;
+
+/** Lays each input tree out left to right; a node shares its first child's row so the main path stays straight. */
+export function arrangeSteps(graph: Definition, heights: Partial<Record<string, number>> = {}): Definition {
+  const children = new Map<string, string[]>();
+  const branchOrder = (source: Step | undefined, branch: string | null) => {
+    const outputs = source ? nodeOutputs(source) : undefined;
+    return branch && outputs ? outputs.indexOf(branch) : 0;
+  };
+  const byId = new Map(graph.nodes.map(node => [node.id, node]));
+  for (const edge of [...graph.edges].sort((a, b) => branchOrder(byId.get(a.source), a.branch) - branchOrder(byId.get(b.source), b.branch))) {
+    children.set(edge.source, [...children.get(edge.source) ?? [], edge.target]);
+  }
+  const targets = new Set(graph.edges.map(edge => edge.target));
+  const roots = graph.nodes.filter(node => !targets.has(node.id))
+    .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.y - b.y);
+  const placed = new Map<string, { x: number; y: number }>();
+  let cursor = 50;
+  function place(id: string, depth: number): number {
+    const kids = (children.get(id) ?? []).filter(kid => !placed.has(kid));
+    placed.set(id, { x: depth * COLUMN, y: cursor });
+    const ys = kids.map(kid => place(kid, depth + 1));
+    const y = ys.length ? ys[0] : cursor;
+    placed.set(id, { x: depth * COLUMN, y });
+    cursor = Math.max(cursor, y + (heights[id] ?? 96) + ROW_GAP);
+    return y;
+  }
+  for (const root of roots) place(root.id, 0);
+  for (const node of graph.nodes) if (!placed.has(node.id)) place(node.id, 0);
+  return { ...graph, nodes: graph.nodes.map(node => ({ ...node, ...placed.get(node.id) })) };
 }

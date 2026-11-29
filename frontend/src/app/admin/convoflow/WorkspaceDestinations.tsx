@@ -51,7 +51,7 @@ export function WorkspaceDestinations({ workspaceId, channelId, tr }: { workspac
     {failed && <p className="mt-2 text-sm text-danger" role="alert">{tr("จัดการปลายทางไม่สำเร็จ", "Could not manage report destinations.")}</p>}
     {!failed && !items && <p className="mt-2 text-sm text-fg-2" role="status">{tr("กำลังโหลด", "Loading…")}</p>}
     {items?.length === 0 && <p className="mt-2 text-sm text-fg-2">
-      {tr("ยังไม่มี Custom API ที่รองรับการส่งรายงาน", "No report-compatible Custom APIs are available.")}
+      {tr("ยังไม่มีปลายทางที่รับรายงานได้", "No report-compatible Custom APIs are available.")}
     </p>}
     {!!items?.length && <ul className="mt-2 max-w-xl divide-y divide-border">
       {items.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
