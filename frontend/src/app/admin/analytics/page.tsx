@@ -148,6 +148,7 @@ export default function ConvoSightPage() {
   const [exporting, setExporting] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const fromUrl = useRef(true);
+  const linkedChannel = useRef("");
   const number = new Intl.NumberFormat(thai ? "th-TH" : "en");
   const calendarDate = new Intl.DateTimeFormat(thai ? "th-TH" : "en", {
     day: "numeric", month: "short", timeZone: "UTC",
@@ -187,7 +188,8 @@ export default function ConvoSightPage() {
       if (fromUrl.current && linked && rows.some(row => String(row.id) === linked)) {
         const linkedPeriod = periods.find(value => value === params.get("period"));
         if (linkedPeriod) setPeriod(linkedPeriod);
-        setChannel(params.get("channel") ?? "");
+        linkedChannel.current = params.get("channel") ?? "";
+        setChannel(linkedChannel.current);
       }
       fromUrl.current = false;
     }).catch(() => { if (!controller.signal.aborted) setLoadError("workspaces"); });
@@ -199,14 +201,26 @@ export default function ConvoSightPage() {
     const controller = new AbortController();
     workflowRequest(path, { signal: controller.signal }).then(parseReport).then(data => {
       if (!controller.signal.aborted) setReport({ path, revision: refresh, data });
-    }).catch(() => { if (!controller.signal.aborted) setLoadError(path); });
+    }).catch(() => {
+      if (controller.signal.aborted) return;
+      // A shared link may name a channel this viewer cannot open; show every channel they can instead of an error.
+      if (channel && channel === linkedChannel.current) {
+        linkedChannel.current = "";
+        setChannel("");
+        return;
+      }
+      setLoadError(path);
+    });
     return () => controller.abort();
-  }, [path, workspace, refresh]);
+  }, [path, workspace, refresh, channel]);
 
   useEffect(() => {
     if (!workspace) return;
     const url = new URL(window.location.href);
-    url.search = new URLSearchParams({ workspace, period, ...(channel ? { channel } : {}) }).toString();
+    url.searchParams.set("workspace", workspace);
+    url.searchParams.set("period", period);
+    if (channel) url.searchParams.set("channel", channel);
+    else url.searchParams.delete("channel");
     window.history.replaceState(window.history.state, "", url);
   }, [workspace, channel, period]);
 
@@ -260,12 +274,13 @@ export default function ConvoSightPage() {
     { key: "ai", color: colors.ai, label: names.ai },
   ];
   // Ninety daily points read as noise; weeks keep the shape visible.
-  const trend = data && period === "90d" ? data.daily.reduce<typeof data.daily>((weeks, day, index) => {
-    if (index % 7 === 0) return [...weeks, { ...day }];
-    const week = weeks[weeks.length - 1];
-    return [...weeks.slice(0, -1), { ...week, incoming: week.incoming + day.incoming, human: week.human + day.human, ai: week.ai + day.ai }];
+  // Weeks are counted back from the newest day, so the current week is whole and any short week is the oldest one.
+  const trend = data && period === "90d" ? data.daily.reduceRight<typeof data.daily>((weeks, day, index) => {
+    if ((data.daily.length - 1 - index) % 7 === 0) return [{ ...day }, ...weeks];
+    const [week, ...rest] = weeks;
+    return [{ ...week, day: day.day, incoming: week.incoming + day.incoming, human: week.human + day.human, ai: week.ai + day.ai }, ...rest];
   }, []) : data?.daily ?? [];
-  const peak = data?.daily.length ? data.daily.reduce((maximum, day) => day.incoming > maximum.incoming ? day : maximum) : undefined;
+  const peak = trend.length ? trend.reduce((maximum, day) => day.incoming > maximum.incoming ? day : maximum) : undefined;
   const busiest = data?.hourly.reduce((maximum, row) => row.incoming > maximum.incoming ? row : maximum);
   const timestampFormat = data && new Intl.DateTimeFormat(thai ? "th-TH" : "en", { dateStyle: "medium", timeStyle: "short", timeZone: data.timezone });
   const roomTitle = (item: ReturnType<typeof parseQueueItem>) => item.title || `${sourceName(item.kind)} #${item.threadId}`;
@@ -450,7 +465,7 @@ export default function ConvoSightPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="sight-trend" className="font-semibold">{period === "90d" ? tr("แนวโน้มรายสัปดาห์", "Weekly trend") : tr("แนวโน้มรายวัน", "Daily trend")}</h2>
             {peak && peak.incoming > 0 && <p className="m-0 text-xs text-fg-2">
-              {tr("ข้อความเข้าสูงสุด", "Peak incoming")} {calendarDate.format(new Date(peak.day))} · {number.format(peak.incoming)}
+              {period === "90d" ? tr("สัปดาห์ที่ข้อความเข้าสูงสุด เริ่ม", "Busiest week from") : tr("ข้อความเข้าสูงสุด", "Peak incoming")} {calendarDate.format(new Date(peak.day))} · {number.format(peak.incoming)}
             </p>}
           </div>
           {data.totals.incoming + data.totals.human + data.totals.ai > 0 ? <>

@@ -78,7 +78,7 @@ export function WebReportSources({ workspaceId, onChange }: { workspaceId: numbe
             <Button size="sm" variant="outline" type="button" onClick={() => setConfirming(undefined)}>{tr("ยกเลิก", "Cancel")}</Button>
             <Button size="sm" variant={source.enabled ? "stop" : "primary"} type="button" data-viewer-action-bypass="true" disabled={busy !== undefined}
               onClick={() => void change(source)}>{source.enabled ? tr("ยืนยันพักการรายงาน", "Pause reporting") : tr("ยืนยันเพิ่มในรายงาน", "Add to report")}</Button>
-          </div> : <Button variant="outline" size="sm" type="button" disabled={busy !== undefined}
+          </div> : <Button variant="outline" size="sm" type="button" data-viewer-action-bypass="true" disabled={busy !== undefined}
             onClick={() => setConfirming(source.id)} aria-label={source.enabled ? tr(`พักรายงาน ${source.name}`, `Pause reporting for ${source.name}`)
               : tr(`เพิ่ม ${source.name} ในรายงาน`, `Add ${source.name} to reports`)}>
             {source.enabled ? tr("พักการรายงาน", "Pause reporting") : tr("เพิ่มในรายงาน", "Add to reports")}

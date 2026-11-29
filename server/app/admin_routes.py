@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
@@ -135,12 +136,34 @@ def require_team_access(current_user: str, team_agent_id: Optional[int], min_rol
         )
 
 
-def analytics_teams(current_user: str, team_agent_id: Optional[int]) -> Optional[List[int]]:
-    """Teams a legacy analytics read may cover: the requested one, else every team the user can view (None means all)."""
+@dataclass(frozen=True)
+class TeamScope:
+    """Which conversations a legacy analytics read may cover."""
+    teams: List[int]
+    # Conversations recorded before teams existed have no team; like other legacy reads, they belong to the default team.
+    unassigned: bool
+
+    @property
+    def empty(self) -> bool:
+        return not self.teams and not self.unassigned
+
+    def sql(self, column: str) -> str:
+        return f"({column} = ANY(%s) OR (%s AND {column} IS NULL))"
+
+    def params(self) -> tuple:
+        return (self.teams, self.unassigned)
+
+
+def analytics_teams(current_user: str, team_agent_id: Optional[int]) -> Optional[TeamScope]:
+    """The requested team, else every team the user can view; None means every conversation."""
     if team_agent_id is not None:
         require_team_access(current_user, team_agent_id, "viewer")
-        return [team_agent_id]
-    return database.get_accessible_team_ids(current_user, "viewer")
+        return TeamScope([team_agent_id], False)
+    teams = database.get_accessible_team_ids(current_user, "viewer")
+    if teams is None:
+        return None
+    default = database.get_default_team_id()
+    return TeamScope(teams, default is not None and default in teams)
 
 
 def _require_resolved_team_access(current_user: str, team_agent_id: Optional[int], min_role: str = "viewer") -> int:
@@ -454,7 +477,8 @@ async def get_intent_statistics(
     from app.session_manager import session_manager
     from app.intent_service import STANDARD_INTENT_GROUPS
 
-    stats = session_manager.get_intent_statistics(team_ids=analytics_teams(current_user, team_agent_id))
+    scope = analytics_teams(current_user, team_agent_id)
+    stats = session_manager.get_intent_statistics(team_ids=scope and scope.teams, include_unassigned=bool(scope and scope.unassigned))
 
     # Enrich with intent group metadata (color)
     intent_groups = []
@@ -3162,8 +3186,12 @@ async def get_analytics_summary(
         period: 'today', 'week', 'month', or 'all'
     """
     try:
-        summary = database.get_analytics_summary(period, team_ids=analytics_teams(current_user, team_agent_id))
+        scope = analytics_teams(current_user, team_agent_id)
+        summary = database.get_analytics_summary(period, team_ids=scope and scope.teams,
+                                                 include_unassigned=bool(scope and scope.unassigned))
         return summary
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -3193,7 +3221,7 @@ async def get_conversations(
     """
     try:
         teams = analytics_teams(current_user, team_agent_id)
-        if teams == []:
+        if teams is not None and teams.empty:
             return {"conversations": [], "total": 0, "limit": limit, "offset": offset}
         conn = database.get_db_connection()
         cursor = conn.cursor()
@@ -3240,8 +3268,8 @@ async def get_conversations(
             params.append(topic)
 
         if teams is not None:
-            query += " AND c.team_agent_id = ANY(%s)"
-            params.append(teams)
+            query += " AND " + teams.sql("c.team_agent_id")
+            params.extend(teams.params())
 
         query += " ORDER BY c.started_at DESC LIMIT %s OFFSET %s"
         params.extend([limit, offset])
@@ -3274,8 +3302,8 @@ async def get_conversations(
             count_query += " AND ca.primary_topic = %s"
             count_params.append(topic)
         if teams is not None:
-            count_query += " AND c.team_agent_id = ANY(%s)"
-            count_params.append(teams)
+            count_query += " AND " + teams.sql("c.team_agent_id")
+            count_params.extend(teams.params())
 
         cursor.execute(count_query, count_params)
         total = cursor.fetchone()["count"]
@@ -3289,6 +3317,8 @@ async def get_conversations(
             "offset": offset
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         error_trace = traceback.format_exc()
@@ -3316,8 +3346,8 @@ async def get_conversation_detail(
         # Get conversation metadata (PostgreSQL syntax)
         if teams is not None:
             cursor.execute(
-                "SELECT * FROM conversations WHERE id = %s AND team_agent_id = ANY(%s)",
-                (conversation_id, teams)
+                "SELECT * FROM conversations WHERE id = %s AND " + teams.sql("team_agent_id"),
+                (conversation_id, *teams.params())
             )
         else:
             cursor.execute(
@@ -3403,16 +3433,14 @@ async def get_analytics_trends(
     """
     try:
         teams = analytics_teams(current_user, team_agent_id)
-        if teams == []:
-            teams = [-1]
         conn = database.get_db_connection()
         cursor = conn.cursor()
 
         # Determine number of days
         days = 7 if period == "week" else 30
 
-        team_filter = " AND team_agent_id = ANY(%s)" if teams is not None else ""
-        team_join_filter = " AND c.team_agent_id = ANY(%s)" if teams is not None else ""
+        team_filter = " AND " + teams.sql("team_agent_id") if teams is not None else ""
+        team_join_filter = " AND " + teams.sql("c.team_agent_id") if teams is not None else ""
 
         # Daily conversation volume (PostgreSQL syntax)
         cursor.execute(
@@ -3425,7 +3453,7 @@ async def get_analytics_trends(
             GROUP BY DATE(started_at)
             ORDER BY date ASC
             """,
-            (teams,) if teams is not None else None
+            teams.params() if teams is not None else None
         )
         volume_rows = cursor.fetchall()
         daily_volume = [{"date": str(row["date"]) if row["date"] else None, "count": row["count"]} for row in volume_rows]
@@ -3443,7 +3471,7 @@ async def get_analytics_trends(
             GROUP BY DATE(c.started_at)
             ORDER BY date ASC
             """,
-            (teams,) if teams is not None else None
+            teams.params() if teams is not None else None
         )
         sentiment_rows = cursor.fetchall()
         daily_sentiment = [{"date": str(row["date"]) if row["date"] else None, "sentiment": round(row["avg_sentiment"], 2) if row["avg_sentiment"] else 0} for row in sentiment_rows]
@@ -3469,7 +3497,7 @@ async def get_analytics_trends(
             ORDER BY total_conversations DESC
             LIMIT 10
             """,
-            (teams,) if teams is not None else None
+            teams.params() if teams is not None else None
         )
         agent_rows = cursor.fetchall()
         agent_performance = []
@@ -3496,6 +3524,8 @@ async def get_analytics_trends(
             "agent_performance": agent_performance
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         error_trace = traceback.format_exc()
@@ -3630,6 +3660,8 @@ async def get_sessions_by_team(
 @router.delete("/conversations", response_model=MessageResponse)
 async def delete_conversations(current_user: str = Depends(get_current_user)):
     """Delete all conversation history (messages, analytics, summaries)."""
+    # It wipes every team's history, so only an administrator of the whole system may do it.
+    require_super_admin(current_user)
     try:
         result = database.delete_all_conversations()
         return MessageResponse(

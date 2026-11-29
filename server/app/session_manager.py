@@ -233,11 +233,13 @@ class SessionManager:
             # Also update our local history tracking
             await self.update_session(session_id, {"content": message}, is_user=False)
 
-    def get_intent_statistics(self, team_agent_id: Optional[int] = None, team_ids: Optional[List[int]] = None) -> dict:
+    def get_intent_statistics(self, team_agent_id: Optional[int] = None, team_ids: Optional[List[int]] = None,
+                              include_unassigned: bool = False) -> dict:
         """Get real-time intent distribution statistics from active sessions"""
         sessions = self.get_all_sessions(team_agent_id=team_agent_id)
         if team_ids is not None:
-            sessions = [session for session in sessions if session.team_agent_id in team_ids]
+            sessions = [session for session in sessions if session.team_agent_id in team_ids
+                        or (include_unassigned and session.team_agent_id is None)]
         stats = {
             "total_active_sessions": len(sessions),
             "by_intent": {},
