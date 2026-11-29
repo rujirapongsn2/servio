@@ -722,6 +722,11 @@ export default function ConvoHubPage() {
     writeLocation(next, channel?.id ?? null);
   };
   useEffect(() => {
+    const located = readLocation();
+    setView(located.view);
+    if (located.channel) restore(located.channel);
+  }, [restore]);
+  useEffect(() => {
     const onPop = () => {
       const { view: next, channel } = readLocation();
       setView(next);
@@ -734,9 +739,6 @@ export default function ConvoHubPage() {
     if (loading || linkHandled.current) return;
     linkHandled.current = true;
     const params = new URLSearchParams(window.location.search);
-    const located = readLocation();
-    setView(located.view);
-    if (located.channel) restore(located.channel);
     const channelId = Number(params.get("line_channel_id"));
     const threadId = Number(params.get("thread_id"));
     const messageId = Number(params.get("message_id"));
@@ -769,7 +771,7 @@ export default function ConvoHubPage() {
       setSelectedTeamId(team);
       setView("legacy");
     }
-  }, [loading, teams, setSelectedTeamId, restore]);
+  }, [loading, teams, setSelectedTeamId]);
   const th = locale === "th";
   const fullHeight = view === "inbox" && !linked && !linkedLine;
   return <main className={`flex min-w-0 flex-col gap-2 ${fullHeight ? "h-[calc(100dvh-4.25rem)] sm:h-[calc(100dvh-4.75rem)] lg:h-[calc(100dvh-2rem)]" : ""}`}>
@@ -782,8 +784,8 @@ export default function ConvoHubPage() {
             .filter(([id]) => id !== "legacy" || teams.length > 0).map(([id, text]) =>
             <button key={id} type="button" aria-current={view === id ? "page" : undefined} onClick={() => go(id)}
               title={id === "legacy" ? (th ? "หน้าเดิมแบบแยกตามทีม จะเลิกใช้เมื่อย้ายครบ" : "The older per-team inbox, to be retired") : undefined}
-              className={`rounded-md px-3 py-1.5 text-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand ${view === id
-                ? "bg-muted font-semibold text-fg" : "text-fg-2 hover:text-fg"}`}>{text}</button>)}
+              className={`rounded-md px-3 py-1.5 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand ${view === id
+                ? "bg-brand/10 font-semibold text-brand" : "text-fg-2 hover:bg-muted hover:text-fg"}`}>{text}</button>)}
         </nav>
       {view === "legacy" && teams.length > 0 && <label className="flex items-center gap-2 text-sm">
         {th ? "ทีม" : "Team"}
