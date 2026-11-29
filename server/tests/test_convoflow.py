@@ -1178,3 +1178,21 @@ def test_action_step_previews_the_latest_ready_summary(client, monkeypatch):
     assert preview.json()["entry"]["action"] == {"status": "preview", "arguments": {
         "workflow_name": "Find complaints", "message_count": 1, "report": "Synthetic report"}}
     assert preview.json()["progress"]["status"] == "preview"
+
+
+def test_workflow_list_reports_schedule_and_latest_runs(client):
+    api, _, get_db = client
+    quiet = api.post(WORKFLOWS, json=draft()).json()["id"]
+    busy = api.post(WORKFLOWS, json=draft()).json()["id"]
+    api.post(f"{WORKFLOWS}/{busy}/runs", json={"revision": 1})
+    assert api.put(f"{WORKFLOWS}/{busy}/schedule", json={"revision": 1, "enabled": True}).status_code == 200
+    with get_db() as db:
+        generation = db.get(Schedule, busy).generation
+        for hours, status in [(48, "succeeded"), (24, "failed")]:
+            db.add(Job(workflow_id=busy, revision=1, generation=generation, due_at=CLOCK - timedelta(hours=hours),
+                       deliver=False, status=status))
+    rows = {row["id"]: row["activity"] for row in api.get(WORKFLOWS).json()}
+    assert rows[quiet] == {"schedule": None, "last_run_at": None, "last_job": None}
+    assert rows[busy]["schedule"]["enabled"] is True and rows[busy]["schedule"]["next_at"]
+    assert rows[busy]["last_run_at"] is not None
+    assert rows[busy]["last_job"]["status"] == "failed", "the newest scheduled round is reported"

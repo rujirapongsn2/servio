@@ -17,9 +17,11 @@ function parseDestinations(value: unknown) {
   });
 }
 
-export function WorkspaceDestinations({ workspaceId, channelId, tr }: { workspaceId: number; channelId: number; tr: Translate }) {
+export function WorkspaceDestinations({ workspaceId, channelId, tr, defaultOpen = false, onChange }: {
+  workspaceId: number; channelId: number; tr: Translate; defaultOpen?: boolean; onChange?: () => void;
+}) {
   const path = `/convoflow/workspaces/${workspaceId}/channels/${channelId}/destinations`;
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [items, setItems] = useState<ReturnType<typeof parseDestinations>>();
   const [pending, setPending] = useState<number>();
   const [failed, setFailed] = useState(false);
@@ -39,6 +41,7 @@ export function WorkspaceDestinations({ workspaceId, channelId, tr }: { workspac
     try {
       await workflowRequest(`${path}/${toolId}`, { method });
       setItems(parseDestinations(await workflowRequest(path)));
+      onChange?.();
     } catch {
       setFailed(true);
     } finally {
@@ -46,12 +49,12 @@ export function WorkspaceDestinations({ workspaceId, channelId, tr }: { workspac
     }
   }
 
-  return <details className="basis-full" onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details className="basis-full" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary className="w-fit cursor-pointer text-sm font-medium text-brand">{tr("ปลายทางรายงาน", "Report destinations")}</summary>
     {failed && <p className="mt-2 text-sm text-danger" role="alert">{tr("จัดการปลายทางไม่สำเร็จ", "Could not manage report destinations.")}</p>}
     {!failed && !items && <p className="mt-2 text-sm text-fg-2" role="status">{tr("กำลังโหลด", "Loading…")}</p>}
     {items?.length === 0 && <p className="mt-2 text-sm text-fg-2">
-      {tr("ยังไม่มีปลายทางที่รับรายงานได้", "No report-compatible Custom APIs are available.")}
+      {tr("ยังไม่มีระบบปลายทางที่รับรายงานได้ ผู้ดูแลระบบต้องเพิ่มไว้ในหน้า Custom API ก่อน", "No report-compatible Custom APIs are available. An administrator must add one on the Custom API page first.")}
     </p>}
     {!!items?.length && <ul className="mt-2 max-w-xl divide-y divide-border">
       {items.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2">

@@ -344,6 +344,31 @@ def workflow_info(row: Workflow, scope: WorkspaceWorkflow | None = None) -> dict
     return info
 
 
+def activity(db: Session, ids: list[int]) -> dict[int, dict]:
+    """What a workflow list row shows about schedule and recent runs, read in three queries."""
+    if not ids:
+        return {}
+    schedules = {row.workflow_id: row for row in db.scalars(select(Schedule).where(Schedule.workflow_id.in_(ids)))}
+    last_runs = dict(db.execute(select(Run.workflow_id, func.max(Run.at)).where(Run.workflow_id.in_(ids)).group_by(Run.workflow_id)).all())
+    newest = select(func.max(Job.id)).where(Job.workflow_id.in_(ids)).group_by(Job.workflow_id)
+    jobs = {row.workflow_id: row for row in db.scalars(select(Job).where(Job.id.in_(newest)))}
+    result = {}
+    for key in ids:
+        schedule, job, run_at = schedules.get(key), jobs.get(key), last_runs.get(key)
+        result[key] = {
+            "schedule": {"enabled": schedule.enabled, "paused_by_edit": schedule.paused_by_edit,
+                         "next_at": utc_string(schedule.next_at) if schedule.next_at else None} if schedule else None,
+            "last_run_at": utc_string(run_at) if run_at else None,
+            "last_job": {"status": job.status, "at": utc_string(job.due_at)} if job else None,
+        }
+    return result
+
+
+def listed(db: Session, rows: list[tuple[Workflow, WorkspaceWorkflow | None]]) -> list[dict]:
+    status = activity(db, [row.id for row, _ in rows])
+    return [{**workflow_info(row, scope), "activity": status[row.id]} for row, scope in rows]
+
+
 def managed_channels(actor_id: int, workspace_id: int | None = None):
     query = (select(HubChannel.id, HubChannel.name, WorkspaceChannel.workspace_id)
              .join(WorkspaceChannel, WorkspaceChannel.channel_id == HubChannel.id)
@@ -483,13 +508,13 @@ def workflows(workspace_id: int | None = Query(None, gt=0), user: str = Depends(
             rows = db.execute(select(Workflow, WorkspaceWorkflow).join(WorkspaceWorkflow).join(
                 managed, managed.c.id == WorkspaceWorkflow.channel_id,
             ).where(WorkspaceWorkflow.workspace_id == workspace_id).order_by(Workflow.id.desc()))
-            return [workflow_info(row, scope) for row, scope in rows]
+            return listed(db, [(row, scope) for row, scope in rows])
         if workspace_only_request.get():
             return []
         rows = db.scalars(select(Workflow).where(
             Workflow.owner_id == actor.id, Workflow.id.not_in(select(WorkspaceWorkflow.workflow_id)),
         ).order_by(Workflow.id.desc()))
-        return [workflow_info(row) for row in rows]
+        return listed(db, [(row, None) for row in rows])
 
 
 @router.get("/choice-defaults")

@@ -61,6 +61,19 @@ test("arranging lays the input tree out by depth and keeps the main path on one 
   assert.ok(at("keyword").y >= at("condition").y + 110, "it sits below the tallest node of the earlier tree");
 });
 
+test("arranging top to bottom stacks depths as rows and keeps the main path in one column", () => {
+  const flow = valid();
+  flow.nodes.push(step("condition", { minimum: 1, conditions: null }), step("summary", { language: "th", focus: "" }));
+  flow.edges.push(edge("window", "condition"), edge("condition", "summary", "false"));
+  const arranged = model.arrangeSteps(flow, { condition: 160 }, "down");
+  const at = id => arranged.nodes.find(node => node.id === id);
+  const path = ["manual", "source", "window", "condition", "summary"];
+  assert.equal(new Set(path.map(id => at(id).x)).size, 1);
+  const ys = path.map(id => at(id).y);
+  assert.deepEqual([...ys].sort((a, b) => a - b), ys);
+  assert.ok(at("summary").y - at("condition").y >= 160, "a row clears the tallest card above it");
+});
+
 test("If/Else validates keywords and branch references against its upstream path", () => {
   const flow = valid();
   const before = model.newStep("condition", flow.nodes);

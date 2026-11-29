@@ -29,7 +29,23 @@ export type Step = StepBase & (
 );
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
 export type WorkflowScope = { workspaceId: number; channelId: number };
-export type Workflow = { id: number; name: string; revision: number; definition: Definition; scope?: WorkflowScope };
+export type WorkflowActivity = {
+  schedule: { enabled: boolean; pausedByEdit: boolean; nextAt: string | null } | null;
+  lastRunAt: string | null;
+  lastJob: { status: string; at: string } | null;
+};
+export type Workflow = { id: number; name: string; revision: number; definition: Definition; scope?: WorkflowScope; activity?: WorkflowActivity };
+
+function parseActivity(value: unknown): WorkflowActivity | undefined {
+  if (!isRow(value)) return undefined;
+  const schedule = isRow(value.schedule) && typeof value.schedule.enabled === "boolean" ? {
+    enabled: value.schedule.enabled, pausedByEdit: value.schedule.paused_by_edit === true,
+    nextAt: typeof value.schedule.next_at === "string" ? value.schedule.next_at : null,
+  } : null;
+  const lastJob = isRow(value.last_job) && typeof value.last_job.status === "string" && typeof value.last_job.at === "string"
+    ? { status: value.last_job.status, at: value.last_job.at } : null;
+  return { schedule, lastJob, lastRunAt: typeof value.last_run_at === "string" ? value.last_run_at : null };
+}
 export type RunNodeStatus = "running" | "succeeded" | "skipped" | "failed" | "partial" | "preview";
 export type RunNodeProgress = { id: string; status: RunNodeStatus; branches: string[] };
 
@@ -190,7 +206,8 @@ export function parseWorkflow(value: unknown): Workflow {
   const scope = id(value.workspace_id) && id(value.channel_id)
     ? { workspaceId: value.workspace_id, channelId: value.channel_id } : undefined;
   return { id: value.id, name: value.name, revision: value.revision,
-    definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges }, ...(scope && { scope }) };
+    definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges }, ...(scope && { scope }),
+    ...(value.activity !== undefined && { activity: parseActivity(value.activity) }) };
 }
 
 export function parseChannels(value: unknown) {
@@ -503,9 +520,13 @@ export function initialDefinition(): Definition {
 
 const COLUMN = 205;
 const ROW_GAP = 48;
+const LANE = 200;
 
-/** Lays each input tree out left to right; a node shares its first child's row so the main path stays straight. */
-export function arrangeSteps(graph: Definition, heights: Partial<Record<string, number>> = {}): Definition {
+/**
+ * Lays each input tree out by depth; a node shares its first child's lane so the main path stays straight.
+ * "right" grows left to right (desktop); "down" grows top to bottom for narrow screens.
+ */
+export function arrangeSteps(graph: Definition, heights: Partial<Record<string, number>> = {}, direction: "right" | "down" = "right"): Definition {
   const children = new Map<string, string[]>();
   const branchOrder = (source: Step | undefined, branch: string | null) => {
     const outputs = source ? nodeOutputs(source) : undefined;
@@ -518,18 +539,31 @@ export function arrangeSteps(graph: Definition, heights: Partial<Record<string, 
   const targets = new Set(graph.edges.map(edge => edge.target));
   const roots = graph.nodes.filter(node => !targets.has(node.id))
     .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.y - b.y);
-  const placed = new Map<string, { x: number; y: number }>();
-  let cursor = 50;
+  const height = (id: string) => heights[id] ?? 96;
+  const laneSize = (id: string) => direction === "right" ? height(id) + ROW_GAP : LANE;
+  const placed = new Map<string, { depth: number; lane: number }>();
+  let cursor = direction === "right" ? 50 : 0;
   function place(id: string, depth: number): number {
     const kids = (children.get(id) ?? []).filter(kid => !placed.has(kid));
-    placed.set(id, { x: depth * COLUMN, y: cursor });
-    const ys = kids.map(kid => place(kid, depth + 1));
-    const y = ys.length ? ys[0] : cursor;
-    placed.set(id, { x: depth * COLUMN, y });
-    cursor = Math.max(cursor, y + (heights[id] ?? 96) + ROW_GAP);
-    return y;
+    placed.set(id, { depth, lane: cursor });
+    const lanes = kids.map(kid => place(kid, depth + 1));
+    const lane = lanes.length ? lanes[0] : cursor;
+    placed.set(id, { depth, lane });
+    cursor = Math.max(cursor, lane + laneSize(id));
+    return lane;
   }
   for (const root of roots) place(root.id, 0);
   for (const node of graph.nodes) if (!placed.has(node.id)) place(node.id, 0);
-  return { ...graph, nodes: graph.nodes.map(node => ({ ...node, ...placed.get(node.id) })) };
+  // Top-to-bottom rows are as tall as their tallest card.
+  const rowTop: number[] = [];
+  if (direction === "down") {
+    const tallest: number[] = [];
+    placed.forEach(({ depth }, id) => { tallest[depth] = Math.max(tallest[depth] ?? 0, height(id)); });
+    tallest.forEach((size, depth) => { rowTop[depth + 1] = (rowTop[depth] ?? 0) + (size ?? 0) + ROW_GAP; });
+    rowTop[0] = 0;
+  }
+  return { ...graph, nodes: graph.nodes.map(node => {
+    const { depth, lane } = placed.get(node.id)!;
+    return direction === "right" ? { ...node, x: depth * COLUMN, y: lane } : { ...node, x: lane, y: rowTop[depth] ?? 0 };
+  }) };
 }
