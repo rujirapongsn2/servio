@@ -16,9 +16,23 @@ const commonZones: [string, string, string][] = [
   ["Asia/Tokyo", "ญี่ปุ่น (Asia/Tokyo)", "Japan (Asia/Tokyo)"],
   ["UTC", "UTC", "UTC"],
 ];
-const otherZones = (typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [])
-  .filter(zone => !commonZones.some(([common]) => common === zone));
+// Browsers list some zones under legacy aliases (Asia/Saigon for Asia/Ho_Chi_Minh), so options are deduplicated by the zone they resolve to.
+function canonical(zone: string) {
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone;
+  } catch {
+    return zone;
+  }
+}
+const seenZones = new Set(commonZones.map(([zone]) => canonical(zone)));
+const otherZones = (typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : []).filter(zone => {
+  const key = canonical(zone);
+  if (seenZones.has(key)) return false;
+  seenZones.add(key);
+  return true;
+});
 const timeZones = [...commonZones.map(([zone]) => zone), ...otherZones];
+const zoneOption = (zone: string) => timeZones.find(option => option === zone) ?? timeZones.find(option => canonical(option) === canonical(zone));
 
 type Translate = (thai: string, english: string) => string;
 export type ScheduleStatus = "loading" | "unavailable" | "off" | "active" | "paused" | "blocked";
@@ -163,8 +177,8 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
             onChange={event => setSchedule({ ...schedule, local_time: event.target.value })} />
         </label>
         <label className="grid gap-1">{tr("เขตเวลา", "Time zone")}
-          <select className={control} value={schedule.timezone} onChange={event => setSchedule({ ...schedule, timezone: event.target.value })}>
-            {!timeZones.includes(schedule.timezone) && <option value={schedule.timezone}>{schedule.timezone}</option>}
+          <select className={control} value={zoneOption(schedule.timezone) ?? schedule.timezone} onChange={event => setSchedule({ ...schedule, timezone: event.target.value })}>
+            {!zoneOption(schedule.timezone) && <option value={schedule.timezone}>{schedule.timezone}</option>}
             {commonZones.map(([zone, th, en]) => <option key={zone} value={zone}>{tr(th, en)}</option>)}
             <optgroup label={tr("เขตเวลาอื่น", "Other time zones")}>
               {otherZones.map(zone => <option key={zone} value={zone}>{zone}</option>)}

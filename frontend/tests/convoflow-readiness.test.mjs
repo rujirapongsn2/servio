@@ -74,6 +74,15 @@ test("arranging top to bottom stacks depths as rows and keeps the main path in o
   assert.ok(at("summary").y - at("condition").y >= 160, "a row clears the tallest card above it");
 });
 
+test("a new step clears the measured height of a tall card in its column", () => {
+  const flow = { nodes: model.initialDefinition().nodes };
+  const choice = model.newStep("choice", flow.nodes);
+  flow.nodes.push(choice);
+  const next = model.newStep("choice", flow.nodes, { [choice.id]: 300 });
+  assert.equal(next.x, choice.x);
+  assert.ok(next.y >= choice.y + 300, `${next.y} should start below ${choice.y + 300}`);
+});
+
 test("If/Else validates keywords and branch references against its upstream path", () => {
   const flow = valid();
   const before = model.newStep("condition", flow.nodes);

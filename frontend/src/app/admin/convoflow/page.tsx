@@ -209,8 +209,8 @@ function VisibleSteps({ tr }: { tr: Translate }) {
   </div>;
 }
 
-function CanvasControls({ request, selectedId, initialView, onViewport, onArrange, arrangeDisabled, showMap, onToggleMap, tr }: {
-  request: FocusRequest | null; selectedId: string | null; initialView: boolean; onViewport: (viewport: Viewport) => void;
+function CanvasControls({ request, selectedId, sheetTall, initialView, onViewport, onArrange, arrangeDisabled, showMap, onToggleMap, tr }: {
+  request: FocusRequest | null; selectedId: string | null; sheetTall: boolean; initialView: boolean; onViewport: (viewport: Viewport) => void;
   onArrange: (direction: "right" | "down") => void; arrangeDisabled: boolean; showMap: boolean; onToggleMap: () => void; tr: Translate;
 }) {
   const initialized = useNodesInitialized();
@@ -272,7 +272,7 @@ function CanvasControls({ request, selectedId, initialView, onViewport, onArrang
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [domNode, getNode, getViewport, initialized, onViewport, request, selectedId, setViewport, width, height]);
+  }, [domNode, getNode, getViewport, initialized, onViewport, request, selectedId, setViewport, sheetTall, width, height]);
   return <div role="group" aria-label={tr("เครื่องมือ Canvas", "Canvas tools")} className="flex shrink-0 items-center gap-1.5">
     <div className="flex rounded-lg border border-border bg-surface">
       <Button size="iconSmall" variant="ghost" className="max-sm:size-8 rounded-s-lg rounded-e-none" disabled={!initialized}
@@ -573,7 +573,12 @@ function ActivitySummary({ activity, locale, tr }: { activity: WorkflowActivity;
       : schedule?.pausedByEdit ? <span className="text-amber-800 dark:text-amber-300">{tr("ตารางเวลาพักอยู่หลังแก้ไข", "Schedule paused after an edit")}</span>
       : <span className="text-fg-2">{tr("ไม่ได้ตั้งเวลา", "Not scheduled")}</span>}
     {failed ? <span className="text-danger">{tr("รอบตามเวลาล่าสุดไม่สำเร็จ", "Latest scheduled run failed")} · {relativeTime(lastJob.at, locale)}</span>
-      : jobIsLatest ? <span className="text-fg-2">{tr("รอบตามเวลาล่าสุด", "Latest scheduled run")} {relativeTime(lastJob.at, locale)}</span>
+      : jobIsLatest && lastJob.status === "skipped" ? <span className="text-amber-800 dark:text-amber-300">
+        {tr("รอบตามเวลาล่าสุดถูกข้าม ไม่ได้รัน", "Latest scheduled round was skipped")} · {relativeTime(lastJob.at, locale)}</span>
+      : jobIsLatest && lastJob.status === "queued" ? <span className="text-fg-2">{tr("รอบตามเวลากำลังรอคิว", "Scheduled round is queued")}</span>
+      : jobIsLatest && lastJob.status === "running" ? <span className="text-fg-2">{tr("กำลังรันรอบตามเวลา", "Scheduled round is running")}</span>
+      : jobIsLatest && lastJob.status === "succeeded" ? <span className="text-fg-2">{tr("รอบตามเวลาล่าสุดสำเร็จ", "Latest scheduled run succeeded")} · {relativeTime(lastJob.at, locale)}</span>
+      : jobIsLatest ? <span className="text-fg-2">{tr("รอบตามเวลาล่าสุด", "Latest scheduled round")} {relativeTime(lastJob.at, locale)}</span>
       : lastRunAt ? <span className="text-fg-2">{tr("รันล่าสุด", "Last run")} {relativeTime(lastRunAt, locale)}</span>
       : <span className="text-fg-2">{tr("ยังไม่เคยรัน", "Never run")}</span>}
   </span>;
@@ -597,6 +602,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const [showMap, setShowMap] = useState(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
+  const measuredHeights = useMemo(() => Object.fromEntries(Object.entries(nodeDimensions).map(([id, size]) => [id, size?.height])), [nodeDimensions]);
   // Each entry holds the graph from just before a deletion; it is only valid while nothing else has changed since.
   const [undoStack, setUndoStack] = useState<{ before: Definition; after: Definition; label: string }[]>([]);
   const [undoNotice, setUndoNotice] = useState<Definition | null>(null);
@@ -622,6 +628,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const undoable = undoStack.at(-1)?.after === definition ? undoStack.at(-1) : undefined;
+  const canUndo = !!undoable && !busy;
   const undo = useCallback(() => {
     if (!undoable || busy) return;
     setDefinition(undoable.before);
@@ -635,12 +642,13 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
       if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "z") return;
       // Text fields keep the browser's own undo.
       if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (!canUndo) return;
       event.preventDefault();
       undo();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [panel, undo]);
+  }, [canUndo, panel, undo]);
   const [stepRuns, setStepRuns] = useState<{ key: string; nodes: Map<string, StepRunState> }>({ key: "", nodes: noStepRuns });
   const [message, setMessage] = useState("");
   const [drag, setDrag] = useState<OnConnectStartParams | null>(null);
@@ -718,14 +726,18 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const needsIntegrationList = definition.nodes.some(item => item.kind === "action");
   const [integrationReload, setIntegrationReload] = useState(0);
   const integrationQuery = scope ? `?workspace_id=${scope.workspaceId}&channel_id=${scope.channelId}` : "";
+  const integrationKey = `${integrationQuery}#${integrationReload}`;
+  // The empty-list advice waits for the list that matches the current channel and reload.
+  const [loadedIntegrations, setLoadedIntegrations] = useState("");
+  const integrationsReady = loadedIntegrations === integrationKey;
   useEffect(() => {
     if (!needsIntegrationList) return;
     const abort = new AbortController();
     workflowRequest(base + "/integrations" + integrationQuery, { signal: abort.signal }).then(parseIntegrations)
-      .then(items => { if (!abort.signal.aborted) setIntegrations(items); })
-      .catch(() => { if (!abort.signal.aborted) setIntegrationError(true); });
+      .then(items => { if (!abort.signal.aborted) { setIntegrations(items); setIntegrationError(false); setLoadedIntegrations(integrationKey); } })
+      .catch(() => { if (!abort.signal.aborted) { setIntegrationError(true); setLoadedIntegrations(integrationKey); } });
     return () => abort.abort();
-  }, [needsIntegrationList, integrationQuery, integrationReload]);
+  }, [needsIntegrationList, integrationQuery, integrationKey]);
 
   function selectNode(nodeId: string | null, reveal = false) {
     setSelected(nodeId);
@@ -734,7 +746,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
 
   function addNode(kind: StepKind) {
     if (busy || !canAddStep(definition.nodes, kind)) return;
-    const draft = newStep(kind, definition.nodes);
+    const draft = newStep(kind, definition.nodes, measuredHeights);
+    forgetSize(draft.id);
     const node = scope && draft.kind === "source" ? { ...draft, channel_id: scope.channelId } : draft;
     const graph = { ...definition, nodes: [...definition.nodes, node] };
     let edges = graph.edges;
@@ -880,9 +893,20 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     selectNode(null);
   }
 
+  // A deleted step keeps its size so undo can restore it; a new step that reuses the id must be measured afresh.
+  function forgetSize(id: string) {
+    setNodeDimensions(previous => {
+      if (!(id in previous)) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+  }
+
   function duplicateNode(original: Step) {
     if (busy || !canAddStep(definition.nodes, original.kind)) return;
     const copy: Step = { ...original, id: newStep(original.kind, definition.nodes).id, x: original.x + 40, y: original.y + 40 };
+    forgetSize(copy.id);
     setDefinition({ ...definition, nodes: [...definition.nodes, copy] });
     selectNode(copy.id);
   }
@@ -1193,10 +1217,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               </p>}
             </div>
           </details>
-          <CanvasControls request={focusRequest} selectedId={selected} initialView={!viewport.current} onViewport={rememberViewport}
+          <CanvasControls request={focusRequest} selectedId={selected} sheetTall={sheetTall} initialView={!viewport.current} onViewport={rememberViewport}
             arrangeDisabled={busy || definition.nodes.length < 2}
-            onArrange={direction => changeUndoably(tr("จัดเรียงขั้นตอนแล้ว", "Layout tidied"), graph => arrangeSteps(graph,
-              Object.fromEntries(Object.entries(nodeDimensions).map(([id, size]) => [id, size?.height])), direction))}
+            onArrange={direction => changeUndoably(tr("จัดเรียงขั้นตอนแล้ว", "Layout tidied"), graph => arrangeSteps(graph, measuredHeights, direction))}
             showMap={showMap} onToggleMap={() => setShowMap(value => !value)} tr={tr} />
         </div>
         <div role="region" aria-label={tr("Canvas ของ Workflow", "Workflow canvas")} className="relative min-h-0 flex-1 bg-muted motion-reduce:[&_.animated_path]:animate-none!">
@@ -1249,7 +1272,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
             onConnect={connect}>
             <Background />
             <VisibleSteps tr={tr} />
-            {showMap && <MiniMap className="rounded-lg border border-border" pannable zoomable
+            {showMap && <MiniMap position="top-right" className="rounded-lg border border-border" pannable zoomable
               style={{ width: 148, height: 94, backgroundColor: "var(--bg-surface)" }}
               nodeColor="var(--text-secondary)" maskColor="color-mix(in srgb, var(--bg-app) 72%, transparent)"
               ariaLabel={tr("แผนที่ภาพรวม", "Workflow minimap")} />}
@@ -1362,14 +1385,14 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               {integrations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </label>
-          {!integrations.length && <p className="text-xs text-fg-2">{integrationError
+          {integrationsReady && !integrations.length && <p className="text-xs text-fg-2">{integrationError
             ? tr("โหลดรายการระบบปลายทางไม่สำเร็จ", "Integrations could not be loaded.")
             : scope ? canManageDestinations
               ? tr("ช่องทางนี้ยังไม่มีปลายทางที่อนุมัติ อนุมัติด้านล่างแล้วเลือกได้ทันที", "This channel has no approved destination yet. Approve one below to select it.")
               : tr("ช่องทางนี้ยังไม่มีปลายทางที่อนุมัติ ให้เจ้าของหรือผู้จัดการพื้นที่ทำงานอนุมัติปลายทางรายงานให้ช่องทางนี้",
                 "This channel has no approved destination. Ask the workspace owner or a manager to approve one for it.")
             : tr("เลือกได้เฉพาะระบบที่รับรายงานได้", "Only report-compatible Custom APIs are available.")}</p>}
-          {scope && canManageDestinations && !integrationError && !integrations.length &&
+          {scope && canManageDestinations && integrationsReady && !integrationError && !integrations.length &&
             <WorkspaceDestinations workspaceId={scope.workspaceId} channelId={scope.channelId} tr={tr} defaultOpen
               onChange={() => setIntegrationReload(count => count + 1)} />}
         </>}
@@ -1454,6 +1477,8 @@ export default function ConvoFlowPage() {
   const { locale } = useAdminLocale();
   const tr: Translate = (th, en) => locale === "th" ? th : en;
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
+  // Bumped on return from the editor: saving pauses schedules and runs add history, so the rows are re-read.
+  const [listVersion, setListVersion] = useState(0);
   const [scopes, setScopes] = useState<ReturnType<typeof parseScopes>>();
   const [selectedScope, setSelectedScope] = useState("");
   const [createChannel, setCreateChannel] = useState("");
@@ -1498,7 +1523,7 @@ export default function ConvoFlowPage() {
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [selectedScope]);
+  }, [selectedScope, listVersion]);
 
   async function removeWorkflow(workflow: Workflow) {
     if (deleting !== null || !window.confirm(tr(
@@ -1525,10 +1550,8 @@ export default function ConvoFlowPage() {
   if (active) return <Editor initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
     scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: Number(createChannel) } : undefined) : active.scope}
     workspaceName={workspace?.name} canManageDestinations={!!workspace?.canManageDestinations}
-    onBack={() => setActive(null)}
-    onSaved={workflow => setWorkflows(previous => [
-      { ...workflow, activity: previous.find(item => item.id === workflow.id)?.activity }, ...previous.filter(item => item.id !== workflow.id),
-    ])} />;
+    onBack={() => { setActive(null); setListVersion(version => version + 1); }}
+    onSaved={workflow => setWorkflows(previous => [workflow, ...previous.filter(item => item.id !== workflow.id)])} />;
 
   return <section className="grid min-w-0 gap-4 p-4 sm:p-6 lg:p-8">
     <div className="flex flex-wrap items-center justify-between gap-2">

@@ -484,7 +484,7 @@ export function branchName(key: string, tr: Translate) {
   }
 }
 
-export function newStep(kind: StepKind, nodes: Step[] = []): Step {
+export function newStep(kind: StepKind, nodes: Step[] = [], heights: Partial<Record<string, number>> = {}): Step {
   const peers = nodes.filter(node => node.kind === kind);
   const number = peers.length ? Math.max(...peers.map(stepNumber)) + 1 : 1;
   const ids = new Set(nodes.map(node => node.id));
@@ -493,8 +493,13 @@ export function newStep(kind: StepKind, nodes: Step[] = []): Step {
   // One column after the furthest earlier stage, so missing stages leave no empty columns.
   const earlier = nodes.filter(node => order.indexOf(node.kind) < order.indexOf(kind));
   const x = earlier.length ? Math.max(...earlier.map(node => node.x)) + 205 : 0;
+  // Below anything in this column, using measured heights so tall branch cards are cleared too.
+  const gap = 40, newHeight = 120;
   let y = 50;
-  while (nodes.some(node => Math.abs(node.x - x) < 190 && Math.abs(node.y - y) < 200)) y += 220;
+  for (let hit = nodes.find(overlaps); hit; hit = nodes.find(overlaps)) y = hit.y + (heights[hit.id] ?? newHeight) + gap;
+  function overlaps(node: Step) {
+    return Math.abs(node.x - x) < 190 && y < node.y + (heights[node.id] ?? newHeight) + gap && node.y < y + newHeight + gap;
+  }
   const base = { id: next === 1 ? kind : `${kind}-${next}`, x, y };
   switch (kind) {
     case "manual": return { ...base, kind };
