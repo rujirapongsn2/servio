@@ -77,12 +77,12 @@ export function ChannelRegistry({ onOpen }: { onOpen: (channel: Channel) => void
   const when = (iso: string) => new Date(iso).toLocaleString(th ? "th-TH" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
   const reasonText = (channel: Channel) => {
     const health = healthOf(channel);
-    if (health === "unavailable") return {
+    if (health === "unavailable") return channel.reason === null ? tr("ต้นทางไม่พร้อมใช้งาน", "The source is unavailable.") : {
       source_missing: tr("Web Chat ต้นทางถูกลบแล้ว", "The linked Web Chat was removed."),
       source_inactive: tr("Web Chat ต้นทางถูกปิดใช้งาน", "The linked Web Chat is turned off."),
       source_expired: tr("คีย์ของ Web Chat ต้นทางหมดอายุ", "The linked Web Chat key has expired."),
       team_inactive: tr("Team Agent ต้นทางหยุดทำงาน", "The linked Team Agent is not active."),
-    }[channel.reason ?? "source_missing"];
+    }[channel.reason];
     if (health === "waiting") return tr("เปิดรับข้อความแล้ว แต่ยังไม่ได้รับ Webhook จาก LINE", "Receiving is on, but LINE has not sent a webhook yet.");
     if (health === "draft") return channel.type === "line" ? tr("ยังไม่ได้เชื่อมบัญชี LINE OA", "No LINE OA connected yet.")
       : tr("การเชื่อม Facebook Messenger ยังไม่เปิดให้ใช้", "Facebook Messenger connection is not available yet.");
@@ -189,9 +189,12 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
     try {
       const data = channel ? { name } : type === "team_agent" ? { type, name, source_id: Number(sourceId) }
         : { type, name };
-      const saved = await workflowRequest(channel ? `${path}/${channel.id}` : path, { method: channel ? "PATCH" : "POST", body: JSON.stringify(data) });
+      const saved: unknown = await workflowRequest(channel ? `${path}/${channel.id}` : path, { method: channel ? "PATCH" : "POST", body: JSON.stringify(data) });
       // A new LINE channel is only a name until its account is connected, so setup continues in place.
-      onSaved(!channel && type === "line" ? parseRegistryChannels([saved])[0] : undefined);
+      // The save already succeeded, so an unreadable reply just closes the form instead of inviting a duplicate.
+      let created: Channel | undefined;
+      try { if (!channel && type === "line") created = parseRegistryChannels([saved])[0]; } catch { created = undefined; }
+      onSaved(created);
     } catch (error: unknown) {
       setError(error instanceof Error && error.message === "Channel already exists"
         ? tr("ช่องทางนี้มีอยู่แล้ว", "This channel already exists.")

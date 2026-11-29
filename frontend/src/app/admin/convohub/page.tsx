@@ -29,14 +29,17 @@ function readLocation() {
   const name = params.get("view");
   const view: View = name === "channels" || params.get("channels") === "1" ? "registry" : name === "legacy" ? "legacy" : "inbox";
   const channel = Number(params.get("channel"));
-  return { view, channel: Number.isSafeInteger(channel) && channel > 0 ? channel : null };
+  return { view, channel: Number.isSafeInteger(channel) && channel > 0 ? channel : null, library: params.get("library") === "1" };
 }
-function writeLocation(view: View, channel: number | null) {
+function writeLocation(view: View, channel: number | null, library = false, replace = false) {
   const params = new URLSearchParams();
   if (viewParam[view]) params.set("view", viewParam[view]);
   if (channel) params.set("channel", String(channel));
+  if (channel && library) params.set("library", "1");
   const query = params.toString();
-  window.history.pushState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+  const url = `${window.location.pathname}${query ? `?${query}` : ""}`;
+  if (url === `${window.location.pathname}${window.location.search}`) return;
+  if (replace) window.history.replaceState(null, "", url); else window.history.pushState(null, "", url);
 }
 type Queue = ReturnType<typeof parseQueue>;
 type Conversation = ReturnType<typeof parseConversation>;
@@ -702,76 +705,107 @@ export default function ConvoHubPage() {
   const [roomLinkFailed, setRoomLinkFailed] = useState(false);
   const [openFailed, setOpenFailed] = useState(false);
   const openChannel = useCallback((channel: Pick<RegistryChannel, "id" | "name" | "type" | "source">, library = false) => {
-    setOpenFailed(false);
     setLineTarget(undefined);
     setOpenLineLibrary(library);
     if (channel.type === "line") { setLinked(null); setLinkedLine({ id: channel.id, name: channel.name }); }
     else if (channel.source) { setLinkedLine(null); setLinked({ id: channel.source.id, teamId: channel.source.teamId, name: channel.name }); }
   }, []);
-  const restore = useCallback((id: number) => {
+  // Each navigation bumps this, so a channel fetch that resolves after the user moved on is ignored.
+  const navigation = useRef(0);
+  const settle = useCallback(() => {
+    navigation.current += 1;
+    setOpenFailed(false);
+    setLineLinkFailed(false);
+    setRoomLinkFailed(false);
+    return navigation.current;
+  }, []);
+  const current = (token: number) => token === navigation.current;
+  const restore = useCallback((id: number, library: boolean) => {
+    const token = settle();
     void workflowRequest("/convohub/registry").then(value => {
+      if (!current(token)) return;
       const channel = parseRegistryChannels(value).find(row => row.id === id && row.status === "linked");
       if (!channel) throw new Error("Channel unavailable");
-      openChannel(channel);
-    }).catch(() => setOpenFailed(true));
-  }, [openChannel]);
-  const closeChannel = () => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); };
-  const go = (next: View, channel?: Pick<RegistryChannel, "id" | "name" | "type" | "source">, library = false) => {
-    setView(next);
-    if (channel) openChannel(channel, library); else { closeChannel(); setOpenFailed(false); }
-    writeLocation(next, channel?.id ?? null);
-  };
-  useEffect(() => {
-    const located = readLocation();
-    setView(located.view);
-    if (located.channel) restore(located.channel);
-  }, [restore]);
-  useEffect(() => {
-    const onPop = () => {
-      const { view: next, channel } = readLocation();
-      setView(next);
-      if (channel) restore(channel); else { closeChannel(); setOpenFailed(false); }
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [restore]);
-  useEffect(() => {
-    if (loading || linkHandled.current) return;
-    linkHandled.current = true;
+      openChannel(channel, library);
+    }).catch(() => { if (current(token)) setOpenFailed(true); });
+  }, [openChannel, settle]);
+  // Notification links carry a thread to open; returning to one through history opens it again.
+  const openDeepLink = useCallback(() => {
     const params = new URLSearchParams(window.location.search);
     const channelId = Number(params.get("line_channel_id"));
     const threadId = Number(params.get("thread_id"));
     const messageId = Number(params.get("message_id"));
     if ([channelId, threadId, messageId].every(value => Number.isSafeInteger(value) && value > 0)) {
+      const token = settle();
       void workflowRequest("/convohub/registry").then(value => {
-        const channel: unknown = Array.isArray(value) ? value.find((row: unknown) =>
-          isRow(row) && row.id === channelId && row.type === "line" && row.status === "linked") : null;
-        if (!isRow(channel) || typeof channel.name !== "string") throw new Error("Channel unavailable");
+        if (!current(token)) return;
+        const channel = parseRegistryChannels(value).find(row => row.id === channelId && row.type === "line" && row.status === "linked");
+        if (!channel) throw new Error("Channel unavailable");
+        setLinked(null);
+        setOpenLineLibrary(false);
         setLineTarget({ threadId, messageId });
         setLinkedLine({ id: channelId, name: channel.name });
-      }).catch(() => setLineLinkFailed(true));
-      return;
+      }).catch(() => { if (current(token)) setLineLinkFailed(true); });
+      return true;
     }
     const team = Number(params.get("team_agent_id"));
     const sourceId = Number(params.get("web_source_id"));
     const conversationId = Number(params.get("conversation_id"));
     if ([team, sourceId, conversationId].every(value => Number.isSafeInteger(value) && value > 0)) {
+      const token = settle();
       const teamPath = `/team-agents/${team}/convohub`;
       void Promise.all([
         workflowRequest(`${teamPath}/channels`).then(parseChannels),
         workflowRequest(`${teamPath}/channels/${sourceId}/conversations/${conversationId}`).then(parseConversation),
       ]).then(([channels]) => {
+        if (!current(token)) return;
         const channel = channels.find(row => row.type === "web_widget" && row.id === sourceId && row.inboxAvailable);
         if (!channel) throw new Error("Source unavailable");
+        setLinkedLine(null);
         setLinked({ id: sourceId, teamId: team, name: channel.name, target: { threadId: conversationId } });
-      }).catch(() => setRoomLinkFailed(true));
-      return;
+      }).catch(() => { if (current(token)) setRoomLinkFailed(true); });
+      return true;
     }
     if (teams.some(item => item.id === team)) {
       setSelectedTeamId(team);
       setView("legacy");
+      return true;
     }
-  }, [loading, teams, setSelectedTeamId]);
+    return false;
+  }, [settle, teams, setSelectedTeamId]);
+  const closeChannel = () => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); };
+  const go = (next: View, channel?: Pick<RegistryChannel, "id" | "name" | "type" | "source">, library = false) => {
+    settle();
+    setView(next);
+    if (channel) openChannel(channel, library); else closeChannel();
+    writeLocation(next, channel?.id ?? null, library);
+  };
+  useEffect(() => {
+    const located = readLocation();
+    setView(located.view);
+    if (located.channel) restore(located.channel, located.library);
+  }, [restore]);
+  useEffect(() => {
+    const onPop = () => {
+      const { view: next, channel, library } = readLocation();
+      setView(next);
+      if (openDeepLink()) return;
+      if (channel) restore(channel, library); else { settle(); closeChannel(); }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [restore, openDeepLink, settle]);
+  useEffect(() => {
+    if (loading || linkHandled.current) return;
+    linkHandled.current = true;
+    openDeepLink();
+  }, [loading, openDeepLink]);
+  useEffect(() => {
+    if (!loading && view === "legacy" && teams.length === 0) {
+      setView("inbox");
+      writeLocation("inbox", null, false, true);
+    }
+  }, [loading, view, teams.length]);
   const th = locale === "th";
   const fullHeight = view === "inbox" && !linked && !linkedLine;
   return <main className={`flex min-w-0 flex-col gap-2 ${fullHeight ? "h-[calc(100dvh-4.25rem)] sm:h-[calc(100dvh-4.75rem)] lg:h-[calc(100dvh-2rem)]" : ""}`}>
@@ -798,7 +832,8 @@ export default function ConvoHubPage() {
     </div>
     {(linked || linkedLine) && <nav aria-label={th ? "ตำแหน่ง" : "Breadcrumb"} className="flex min-w-0 items-center gap-1.5 text-sm">
       <button type="button" className="inline-flex items-center gap-1 text-fg-2 hover:text-fg" onClick={() => go(view)}>
-        <ArrowLeft className="size-4" aria-hidden />{view === "registry" ? (th ? "ช่องทาง" : "Channels") : (th ? "กล่องข้อความรวม" : "Unified inbox")}</button>
+        <ArrowLeft className="size-4" aria-hidden />{{ inbox: th ? "กล่องข้อความรวม" : "Unified inbox", registry: th ? "ช่องทาง" : "Channels",
+          legacy: th ? "กล่องข้อความทีมเดิม" : "Existing team inbox" }[view]}</button>
       <span aria-hidden className="text-fg-2">/</span>
       <span aria-current="page" className="min-w-0 truncate font-medium">{linked?.name ?? linkedLine?.name}</span>
     </nav>}
