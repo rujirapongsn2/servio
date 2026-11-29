@@ -26,6 +26,8 @@ export function WebReportSources({ workspaceId, onChange }: { workspaceId: numbe
   const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState(false);
   const [message, setMessage] = useState<"enabled" | "paused">();
+  // Pausing or adding changes what every viewer of this workspace report counts, so it is confirmed in place first.
+  const [confirming, setConfirming] = useState<number>();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -38,6 +40,7 @@ export function WebReportSources({ workspaceId, onChange }: { workspaceId: numbe
   async function change(source: NonNullable<typeof sources>[number]) {
     if (busy !== undefined) return;
     setBusy(source.id);
+    setConfirming(undefined);
     setError(false);
     setMessage(undefined);
     try {
@@ -66,11 +69,20 @@ export function WebReportSources({ workspaceId, onChange }: { workspaceId: numbe
             <p className="m-0 font-medium">{source.name}</p>
             <p className="m-0 text-xs text-fg-2">{source.team}</p>
           </div>
-          <Button variant="outline" size="sm" type="button" data-viewer-action-bypass="true" disabled={busy !== undefined}
-            onClick={() => void change(source)} aria-label={source.enabled ? tr(`พักรายงาน ${source.name}`, `Pause reporting for ${source.name}`)
+          {confirming === source.id ? <div role="group" aria-label={source.name} className="flex basis-full flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2">
+            <p className="m-0 min-w-0 flex-1 text-sm">{source.enabled
+              ? tr(`หยุดนับ ${source.name} ในรายงานนี้? ทุกคนที่ดูรายงานของพื้นที่ทำงานนี้จะไม่เห็นตัวเลขของช่องทางนี้อีก`,
+                `Stop counting ${source.name} in this report? Everyone viewing this workspace report will stop seeing its numbers.`)
+              : tr(`เริ่มนับ ${source.name} ในรายงานนี้? ทุกคนที่ดูรายงานของพื้นที่ทำงานนี้จะเห็นตัวเลขของช่องทางนี้`,
+                `Start counting ${source.name} in this report? Everyone viewing this workspace report will see its numbers.`)}</p>
+            <Button size="sm" variant="outline" type="button" onClick={() => setConfirming(undefined)}>{tr("ยกเลิก", "Cancel")}</Button>
+            <Button size="sm" variant={source.enabled ? "stop" : "primary"} type="button" data-viewer-action-bypass="true" disabled={busy !== undefined}
+              onClick={() => void change(source)}>{source.enabled ? tr("ยืนยันพักการรายงาน", "Pause reporting") : tr("ยืนยันเพิ่มในรายงาน", "Add to report")}</Button>
+          </div> : <Button variant="outline" size="sm" type="button" disabled={busy !== undefined}
+            onClick={() => setConfirming(source.id)} aria-label={source.enabled ? tr(`พักรายงาน ${source.name}`, `Pause reporting for ${source.name}`)
               : tr(`เพิ่ม ${source.name} ในรายงาน`, `Add ${source.name} to reports`)}>
             {source.enabled ? tr("พักการรายงาน", "Pause reporting") : tr("เพิ่มในรายงาน", "Add to reports")}
-          </Button>
+          </Button>}
         </div>)}</div>}
     </div>
   </details>;

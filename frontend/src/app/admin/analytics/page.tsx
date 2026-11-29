@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlarmClock, Bot, Clock3, Download, Inbox, MessageSquare, RefreshCw, Timer, Users } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/Button";
@@ -147,6 +147,7 @@ export default function ConvoSightPage() {
   const [exportError, setExportError] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const fromUrl = useRef(true);
   const number = new Intl.NumberFormat(thai ? "th-TH" : "en");
   const calendarDate = new Intl.DateTimeFormat(thai ? "th-TH" : "en", {
     day: "numeric", month: "short", timeZone: "UTC",
@@ -178,7 +179,17 @@ export default function ConvoSightPage() {
       if (controller.signal.aborted) return;
       const rows = value.map(parseChannel);
       setWorkspaces(rows);
-      setWorkspace(current => rows.some(row => String(row.id) === current) ? current : String(rows[0]?.id ?? ""));
+      // A shared link opens the same workspace, channel and period; later reloads keep what the user picked.
+      const params = new URLSearchParams(window.location.search);
+      const linked = fromUrl.current ? params.get("workspace") : null;
+      setWorkspace(current => rows.some(row => String(row.id) === current) ? current
+        : rows.some(row => String(row.id) === linked) ? String(linked) : String(rows[0]?.id ?? ""));
+      if (fromUrl.current && linked && rows.some(row => String(row.id) === linked)) {
+        const linkedPeriod = periods.find(value => value === params.get("period"));
+        if (linkedPeriod) setPeriod(linkedPeriod);
+        setChannel(params.get("channel") ?? "");
+      }
+      fromUrl.current = false;
     }).catch(() => { if (!controller.signal.aborted) setLoadError("workspaces"); });
     return () => controller.abort();
   }, [refresh]);
@@ -191,6 +202,13 @@ export default function ConvoSightPage() {
     }).catch(() => { if (!controller.signal.aborted) setLoadError(path); });
     return () => controller.abort();
   }, [path, workspace, refresh]);
+
+  useEffect(() => {
+    if (!workspace) return;
+    const url = new URL(window.location.href);
+    url.search = new URLSearchParams({ workspace, period, ...(channel ? { channel } : {}) }).toString();
+    window.history.replaceState(window.history.state, "", url);
+  }, [workspace, channel, period]);
 
   const error = loadError === "workspaces" || loadError === path;
 
@@ -219,26 +237,21 @@ export default function ConvoSightPage() {
   const outbound = data ? data.totals.human + data.totals.ai : 0;
   const aiShare = data && outbound > 0 ? new Intl.NumberFormat(thai ? "th-TH" : "en", { style: "percent" }).format(data.totals.ai / outbound) : null;
   const firstReplyDetail = data && data.totals.samples > 0 ? [
-    `P90 ${duration(data.totals.p90)} · ${tr("เฉลี่ย", "Avg.")} ${duration(data.totals.firstReply)}`,
+    tr(`9 ใน 10 ห้องภายใน ${duration(data.totals.p90)} · เฉลี่ย ${duration(data.totals.firstReply)}`,
+      `9 in 10 within ${duration(data.totals.p90)} · avg. ${duration(data.totals.firstReply)}`),
     tr(`คำนวณจาก ${number.format(data.totals.samples)} ห้อง`, `From ${number.format(data.totals.samples)} conversations`),
   ] : [tr(`ห้องที่ใช้คำนวณ ${number.format(data?.totals.samples ?? 0)} ห้อง`, `${number.format(data?.totals.samples ?? 0)} conversations sampled`)];
-  const headline = data ? [
-    { label: tr("ห้องรอตอบ", "Rooms awaiting reply"), value: number.format(data.totals.awaiting), icon: Clock3, detail: [] },
-    data.totals.overdue === null || data.targetSeconds === null
-      ? { label: tr("ห้องเกินเวลาตอบเป้าหมาย", "Rooms over reply target"), value: tr("ยังไม่ตั้งเป้าหมาย", "No target set"), icon: AlarmClock,
-        muted: true, detail: [tr("เลือกเป้าหมายในตัวกรองด้านบน", "Choose a target in the filters above")] }
-      : { label: tr("ห้องเกินเวลาตอบเป้าหมาย", "Rooms over reply target"), value: number.format(data.totals.overdue), icon: AlarmClock,
-        detail: [tr(`เป้าหมาย ${duration(data.targetSeconds)}`, `Target ${duration(data.targetSeconds)}`)] },
+  const periodCards = data ? [
     { label: tr("บทสนทนาที่มีข้อความเข้า", "Conversations with incoming messages"), value: number.format(data.totals.conversations), icon: Inbox, detail: [] },
     data.totals.samples > 0
-      ? { label: tr("เวลาตอบครั้งแรก", "First reply time"), value: `P50 ${duration(data.totals.p50)}`, icon: Timer, detail: firstReplyDetail }
+      ? { label: tr("ครึ่งหนึ่งได้คำตอบแรกภายใน", "Half got a first reply within"), value: duration(data.totals.p50), icon: Timer, detail: firstReplyDetail }
       : { label: tr("เวลาตอบครั้งแรก", "First reply time"), value: tr("ข้อมูลไม่พอคำนวณ", "Not enough data"), icon: Timer, muted: true, detail: firstReplyDetail },
+    { label: tr("ข้อความเข้า", "Incoming messages"), value: number.format(data.totals.incoming), icon: MessageSquare, detail: [] },
+    { label: tr("คำตอบจากเจ้าหน้าที่", "Human replies"), value: number.format(data.totals.human), icon: Users, detail: [] },
+    { label: tr("คำตอบจาก AI", "AI replies"), value: number.format(data.totals.ai), icon: Bot,
+      detail: aiShare ? [tr(`${aiShare} ของคำตอบทั้งหมด`, `${aiShare} of replies`)] : [] },
   ] : [];
-  const volume = data ? [
-    { label: tr("ข้อความเข้า", "Incoming messages"), value: number.format(data.totals.incoming), icon: MessageSquare },
-    { label: tr("คำตอบจากเจ้าหน้าที่", "Human replies"), value: number.format(data.totals.human), icon: Users },
-    { label: tr("คำตอบจาก AI", "AI replies"), value: number.format(data.totals.ai), icon: Bot, detail: aiShare ? tr(`${aiShare} ของคำตอบ`, `${aiShare} of replies`) : undefined },
-  ] : [];
+  const longestWait = data?.queue.items.reduce((longest, item) => Math.max(longest, item.waitingSeconds), 0) ?? 0;
   const names = { incoming: tr("ข้อความเข้า", "Incoming"), human: tr("เจ้าหน้าที่", "Human replies"), ai: tr("AI", "AI replies") };
   const colors = { incoming: "var(--brand)", human: "#078567", ai: "#8b5bd1" };
   const series = [
@@ -246,6 +259,12 @@ export default function ConvoSightPage() {
     { key: "human", color: colors.human, label: names.human },
     { key: "ai", color: colors.ai, label: names.ai },
   ];
+  // Ninety daily points read as noise; weeks keep the shape visible.
+  const trend = data && period === "90d" ? data.daily.reduce<typeof data.daily>((weeks, day, index) => {
+    if (index % 7 === 0) return [...weeks, { ...day }];
+    const week = weeks[weeks.length - 1];
+    return [...weeks.slice(0, -1), { ...week, incoming: week.incoming + day.incoming, human: week.human + day.human, ai: week.ai + day.ai }];
+  }, []) : data?.daily ?? [];
   const peak = data?.daily.length ? data.daily.reduce((maximum, day) => day.incoming > maximum.incoming ? day : maximum) : undefined;
   const busiest = data?.hourly.reduce((maximum, row) => row.incoming > maximum.incoming ? row : maximum);
   const timestampFormat = data && new Intl.DateTimeFormat(thai ? "th-TH" : "en", { dateStyle: "medium", timeStyle: "short", timeZone: data.timezone });
@@ -255,7 +274,7 @@ export default function ConvoSightPage() {
     <header className="flex flex-wrap items-end justify-between gap-3">
       <div>
         <h1 className="text-2xl font-semibold">ConvoSight</h1>
-        <p className="m-0 text-sm text-fg-2">{tr("ภาพรวมการสื่อสารของ Workspace แยกตามช่องทางและทีม AI", "Workspace communication by channel and AI team")}</p>
+        <p className="m-0 text-sm text-fg-2">{tr("ห้องที่รอเราตอนนี้ และการตอบลูกค้าในช่วงที่เลือก แยกตามช่องทางและทีม AI", "Rooms waiting now and how customers were answered, by channel and AI team")}</p>
       </div>
       <div className="flex flex-wrap gap-2">
         <Button asChild variant="ghost" className="[[data-workspace-only='1']_&]:hidden [[data-operator-only='1']_&]:hidden">
@@ -267,8 +286,8 @@ export default function ConvoSightPage() {
       </div>
     </header>
 
-    {Boolean(workspaces?.length) && <div className={`${card} grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-4`}>
-      <label className="min-w-0 text-sm">Workspace
+    {Boolean(workspaces?.length) && <div className={`${card} grid grid-cols-2 gap-3 p-3 sm:p-4 xl:grid-cols-4`}>
+      <label className="min-w-0 text-sm">{tr("พื้นที่ทำงาน", "Workspace")}
         <select className={input} value={workspace} onChange={event => {
           setWorkspace(event.target.value); setChannel(""); setLoadError(undefined); setExportError(false);
         }}>{workspaces?.map(row => <option value={row.id} key={row.id}>{row.name}</option>)}</select>
@@ -311,8 +330,10 @@ export default function ConvoSightPage() {
     {error && <div role="alert" className={`${card} flex flex-wrap items-center gap-2 p-4 text-sm text-danger`}>
       {tr("โหลดรายงานไม่สำเร็จ โปรดตรวจสิทธิ์หรือเลือกช่องทางใหม่", "Could not load the report. Check access or select another channel.")}
       <Button variant="outline" size="sm" onClick={() => {
-        setLoadError(undefined); setReport(undefined); setChannel(""); setRefresh(count => count + 1);
+        setLoadError(undefined); setReport(undefined); setRefresh(count => count + 1);
       }}>{tr("ลองอีกครั้ง", "Retry")}</Button>
+      {channel && <Button variant="ghost" size="sm" onClick={() => { setLoadError(undefined); setChannel(""); }}>
+        {tr("ดูทุกช่องทาง", "Show all channels")}</Button>}
     </div>}
     {(!workspaces || (workspace && !data)) && !error &&
       <p role="status" className="text-sm text-fg-2">{tr("กำลังโหลดรายงาน…", "Loading report…")}</p>}
@@ -324,31 +345,30 @@ export default function ConvoSightPage() {
       {data.breakdown.length === 0 ? <p className={`${card} p-4 text-sm text-fg-2`}>
         {tr("ยังไม่มีช่องทางในรายงาน Workspace นี้", "No reporting channels in this workspace yet.")}
       </p> : <>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {headline.map(({ label, value, icon: Icon, detail, muted }) => <div className={`${card} min-w-0 p-3 sm:p-4`} key={label}>
-            <p className="m-0 flex items-start gap-2 text-sm text-fg-2"><Icon size={16} className="mt-0.5 shrink-0 text-brand" aria-hidden />{label}</p>
-            <p className={`m-0 mt-2 font-semibold tabular-nums ${muted ? "text-base text-fg-2" : "text-2xl"}`}>{value}</p>
-            {detail.map(line => <p className="m-0 text-xs text-fg-2" key={line}>{line}</p>)}
-          </div>)}
-        </div>
-        <div className="flex flex-wrap items-start justify-between gap-2 text-xs text-fg-2">
-          <div className="min-w-0 space-y-0.5">
-            <p className="m-0">{tr("อัปเดตเมื่อ", "Updated")} {timestampFormat?.format(new Date(data.asOf))} ({data.timezone})
-              {" · "}{tr("ช่วงรายงาน", "Period")} {calendarDate.format(new Date(data.firstDay))} – {calendarDate.format(new Date(data.lastDay))}</p>
-            <p className="m-0 break-words">{tr("ช่องทางในรายงาน", "Channels in report")}: {data.breakdown.map(row => `${row.name} (${sourceName(row.kind)})`).join(", ")}</p>
+        <section className="space-y-3" aria-labelledby="sight-now">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 id="sight-now" className="m-0 text-lg font-semibold">{tr("ตอนนี้", "Right now")}</h2>
+              <p className="m-0 text-xs text-fg-2">{tr("อัปเดตเมื่อ", "Updated")} {timestampFormat?.format(new Date(data.asOf))} ({data.timezone})</p>
+            </div>
+            <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={() => setRefresh(count => count + 1)}>
+              <RefreshCw aria-hidden className={refreshing ? "animate-spin" : undefined} />{refreshing ? tr("กำลังอัปเดต…", "Refreshing…") : tr("อัปเดตข้อมูล", "Refresh")}
+            </Button>
           </div>
-          <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={() => setRefresh(count => count + 1)}>
-            <RefreshCw aria-hidden className={refreshing ? "animate-spin" : undefined} />{refreshing ? tr("กำลังอัปเดต…", "Refreshing…") : tr("อัปเดตข้อมูล", "Refresh")}
-          </Button>
-        </div>
-        <div className="grid grid-cols-3 gap-2 sm:gap-3">
-          {volume.map(({ label, value, icon: Icon, detail }) => <div className={`${card} min-w-0 px-3 py-2`} key={label}>
-            <p className="m-0 flex items-start gap-1.5 text-xs text-fg-2"><Icon size={14} className="mt-0.5 shrink-0" aria-hidden />{label}</p>
-            <p className="m-0 mt-1 text-lg font-semibold tabular-nums">{value}</p>
-            {detail && <p className="m-0 text-xs text-fg-2">{detail}</p>}
-          </div>)}
-        </div>
-
+          <div className={`${card} flex flex-wrap items-center gap-x-8 gap-y-3 px-4 py-3`}>
+            <p className="m-0 flex items-center gap-2"><Clock3 size={18} aria-hidden className={data.totals.awaiting ? "text-amber-700 dark:text-amber-300" : "text-fg-2"} />
+              <span className="text-2xl font-semibold tabular-nums">{number.format(data.totals.awaiting)}</span>
+              <span className="text-sm text-fg-2">{tr("ห้องรอตอบ", "rooms awaiting reply")}</span></p>
+            {data.totals.overdue === null || data.targetSeconds === null
+              ? <p className="m-0 flex items-center gap-2 text-sm text-fg-2"><AlarmClock size={18} aria-hidden />
+                {tr("ยังไม่ตั้งเป้าหมายเวลาตอบ เลือกได้ในตัวกรองด้านบน", "No reply target yet. Pick one in the filters above.")}</p>
+              : <p className="m-0 flex items-center gap-2"><AlarmClock size={18} aria-hidden className={data.totals.overdue ? "text-danger" : "text-fg-2"} />
+                <span className={`text-2xl font-semibold tabular-nums ${data.totals.overdue ? "text-danger" : ""}`}>{number.format(data.totals.overdue)}</span>
+                <span className="text-sm text-fg-2">{tr(`ห้องเกินเป้า ${duration(data.targetSeconds)}`, `over the ${duration(data.targetSeconds)} target`)}</span></p>}
+            {longestWait > 0 && <p className="m-0 flex items-center gap-2"><Timer size={18} aria-hidden className="text-fg-2" />
+              <span className="text-sm text-fg-2">{tr("รอนานสุด", "Longest wait")}</span>
+              <span className="text-lg font-semibold tabular-nums">{duration(longestWait)}</span></p>}
+          </div>
         <section className={`${card} min-w-0 overflow-hidden`} aria-labelledby="sight-queue">
           <div className="flex flex-wrap items-baseline justify-between gap-2 px-4 py-3">
             <h2 id="sight-queue" className="font-semibold">{tr("คิวที่ต้องตอบ", "Reply queue")}</h2>
@@ -396,10 +416,39 @@ export default function ConvoSightPage() {
             </div>
           </>}
         </section>
+        </section>
+
+        <section className="space-y-3" aria-labelledby="sight-period">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+            <h2 id="sight-period" className="m-0 text-lg font-semibold">
+              {tr("ช่วง", "Period")} {calendarDate.format(new Date(data.firstDay))} – {calendarDate.format(new Date(data.lastDay))}</h2>
+            <p className="m-0 text-xs text-fg-2">{data.breakdown.map(row => `${row.name} (${sourceName(row.kind)})`).join(" · ")}</p>
+          </div>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            {periodCards.map(({ label, value, icon: Icon, detail, muted }) => <div className={`${card} min-w-0 p-3`} key={label}>
+              <p className="m-0 flex items-start gap-2 text-sm text-fg-2"><Icon size={16} className="mt-0.5 shrink-0" aria-hidden />{label}</p>
+              <p className={`m-0 mt-1.5 font-semibold tabular-nums ${muted ? "text-base text-fg-2" : "text-xl"}`}>{value}</p>
+              {detail.map(line => <p className="m-0 text-xs text-fg-2" key={line}>{line}</p>)}
+            </div>)}
+          </div>
+          <details className="text-sm text-fg-2">
+            <summary className="w-fit cursor-pointer font-medium text-brand">{tr("ตัวเลขเหล่านี้นับอย่างไร", "How these numbers are counted")}</summary>
+            <dl className="mt-2 grid max-w-3xl gap-2">
+              <div><dt className="font-medium text-fg">{tr("ห้องรอตอบ", "Rooms awaiting reply")}</dt>
+                <dd className="m-0">{tr("ห้องที่ลูกค้าส่งข้อความมาแล้วยังไม่มีคำตอบ นับ ณ ตอนนี้ ไม่ขึ้นกับช่วงเวลาที่เลือก",
+                  "Rooms where the customer's latest message has no reply yet, counted now regardless of the period.")}</dd></div>
+              <div><dt className="font-medium text-fg">{tr("เวลาตอบครั้งแรก", "First reply time")}</dt>
+                <dd className="m-0">{tr("นับจากข้อความแรกของลูกค้าในรอบนั้นจนถึงคำตอบแรกจากเจ้าหน้าที่หรือ AI ข้อความที่ส่งซ้ำระหว่างรอไม่เริ่มนับใหม่ ห้องที่ยังไม่ได้คำตอบไม่นำมาคำนวณ",
+                  "From the customer's first message in a round to the first reply by staff or AI. Repeats while waiting do not restart the clock; unanswered rooms are left out.")}</dd></div>
+              <div><dt className="font-medium text-fg">{tr("ครึ่งหนึ่ง / 9 ใน 10", "Half / 9 in 10")}</dt>
+                <dd className="m-0">{tr("เรียงเวลาตอบของทุกห้องจากเร็วไปช้า ครึ่งหนึ่งคือเวลาที่ห้องครึ่งแรกได้คำตอบ 9 ใน 10 คือเวลาที่ 90% ของห้องได้คำตอบ (P50 และ P90)",
+                  "Sort every room's reply time; half is the time by which the faster half was answered, 9 in 10 the time by which 90% were (P50 and P90).")}</dd></div>
+            </dl>
+          </details>
 
         <section className={`${card} min-w-0 p-4`} aria-labelledby="sight-trend">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="sight-trend" className="font-semibold">{tr("แนวโน้มการสื่อสาร", "Communication trend")}</h2>
+            <h2 id="sight-trend" className="font-semibold">{period === "90d" ? tr("แนวโน้มรายสัปดาห์", "Weekly trend") : tr("แนวโน้มรายวัน", "Daily trend")}</h2>
             {peak && peak.incoming > 0 && <p className="m-0 text-xs text-fg-2">
               {tr("ข้อความเข้าสูงสุด", "Peak incoming")} {calendarDate.format(new Date(peak.day))} · {number.format(peak.incoming)}
             </p>}
@@ -411,12 +460,14 @@ export default function ConvoSightPage() {
             </div>
             <div className="h-60 min-w-0">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={data.daily} margin={{ top: 8, right: 12, bottom: 4, left: 0 }}>
+                <LineChart data={trend} margin={{ top: 8, right: 12, bottom: 4, left: 0 }}>
                   <CartesianGrid vertical={false} stroke="var(--hairline)" />
                   <XAxis dataKey="day" tickFormatter={value => calendarDate.format(new Date(value))} minTickGap={26} tick={{ fontSize: 11 }} />
                   <YAxis allowDecimals={false} width={34} tick={{ fontSize: 11 }} />
-                  <Tooltip labelFormatter={value => calendarDate.format(new Date(String(value)))} />
-                  {series.map(item => <Line key={item.key} type="monotone" dataKey={item.key} name={item.label}
+                  <Tooltip labelFormatter={value => period === "90d"
+                    ? tr(`สัปดาห์ที่เริ่ม ${calendarDate.format(new Date(String(value)))}`, `Week of ${calendarDate.format(new Date(String(value)))}`)
+                    : calendarDate.format(new Date(String(value)))} />
+                  {series.map(item => <Line key={item.key} type="linear" dataKey={item.key} name={item.label}
                     stroke={item.color} strokeWidth={2} dot={false} isAnimationActive={false} />)}
                 </LineChart>
               </ResponsiveContainer>
@@ -426,7 +477,7 @@ export default function ConvoSightPage() {
 
         <section className={`${card} min-w-0 p-4`} aria-labelledby="sight-hours">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="sight-hours" className="font-semibold">{tr("ช่วงเวลาที่มีข้อความเข้าหนาแน่น", "Busy hours")}</h2>
+            <h2 id="sight-hours" className="font-semibold">{tr("ข้อความเข้าตามชั่วโมง (รวมทั้งช่วง)", "Incoming by hour (whole period)")}</h2>
             {busiest && busiest.incoming > 0 && <p className="m-0 text-xs text-fg-2">
               {tr("หนาแน่นที่สุด", "Busiest")} {hourRange(busiest.hour)} · {number.format(busiest.incoming)} {tr("ข้อความ", "messages")}
             </p>}
@@ -449,8 +500,8 @@ export default function ConvoSightPage() {
             <table className="w-full whitespace-nowrap text-left text-sm tabular-nums">
               <thead className="bg-app text-xs text-fg-2">
                 <tr>{[tr("ช่องทาง", "Channel"), tr("บทสนทนา", "Conversations"), names.incoming, names.human, names.ai,
-                  tr("รอตอบตอนนี้", "Awaiting now"), tr("เกินเป้าหมาย", "Overdue"), tr("ตอบครั้งแรกเฉลี่ย", "Avg. first reply"),
-                  "P50", "P90"].map(label =>
+                  tr("รอตอบตอนนี้", "Awaiting now"), tr("เกินเป้าหมาย", "Overdue"),
+                  tr("ครึ่งหนึ่งได้คำตอบแรกภายใน", "Half replied within")].map(label =>
                   <th key={label} scope="col" className="px-4 py-2 font-medium">{label}</th>)}</tr>
               </thead>
               <tbody className="divide-y divide-hairline">{data.breakdown.map(row =>
@@ -462,19 +513,19 @@ export default function ConvoSightPage() {
                   <td className="px-4 py-3">{number.format(row.ai)}</td>
                   <td className="px-4 py-3">{number.format(row.awaiting)}</td>
                   <td className="px-4 py-3">{row.overdue === null ? "—" : number.format(row.overdue)}</td>
-                  <td className="px-4 py-3">{duration(row.firstReply)}</td>
-                  <td className="px-4 py-3">{duration(row.p50)}</td>
-                  <td className="px-4 py-3">{duration(row.p90)}</td>
+                  <td className="px-4 py-3" title={row.p50 === null ? undefined
+                    : tr(`9 ใน 10 ภายใน ${duration(row.p90)} · เฉลี่ย ${duration(row.firstReply)}`, `9 in 10 within ${duration(row.p90)} · avg. ${duration(row.firstReply)}`)}>
+                    {duration(row.p50)}</td>
                 </tr>)}</tbody>
             </table>
           </div>
         </section>
         {data.teams.length > 0 && <section className={`${card} min-w-0 overflow-hidden`} aria-labelledby="sight-teams">
-          <h2 id="sight-teams" className="px-4 py-3 font-semibold">{tr("คำตอบแยกตาม Team Agent", "Replies by Team Agent")}</h2>
+          <h2 id="sight-teams" className="px-4 py-3 font-semibold">{tr("คำตอบแยกตามทีม AI", "Replies by Team Agent")}</h2>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm tabular-nums">
               <thead className="bg-app text-xs text-fg-2"><tr>
-                <th scope="col" className="px-4 py-2 font-medium">Team Agent</th>
+                <th scope="col" className="px-4 py-2 font-medium">{tr("ทีม AI", "Team Agent")}</th>
                 <th scope="col" className="px-4 py-2 font-medium">{tr("ประเภทช่องทาง", "Channel type")}</th>
                 <th scope="col" className="px-4 py-2 font-medium">{names.ai}</th>
               </tr></thead>
@@ -487,6 +538,7 @@ export default function ConvoSightPage() {
           {data.totals.ai > data.teams.reduce((sum, team) => sum + team.ai, 0) &&
             <p className="px-4 text-xs text-fg-2">{tr("ยอดรวม AI รวมคำตอบเดิมที่ไม่มีข้อมูลระบุทีม", "AI totals include historical replies without a recorded team.")}</p>}
         </section>}
+        </section>
       </>}
     </>}
   </section>;

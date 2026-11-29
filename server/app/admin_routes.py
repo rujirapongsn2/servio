@@ -135,6 +135,14 @@ def require_team_access(current_user: str, team_agent_id: Optional[int], min_rol
         )
 
 
+def analytics_teams(current_user: str, team_agent_id: Optional[int]) -> Optional[List[int]]:
+    """Teams a legacy analytics read may cover: the requested one, else every team the user can view (None means all)."""
+    if team_agent_id is not None:
+        require_team_access(current_user, team_agent_id, "viewer")
+        return [team_agent_id]
+    return database.get_accessible_team_ids(current_user, "viewer")
+
+
 def _require_resolved_team_access(current_user: str, team_agent_id: Optional[int], min_role: str = "viewer") -> int:
     """Authorize an explicit team or the legacy default before reading its data."""
     if team_agent_id is None:
@@ -446,8 +454,7 @@ async def get_intent_statistics(
     from app.session_manager import session_manager
     from app.intent_service import STANDARD_INTENT_GROUPS
 
-    require_team_access(current_user, team_agent_id, "viewer")
-    stats = session_manager.get_intent_statistics(team_agent_id=team_agent_id)
+    stats = session_manager.get_intent_statistics(team_ids=analytics_teams(current_user, team_agent_id))
 
     # Enrich with intent group metadata (color)
     intent_groups = []
@@ -3155,8 +3162,7 @@ async def get_analytics_summary(
         period: 'today', 'week', 'month', or 'all'
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
-        summary = database.get_analytics_summary(period, team_agent_id=team_agent_id)
+        summary = database.get_analytics_summary(period, team_ids=analytics_teams(current_user, team_agent_id))
         return summary
     except Exception as e:
         raise HTTPException(
@@ -3186,7 +3192,9 @@ async def get_conversations(
         topic: Filter by primary topic
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
+        teams = analytics_teams(current_user, team_agent_id)
+        if teams == []:
+            return {"conversations": [], "total": 0, "limit": limit, "offset": offset}
         conn = database.get_db_connection()
         cursor = conn.cursor()
 
@@ -3231,9 +3239,9 @@ async def get_conversations(
             query += " AND ca.primary_topic = %s"
             params.append(topic)
 
-        if team_agent_id is not None:
-            query += " AND c.team_agent_id = %s"
-            params.append(team_agent_id)
+        if teams is not None:
+            query += " AND c.team_agent_id = ANY(%s)"
+            params.append(teams)
 
         query += " ORDER BY c.started_at DESC LIMIT %s OFFSET %s"
         params.extend([limit, offset])
@@ -3265,9 +3273,9 @@ async def get_conversations(
         if topic:
             count_query += " AND ca.primary_topic = %s"
             count_params.append(topic)
-        if team_agent_id is not None:
-            count_query += " AND c.team_agent_id = %s"
-            count_params.append(team_agent_id)
+        if teams is not None:
+            count_query += " AND c.team_agent_id = ANY(%s)"
+            count_params.append(teams)
 
         cursor.execute(count_query, count_params)
         total = cursor.fetchone()["count"]
@@ -3301,15 +3309,15 @@ async def get_conversation_detail(
     Get detailed conversation information including messages and analytics
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
+        teams = analytics_teams(current_user, team_agent_id)
         conn = database.get_db_connection()
         cursor = conn.cursor()
 
         # Get conversation metadata (PostgreSQL syntax)
-        if team_agent_id is not None:
+        if teams is not None:
             cursor.execute(
-                "SELECT * FROM conversations WHERE id = %s AND team_agent_id = %s",
-                (conversation_id, team_agent_id)
+                "SELECT * FROM conversations WHERE id = %s AND team_agent_id = ANY(%s)",
+                (conversation_id, teams)
             )
         else:
             cursor.execute(
@@ -3394,15 +3402,17 @@ async def get_analytics_trends(
         period: 'week' or 'month'
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
+        teams = analytics_teams(current_user, team_agent_id)
+        if teams == []:
+            teams = [-1]
         conn = database.get_db_connection()
         cursor = conn.cursor()
 
         # Determine number of days
         days = 7 if period == "week" else 30
 
-        team_filter = " AND team_agent_id = %s" if team_agent_id is not None else ""
-        team_join_filter = " AND c.team_agent_id = %s" if team_agent_id is not None else ""
+        team_filter = " AND team_agent_id = ANY(%s)" if teams is not None else ""
+        team_join_filter = " AND c.team_agent_id = ANY(%s)" if teams is not None else ""
 
         # Daily conversation volume (PostgreSQL syntax)
         cursor.execute(
@@ -3415,7 +3425,7 @@ async def get_analytics_trends(
             GROUP BY DATE(started_at)
             ORDER BY date ASC
             """,
-            (team_agent_id,) if team_agent_id is not None else None
+            (teams,) if teams is not None else None
         )
         volume_rows = cursor.fetchall()
         daily_volume = [{"date": str(row["date"]) if row["date"] else None, "count": row["count"]} for row in volume_rows]
@@ -3433,7 +3443,7 @@ async def get_analytics_trends(
             GROUP BY DATE(c.started_at)
             ORDER BY date ASC
             """,
-            (team_agent_id,) if team_agent_id is not None else None
+            (teams,) if teams is not None else None
         )
         sentiment_rows = cursor.fetchall()
         daily_sentiment = [{"date": str(row["date"]) if row["date"] else None, "sentiment": round(row["avg_sentiment"], 2) if row["avg_sentiment"] else 0} for row in sentiment_rows]
@@ -3459,7 +3469,7 @@ async def get_analytics_trends(
             ORDER BY total_conversations DESC
             LIMIT 10
             """,
-            (team_agent_id,) if team_agent_id is not None else None
+            (teams,) if teams is not None else None
         )
         agent_rows = cursor.fetchall()
         agent_performance = []

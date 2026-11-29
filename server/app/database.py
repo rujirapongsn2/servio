@@ -1755,8 +1755,9 @@ def delete_all_conversations() -> Dict[str, int]:
         }
 
 
-def get_analytics_summary(period: str = 'today', team_agent_id: Optional[int] = None) -> Dict[str, Any]:
-    """Get analytics summary for dashboard"""
+def get_analytics_summary(period: str = 'today', team_agent_id: Optional[int] = None,
+                          team_ids: Optional[List[int]] = None) -> Dict[str, Any]:
+    """Get analytics summary for dashboard; team_ids, when given, limits it to those teams."""
     with get_db() as db:
         # Determine date filter based on period
         now = datetime.utcnow()
@@ -1776,6 +1777,8 @@ def get_analytics_summary(period: str = 'today', team_agent_id: Optional[int] = 
             ]
             if team_agent_id is not None:
                 filters.append(Conversation.team_agent_id == team_agent_id)
+            if team_ids is not None:
+                filters.append(Conversation.team_agent_id.in_(team_ids))
             filters.extend(extra)
             return and_(*filters)
 
