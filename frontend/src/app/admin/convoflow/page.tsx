@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Workflow as WorkflowIcon, X } from "lucide-react";
-import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, NodeToolbar, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
+import { ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Undo2, Workflow as WorkflowIcon, X } from "lucide-react";
+import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, NodeToolbar, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, getRectOfNodes, getViewportForBounds, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
@@ -124,11 +124,11 @@ function stepName(kind: StepKind, tr: Translate) {
     case "window": return tr("ช่วงเวลา", "Time range");
     case "keyword": return tr("คำค้น", "Keyword");
     case "semantic": return tr("ถาม AI", "Ask AI");
-    case "choice": return "Choice";
+    case "choice": return tr("ให้ AI จัดกลุ่ม", "Choice");
     case "condition": return "If/Else";
-    case "summary": return "LLM Summary";
-    case "action": return "Action";
-    case "artifacts": return "Artifacts";
+    case "summary": return tr("สรุปด้วย AI", "LLM Summary");
+    case "action": return tr("ส่งรายงาน", "Action");
+    case "artifacts": return tr("บันทึกเป็นไฟล์", "Artifacts");
   }
 }
 
@@ -183,25 +183,69 @@ function StepRoutes({ step, routing, required, tr }: {
 
 type FocusRequest = { nodeId?: string };
 
-function CanvasControls({ request, showMap, onToggleMap, tr }: {
-  request: FocusRequest | null; showMap: boolean; onToggleMap: () => void; tr: Translate;
+/** Below this zoom node text drops under about 10px, so the first view stops shrinking and starts at the trigger. */
+const READABLE_ZOOM = 0.85;
+const VIEW_MARGIN = 24;
+
+function CanvasControls({ request, selectedId, initialView, onViewport, showMap, onToggleMap, tr }: {
+  request: FocusRequest | null; selectedId: string | null; initialView: boolean; onViewport: (viewport: Viewport) => void;
+  showMap: boolean; onToggleMap: () => void; tr: Translate;
 }) {
   const initialized = useNodesInitialized();
-  const { fitView, zoomIn, zoomOut, getNode, getZoom, setCenter } = useReactFlow();
+  const { fitView, zoomIn, zoomOut, getNode, getNodes, getViewport, setViewport } = useReactFlow();
+  const domNode = useStore(state => state.domNode);
+  const width = useStore(state => state.width);
+  const height = useStore(state => state.height);
   const appliedRequest = useRef<FocusRequest | null>(null);
-  // The zoom only changes when the user zooms or fits; revealing a node pans to it at the current zoom.
+  const placed = useRef(false);
+
   useEffect(() => {
-    if (!initialized || !request?.nodeId || request === appliedRequest.current) return;
-    const frame = requestAnimationFrame(() => {
-      const node = getNode(request.nodeId!);
-      if (!node) return;
-      appliedRequest.current = request;
-      setCenter(node.position.x + (node.width ?? 176) / 2, node.position.y + (node.height ?? 60) / 2, {
-        zoom: getZoom(), duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180,
+    if (!initialized || placed.current || !width || !height) return;
+    placed.current = true;
+    if (!initialView) return;
+    const bounds = getRectOfNodes(getNodes());
+    const fitted = getViewportForBounds(bounds, width, height, 0.25, 1, 0.12);
+    const zoom = READABLE_ZOOM;
+    const next = fitted.zoom >= zoom ? fitted : {
+      zoom, x: VIEW_MARGIN - bounds.x * zoom,
+      y: bounds.height * zoom <= height - 2 * VIEW_MARGIN
+        ? height / 2 - (bounds.y + bounds.height / 2) * zoom : VIEW_MARGIN - bounds.y * zoom,
+    };
+    setViewport(next);
+    onViewport(next);
+  }, [getNodes, height, initialView, initialized, onViewport, setViewport, width]);
+
+  // Pans, at the current zoom, only when the node or its toolbar is hidden behind an edge or the settings sheet.
+  useEffect(() => {
+    const target = request && request !== appliedRequest.current ? request.nodeId : selectedId;
+    if (!initialized || !target || !domNode) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        const node = getNode(target);
+        if (!node) return;
+        if (request?.nodeId === target) appliedRequest.current = request;
+        const box = domNode.getBoundingClientRect();
+        let bottom = box.height;
+        const sheet = document.getElementById("convoflow-node-panel")?.getBoundingClientRect();
+        if (sheet && sheet.left < box.right && sheet.right > box.left && sheet.top < box.bottom) bottom = Math.min(bottom, sheet.top - box.top);
+        const top = VIEW_MARGIN + (window.matchMedia("(min-width: 1024px)").matches ? 52 : 0);
+        const { x, y, zoom } = getViewport();
+        const nodeWidth = (node.width ?? 176) * zoom;
+        const nodeHeight = (node.height ?? 60) * zoom;
+        const left = node.position.x * zoom + x;
+        const nodeTop = node.position.y * zoom + y;
+        if (left >= VIEW_MARGIN && left + nodeWidth <= box.width - VIEW_MARGIN && nodeTop >= top && nodeTop + nodeHeight <= bottom - VIEW_MARGIN) return;
+        const room = bottom - VIEW_MARGIN - top;
+        const next = {
+          zoom, x: box.width / 2 - (node.position.x * zoom + nodeWidth / 2),
+          y: nodeHeight > room ? top - node.position.y * zoom : top + (room - nodeHeight) / 2 - node.position.y * zoom,
+        };
+        setViewport(next, { duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180 });
+        onViewport(next);
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [getNode, getZoom, initialized, request, setCenter]);
+  }, [domNode, getNode, getViewport, initialized, onViewport, request, selectedId, setViewport, width, height]);
   return <div role="group" aria-label={tr("เครื่องมือ Canvas", "Canvas tools")} className="flex shrink-0 items-center gap-1.5">
     <div className="flex rounded-lg border border-border bg-surface">
       <Button size="iconSmall" variant="ghost" className="max-sm:size-8 rounded-s-lg rounded-e-none" disabled={!initialized}
@@ -256,9 +300,9 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
       const name = source && branch ? ` "${nodeBranchName(source, branch, tr)}"` : "";
       return tr(`ทางออก${name}ของ ${from} ต่อไปที่อื่นอยู่แล้ว ลบเส้นเดิมก่อน`, `The${name} output of ${from} is already connected. Remove that line first.`);
     }
-    case "action_input": return tr(`Action รับได้จากทางออก "${branchName("success", tr)}" ของ LLM Summary เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of LLM Summary.`);
-    case "artifacts_input": return tr(`Artifacts รับได้จากทางออก "${branchName("artifacts", tr)}" ของ LLM Summary เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of LLM Summary.`);
-    case "summary_output": return tr("LLM Summary ส่งต่อได้เฉพาะ Action และ Artifacts", "LLM Summary only connects to Action and Artifacts.");
+    case "action_input": return tr(`โหนด "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of LLM Summary.`);
+    case "artifacts_input": return tr(`โหนด "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of LLM Summary.`);
+    case "summary_output": return tr(`"สรุปด้วย AI" ส่งต่อได้เฉพาะ "ส่งรายงาน" และ "บันทึกเป็นไฟล์"`, "LLM Summary only connects to Action and Artifacts.");
     case "cycle": return tr("เส้นนี้จะทำให้ flow วนกลับมาที่เดิม", "This line would make the flow loop back on itself.");
     case "keyword_first": return tr("flow นี้มีคำค้นอยู่ ช่วงเวลาจึงต้องต่อกับคำค้นก่อน", "This flow has a Keyword node, so Time range must connect to it first.");
     case "order": return tr(`${from} ต่อได้เฉพาะ ${kindList(blocker.expected, tr)}`, `${from} can only connect to ${kindList(blocker.expected, tr)}.`);
@@ -493,8 +537,17 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const [showMap, setShowMap] = useState(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
+  // Each entry holds the graph from just before a deletion; it is only valid while nothing else has changed since.
+  const [undoStack, setUndoStack] = useState<{ before: Definition; after: Definition; label: string }[]>([]);
+  const [undoNotice, setUndoNotice] = useState<Definition | null>(null);
+  useEffect(() => {
+    if (!undoNotice) return;
+    const timer = setTimeout(() => setUndoNotice(null), 8000);
+    return () => clearTimeout(timer);
+  }, [undoNotice]);
   // Survives the canvas remounting when switching to run results and back.
   const viewport = useRef<Viewport | null>(null);
+  const rememberViewport = useCallback((next: Viewport) => { viewport.current = next; }, []);
   const [leaving, setLeaving] = useState(false);
   const [scheduleStatus, setScheduleStatus] = useState<ScheduleStatus>("loading");
   const addMenu = useRef<HTMLDetailsElement>(null);
@@ -508,6 +561,26 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     phase: "running" | "completed" | "failed"; nodes: Map<string, RunNodeProgress>;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const undoable = undoStack.at(-1)?.after === definition ? undoStack.at(-1) : undefined;
+  const undo = useCallback(() => {
+    if (!undoable || busy) return;
+    setDefinition(undoable.before);
+    setUndoStack(stack => stack.slice(0, -1));
+    setUndoNotice(null);
+    setSelectedEdge(null);
+  }, [busy, undoable]);
+  useEffect(() => {
+    if (panel !== "editor") return;
+    function onKey(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "z") return;
+      // Text fields keep the browser's own undo.
+      if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
+      event.preventDefault();
+      undo();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panel, undo]);
   const [stepRuns, setStepRuns] = useState<{ key: string; nodes: Map<string, StepRunState> }>({ key: "", nodes: noStepRuns });
   const [message, setMessage] = useState("");
   const [drag, setDrag] = useState<OnConnectStartParams | null>(null);
@@ -526,6 +599,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const stepStates = stepRuns.key === revisionKey ? stepRuns.nodes : noStepRuns;
   const issues = useMemo(() => workflowIssues(definition), [definition]);
   const canRun = name.trim().length > 0 && issues.length === 0;
+  const setupCount = issues.length + (name.trim() ? 0 : 1);
+  const nameField = useRef<HTMLInputElement>(null);
   const choiceInvalid = issues.some(issue => issue.code === "choice_names" || issue.code === "choice_thresholds");
   const draftChanged = saved ? dirty : !!name.trim() || JSON.stringify(definition) !== JSON.stringify(emptyDefinition);
   useEffect(() => {
@@ -669,10 +744,25 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     }
   }
 
-  function removeEdge(id: string) {
+  function remove(label: string, change: (graph: Definition) => Definition) {
+    const after = change(definition);
+    if (after === definition) return;
+    setDefinition(after);
+    setUndoStack(stack => [...(stack.at(-1)?.after === definition ? stack : []), { before: definition, after, label }].slice(-20));
+    setUndoNotice(after);
+  }
+
+  function removeEdges(ids: Set<string>) {
     if (busy) return;
     setSelectedEdge(null);
-    setDefinition(previous => ({ ...previous, edges: previous.edges.filter(edge => `${edge.source}:${edge.target}` !== id) }));
+    remove(ids.size === 1 ? tr("ลบเส้นแล้ว", "Line removed") : tr(`ลบ ${ids.size} เส้นแล้ว`, `${ids.size} lines removed`), graph => {
+      const edges = graph.edges.filter(edge => !ids.has(`${edge.source}:${edge.target}`));
+      return edges.length === graph.edges.length ? graph : { ...graph, edges };
+    });
+  }
+
+  function removeEdge(id: string) {
+    removeEdges(new Set([id]));
   }
 
   function withoutBranch(graph: Definition, source: string, branch: string | null): Definition {
@@ -706,17 +796,13 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   }
 
   function removeSelected() {
-    if (!selected) return;
-    setDefinition(previous => ({
-      ...previous,
-      nodes: previous.nodes.filter(item => item.id !== selected),
-      edges: previous.edges.filter(edge => edge.source !== selected && edge.target !== selected),
+    const node = definition.nodes.find(item => item.id === selected);
+    if (!node || busy) return;
+    remove(tr(`ลบ ${stepTitle(node, tr)} แล้ว`, `${stepTitle(node, tr)} removed`), graph => ({
+      ...graph,
+      nodes: graph.nodes.filter(item => item.id !== node.id),
+      edges: graph.edges.filter(edge => edge.source !== node.id && edge.target !== node.id),
     }));
-    setNodeDimensions(previous => {
-      const next = { ...previous };
-      delete next[selected];
-      return next;
-    });
     selectNode(null);
   }
 
@@ -725,6 +811,24 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     const copy: Step = { ...original, id: newStep(original.kind, definition.nodes).id, x: original.x + 40, y: original.y + 40 };
     setDefinition({ ...definition, nodes: [...definition.nodes, copy] });
     selectNode(copy.id);
+  }
+
+  function stepActions(item: Step) {
+    return <>
+      <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy} onClick={removeSelected}
+        aria-label={tr("ลบ node", "Delete node")} title={tr("ลบ node", "Delete node")}><Trash2 aria-hidden /></Button>
+      <span title={duplicateBlocked || undefined}>
+        <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy || !!duplicateBlocked}
+          onClick={() => duplicateNode(item)} aria-label={tr("ทำสำเนา", "Duplicate")} title={tr("ทำสำเนา", "Duplicate")}><Copy aria-hidden /></Button>
+      </span>
+      <span title={item.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
+        <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || item.kind === "artifacts"}
+          onClick={() => requestStep(item.id)} aria-label={tr("รันขั้นนี้", "Run step")} title={tr("รันขั้นนี้", "Run step")}>
+          {selectedStep?.phase === "running" ? <LoaderCircle className="motion-safe:animate-spin" aria-hidden /> : <Play aria-hidden />}
+          {tr("รันขั้นนี้", "Run step")}
+        </Button>
+      </span>
+    </>;
   }
 
   function setStepState(key: string, nodeId: string, state: StepRunState) {
@@ -889,10 +993,10 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
         </Button>
         <h1 className="sr-only">ConvoFlow</h1>
         {scope && <span className="hidden max-w-32 shrink-0 truncate text-xs text-fg-2 sm:block" title={workspaceName}>{workspaceName}</span>}
-        <input aria-label={tr("ชื่อ Workflow", "Workflow name")} placeholder={tr("ชื่อ Workflow", "Workflow name")}
+        <input ref={nameField} autoFocus={!initial} aria-label={tr("ชื่อ Workflow", "Workflow name")} placeholder={tr("ชื่อ Workflow", "Workflow name")}
           className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm font-semibold text-fg hover:border-border focus:border-border focus-visible:outline-2 focus-visible:outline-brand sm:max-w-96 sm:flex-initial sm:field-sizing-content sm:text-base"
           maxLength={120} value={name} disabled={busy} onChange={event => setName(event.target.value)} />
-        <span role="status" className="shrink-0 rounded-md bg-muted px-2 py-1 text-xs font-medium text-fg-2"
+        <span role="status" className={`shrink-0 rounded-md px-2 py-1 text-xs font-medium ${dirty ? "bg-amber-50 text-amber-900 dark:bg-amber-950 dark:text-amber-200" : "bg-muted text-fg-2"}`}
           title={canRun ? tr("พร้อมรัน", "Ready to run") : tr("ต้องตั้งค่าเพิ่ม", "Setup needed")}>
           {dirty ? tr("ยังไม่บันทึก", "Unsaved") : tr(`ฉบับ ${saved?.revision}`, `Rev ${saved?.revision}`)}
         </span>
@@ -956,8 +1060,10 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           : tr("หากตารางเวลาเปิดอยู่ การบันทึกจะพักตารางนั้น", "Saving pauses the schedule if it is active.")}
       </p>}
     {panel === "editor" && <>
-    {issues.length > 0 && <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-1.5 sm:px-4">
-      <span className="text-sm font-medium">{tr(`ตั้งค่าอีก ${issues.length} จุด`, `${issues.length} setup ${issues.length === 1 ? "item" : "items"}`)}</span>
+    {setupCount > 0 && <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-1.5 sm:px-4">
+      <span className="text-sm font-medium">{tr(`ตั้งค่าอีก ${setupCount} จุด`, `${setupCount} setup ${setupCount === 1 ? "item" : "items"}`)}</span>
+      {!name.trim() && <Button size="sm" variant="ghost" disabled={busy} onClick={() => nameField.current?.focus()}>
+        {tr("ตั้งชื่อ Workflow ก่อนบันทึก", "Name the workflow before saving")}</Button>}
       {issues.map(issue => <Button key={`${issue.nodeId ?? issue.kind}:${issue.code}`} size="sm" variant="ghost" disabled={busy} onClick={() =>
         issue.nodeId ? selectNode(issue.nodeId, true) : addNode(issue.kind)
       }>{issue.nodeId ? stepTitle({ id: issue.nodeId, kind: issue.kind }, tr) : stepName(issue.kind, tr)} · {issueCopy(issue, tr)}</Button>)}
@@ -996,7 +1102,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               </p>}
             </div>
           </details>
-          <CanvasControls request={focusRequest} showMap={showMap} onToggleMap={() => setShowMap(value => !value)} tr={tr} />
+          <CanvasControls request={focusRequest} selectedId={selected} initialView={!viewport.current} onViewport={rememberViewport}
+            showMap={showMap} onToggleMap={() => setShowMap(value => !value)} tr={tr} />
         </div>
         <div role="region" aria-label={tr("Canvas ของ Workflow", "Workflow canvas")} className="relative min-h-0 flex-1 bg-muted motion-reduce:[&_.animated_path]:animate-none!">
           <ReactFlow nodes={nodes}
@@ -1015,8 +1122,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
                 style: { stroke: color, strokeWidth: traversed ? 2 : undefined },
               };
             })}
-            nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView={!viewport.current} defaultViewport={viewport.current ?? undefined}
-            onMoveEnd={(_, next) => { viewport.current = next; }} minZoom={0.25} fitViewOptions={{ padding: 0.12, maxZoom: 1 }}
+            nodeTypes={nodeTypes} edgeTypes={edgeTypes} defaultViewport={viewport.current ?? undefined}
+            onMoveEnd={(_, next) => rememberViewport(next)} minZoom={0.25}
             autoPanOnNodeDrag={false} selectNodesOnDrag={false}
             nodesDraggable={!busy} nodesConnectable={!busy} isValidConnection={canConnect}
             onConnectStart={(_, params) => { setDrag(params); setConnectHint(""); }}
@@ -1043,10 +1150,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
                 if (change.type === "select") setSelectedEdge(current => change.selected ? change.id : current === change.id ? null : current);
               }
               const removed = new Set(changes.filter(change => change.type === "remove").map(change => change.id));
-              if (removed.size) setSelectedEdge(current => current && removed.has(current) ? null : current);
-              if (removed.size && !busy) setDefinition(previous => ({
-                ...previous, edges: previous.edges.filter(edge => !removed.has(`${edge.source}:${edge.target}`)),
-              }));
+              if (removed.size) removeEdges(removed);
             }}
             onConnect={connect}>
             <Background />
@@ -1055,20 +1159,8 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
               nodeColor="var(--text-secondary)" maskColor="color-mix(in srgb, var(--bg-app) 72%, transparent)"
               ariaLabel={tr("แผนที่กราฟ", "Workflow minimap")} />}
             {step && <NodeToolbar nodeId={step.id} isVisible position={Position.Top}
-              className="nodrag nopan flex items-center gap-1 rounded-xl border border-border bg-surface p-1 shadow-md">
-              <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy} onClick={removeSelected}
-                aria-label={tr("ลบ node", "Delete node")} title={tr("ลบ node", "Delete node")}><Trash2 aria-hidden /></Button>
-              <span title={duplicateBlocked || undefined}>
-                <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy || !!duplicateBlocked}
-                  onClick={() => duplicateNode(step)} aria-label={tr("ทำสำเนา", "Duplicate")} title={tr("ทำสำเนา", "Duplicate")}><Copy aria-hidden /></Button>
-              </span>
-              <span title={step.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
-                <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || step.kind === "artifacts"}
-                  onClick={() => requestStep(step.id)} aria-label={tr("รันขั้นนี้", "Run step")} title={tr("รันขั้นนี้", "Run step")}>
-                  {selectedStep?.phase === "running" ? <LoaderCircle className="motion-safe:animate-spin" aria-hidden /> : <Play aria-hidden />}
-                  {tr("รันขั้นนี้", "Run step")}
-                </Button>
-              </span>
+              className="nodrag nopan hidden items-center gap-1 rounded-xl border border-border bg-surface p-1 shadow-md lg:flex">
+              {step && stepActions(step)}
             </NodeToolbar>}
 
           </ReactFlow>
@@ -1086,14 +1178,23 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
                 {tr(`ไปที่ ${stepTitle(blockingNode, tr)}`, `Go to ${stepTitle(blockingNode, tr)}`)}</Button>
             </> : <span>{stepBlock.code === "error" ? stepBlock.detail : tr("รันขั้นนี้ไม่สำเร็จ", "Could not run this step.")}</span>}
           </div>}
+          <div role="status" aria-live="polite" className={undoable && undoNotice === definition
+            ? "absolute bottom-3 left-3 z-10 flex max-w-[calc(100%-1.5rem)] items-center gap-3 rounded-lg bg-fg py-1.5 pe-1.5 ps-3 text-sm text-surface shadow-lg" : "sr-only"}>
+            {undoable && undoNotice === definition && <>
+              <span className="min-w-0 truncate">{undoable.label}</span>
+              <Button size="sm" variant="ghost" className="shrink-0 text-surface hover:bg-surface/15 hover:text-surface" onClick={undo}>
+                <Undo2 aria-hidden />{tr("เลิกทำ", "Undo")}
+              </Button>
+            </>}
+          </div>
         </div>
       </div>
-      {step && <aside aria-labelledby="convoflow-node-settings"
-        className="absolute inset-x-0 bottom-0 z-10 flex max-h-[85%] min-w-0 flex-col overflow-hidden rounded-t-xl border border-border bg-surface shadow-lg lg:static lg:z-auto lg:max-h-none lg:w-[clamp(17rem,25vw,23rem)] lg:shrink-0 lg:rounded-none lg:border-y-0 lg:border-e-0 lg:shadow-none">
+      {step && <aside id="convoflow-node-panel" aria-labelledby="convoflow-node-settings"
+        className="absolute inset-x-0 bottom-0 z-10 flex max-h-[60%] min-w-0 flex-col overflow-hidden rounded-t-xl border border-border bg-surface shadow-lg lg:static lg:z-auto lg:max-h-none lg:w-[clamp(17rem,25vw,23rem)] lg:shrink-0 lg:rounded-none lg:border-y-0 lg:border-e-0 lg:shadow-none">
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2">
           <h2 id="convoflow-node-settings" className="font-semibold">{stepTitle(step, tr)}</h2>
           <div className="flex items-center gap-1">
-            <Button variant="ghost" size="iconSmall" disabled={busy} onClick={removeSelected} aria-label={tr("ลบ node", "Remove node")} title={tr("ลบ node", "Remove node")}><Trash2 aria-hidden /></Button>
+            <div className="flex items-center gap-1 lg:hidden">{stepActions(step)}</div>
             <Button variant="ghost" size="iconSmall" onClick={() => selectNode(null)} aria-label={tr("ปิดการตั้งค่าโหนด", "Close node settings")} title={tr("ปิดการตั้งค่าโหนด", "Close node settings")}><X aria-hidden /></Button>
           </div>
         </div>
@@ -1285,7 +1386,10 @@ export default function ConvoFlowPage() {
       if (abort.signal.aborted) return;
       if (!Array.isArray(list)) throw new Error("Invalid workflow list");
       setWorkflows(list.map(parseWorkflow));
-      setChannels(parseChannels(sources));
+      const loaded = parseChannels(sources);
+      setChannels(loaded);
+      // With a single channel there is nothing to choose.
+      if (selectedScope !== "personal" && loaded.length === 1) setCreateChannel(String(loaded[0].id));
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
@@ -1311,6 +1415,8 @@ export default function ConvoFlowPage() {
     } finally { setDeleting(null); }
   }
 
+  const needsChannel = !!workspace && !createChannel && !loading && !failed;
+
   if (active) return <Editor initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
     scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: Number(createChannel) } : undefined) : active.scope}
     workspaceName={workspace?.name}
@@ -1320,9 +1426,14 @@ export default function ConvoFlowPage() {
   return <section className="grid min-w-0 gap-4 p-4 sm:p-6 lg:p-8">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h1 className="flex items-center gap-2 text-2xl font-semibold"><WorkflowIcon aria-hidden />ConvoFlow</h1>
-      {selectedScope && <Button data-viewer-action-bypass={!!workspace}
-        disabled={loading || failed || deleting !== null || (!!workspace && !createChannel)}
-        onClick={() => setActive("new")}><Plus size={16} />{tr("สร้าง Workflow", "Create workflow")}</Button>}
+      {selectedScope && <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+        {needsChannel && <p id="convoflow-create-reason" className="text-sm text-fg-2">
+          {channels.length ? tr("เลือกช่องทาง LINE ด้านล่างก่อนสร้าง", "Pick a LINE channel below first.")
+            : tr("พื้นที่นี้ยังไม่มีช่องทาง LINE ที่เปิดใช้", "This workspace has no enabled LINE channel yet.")}</p>}
+        <Button data-viewer-action-bypass={!!workspace} aria-describedby={needsChannel ? "convoflow-create-reason" : undefined}
+          disabled={loading || failed || deleting !== null || needsChannel}
+          onClick={() => setActive("new")}><Plus size={16} />{tr("สร้าง Workflow", "Create workflow")}</Button>
+      </div>}
     </div>
     {scopes && scopes.workspaces.length > 0 && <div className="flex flex-wrap items-end gap-3 rounded-xl border border-border bg-surface p-3">
       <label className="grid gap-1 text-sm">{tr("พื้นที่ทำงาน", "Workspace")}

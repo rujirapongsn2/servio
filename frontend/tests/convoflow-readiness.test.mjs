@@ -38,6 +38,16 @@ test("repeatable nodes get distinct IDs, positions and settings", () => {
   assert.deepEqual(workflowIssues(flow), []);
 });
 
+test("a new node sits one column after the furthest earlier stage", () => {
+  const flow = { nodes: model.initialDefinition().nodes };
+  assert.deepEqual(flow.nodes.map(node => node.x), [0, 205, 410]);
+  const condition = model.newStep("condition", flow.nodes);
+  assert.equal(condition.x, 615);
+  flow.nodes.push(condition);
+  assert.equal(model.newStep("summary", flow.nodes).x, 820);
+  assert.equal(model.newStep("keyword", flow.nodes).x, 615);
+});
+
 test("If/Else validates keywords and branch references against its upstream path", () => {
   const flow = valid();
   const before = model.newStep("condition", flow.nodes);

@@ -473,9 +473,11 @@ export function newStep(kind: StepKind, nodes: Step[] = []): Step {
   const ids = new Set(nodes.map(node => node.id));
   let next = number;
   while (ids.has(next === 1 ? kind : `${kind}-${next}`)) next++;
-  const x = order.indexOf(kind) * 205;
+  // One column after the furthest earlier stage, so missing stages leave no empty columns.
+  const earlier = nodes.filter(node => order.indexOf(node.kind) < order.indexOf(kind));
+  const x = earlier.length ? Math.max(...earlier.map(node => node.x)) + 205 : 0;
   let y = 50;
-  while (nodes.some(node => Math.abs(node.x - x) < 190 && Math.abs(node.y - y) < 300)) y += 320;
+  while (nodes.some(node => Math.abs(node.x - x) < 190 && Math.abs(node.y - y) < 200)) y += 220;
   const base = { id: next === 1 ? kind : `${kind}-${next}`, x, y };
   switch (kind) {
     case "manual": return { ...base, kind };
@@ -494,7 +496,7 @@ export function newStep(kind: StepKind, nodes: Step[] = []): Step {
 export function initialDefinition(): Definition {
   return {
     version: 1,
-    nodes: order.slice(0, 3).map(kind => newStep(kind)),
+    nodes: order.slice(0, 3).reduce<Step[]>((nodes, kind) => [...nodes, newStep(kind, nodes)], []),
     edges: [{ source: "manual", target: "source", branch: null }, { source: "source", target: "window", branch: null }],
   };
 }

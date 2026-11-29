@@ -87,7 +87,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
       setMessage(tr("บันทึกตารางเวลาแล้ว", "Schedule saved"));
     } catch (error) {
       setError(error instanceof Error && error.message === "Workspace report destination is unavailable or changed."
-        ? tr("ตรวจสิทธิ์ปลายทาง แล้วเลือกปลายทางใน Action อีกครั้ง", "Check destination access and select it again in Action.")
+        ? tr("ตรวจสิทธิ์ปลายทาง แล้วเลือกปลายทางในโหนดส่งรายงานอีกครั้ง", "Check destination access and select it again in Action.")
         : error instanceof Error ? error.message : tr("บันทึกไม่สำเร็จ", "Save failed."));
     } finally {
       setBusy(false);
