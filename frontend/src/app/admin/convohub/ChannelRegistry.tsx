@@ -122,7 +122,7 @@ export function ChannelRegistry({ onOpen }: { onOpen: (channel: Channel) => void
       <Button variant="outline" onClick={() => void load()}>{tr("ลองอีกครั้ง", "Retry")}</Button></div>
       : rows === null ? <p role="status" className="text-sm text-fg-2">{tr("กำลังโหลด…", "Loading…")}</p>
       : rows.length === 0 ? <p className="rounded-xl border border-hairline bg-surface p-5 text-sm text-fg-2">{tr("ยังไม่มีช่องทางใน ConvoHub", "No ConvoHub channels yet.")}</p>
-      : <ul className="m-0 list-none divide-y divide-hairline rounded-xl border border-hairline bg-surface p-0">{sorted(rows).map(channel => {
+      : <ul className="m-0 list-none divide-y divide-hairline rounded-xl border border-hairline bg-surface p-0!">{sorted(rows).map(channel => {
         const health = healthOf(channel);
         const reason = reasonText(channel);
         const fix = channel.manage && channel.type === "line" && (health === "draft" || health === "waiting");
