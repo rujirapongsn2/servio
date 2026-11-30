@@ -7,6 +7,7 @@ import React from 'react';
 import TestRenderer from 'react-test-renderer';
 import ts from 'typescript';
 import { adminLocale, SwitchableAdminLocale } from './admin-locale-context.mjs';
+import { localModule } from './helpers/local-module.mjs';
 
 const dependency = createRequire(import.meta.url);
 const { act, create } = TestRenderer;
@@ -16,14 +17,16 @@ function loadLogin(push) {
   const exports = {};
   vm.runInThisContext(`(function(require,exports){${source}\n})`)(name => {
     if (name === '@/lib/admin-locale') return adminLocale;
+    if (name === '@/lib/admin-session') return localModule(name, new URL('../src/app/admin/login/page.tsx', import.meta.url).pathname);
     if (name === '@/lib/api') return { buildApiUrl: path => `http://test${path}` };
     if (name === 'next/navigation') return { useRouter: () => ({ push }) };
     return dependency(name);
   }, exports);
   return exports.default;
 }
-async function mount(response) {
-  const previous = { fetch: globalThis.fetch, localStorage: globalThis.localStorage };
+async function mount(response, search = '') {
+  const previous = { fetch: globalThis.fetch, localStorage: globalThis.localStorage, window: globalThis.window };
+  globalThis.window = { location: { search } };
   const calls = [], routes = [], stored = new Map();
   globalThis.fetch = async (...args) => { calls.push(args); return response; };
   globalThis.localStorage = { setItem: (key, value) => stored.set(key, value) };
@@ -87,5 +90,22 @@ test('service errors present a localized alert and reenable submit', async () =>
     assert.match(ui.tree.root.findByProps({ role: 'alert' }).findByType('span').children.join(''), /Unable to sign in/);
     assert.equal(ui.tree.root.findByType('form').props['aria-busy'], false);
     assert.equal(ui.tree.root.findAllByType('button').find(button => button.props.type === 'submit').props.disabled, false);
+  } finally { await ui.cleanup(); }
+});
+test('an expired session explains why and returns to the page it left', async () => {
+  const ui = await mount({ ok: true, json: async () => ({ access_token: 'test-token', username: 'user1', is_workspace_only: true }) },
+    '?expired=1&next=%2Fadmin%2Fconvohub%3Fview%3Dchannels');
+  try {
+    assert.equal(ui.tree.root.findByProps({ role: 'status' }).findByType('span').children.join(''), 'Your session has expired. Sign in again to continue.');
+    await enter(ui); await submit(ui);
+    assert.deepEqual(ui.routes, ['/admin/convohub?view=channels']);
+  } finally { await ui.cleanup(); }
+});
+test('an unsafe return path falls back to the role destination', async () => {
+  const ui = await mount({ ok: true, json: async () => ({ access_token: 'test-token', username: 'user1' }) }, '?next=%2F%2Fevil.example');
+  try {
+    assert.equal(ui.tree.root.findAllByProps({ role: 'status' }).length, 0);
+    await enter(ui); await submit(ui);
+    assert.deepEqual(ui.routes, ['/admin']);
   } finally { await ui.cleanup(); }
 });

@@ -66,11 +66,7 @@ export default function AdminDashboard() {
         ]);
 
         if (!agentsRes.ok || !toolsRes.ok || !sessionsRes.ok) {
-          if (agentsRes.status === 401 || toolsRes.status === 401 || sessionsRes.status === 401) {
-            localStorage.removeItem("adminToken");
-            router.push("/admin/login");
-            return;
-          }
+          if (agentsRes.status === 401 || toolsRes.status === 401 || sessionsRes.status === 401) return;
           throw new Error("Failed to fetch dashboard data");
         }
 

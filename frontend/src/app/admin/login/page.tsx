@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Eye, EyeOff, LoaderCircle, AlertCircle, MessageSquareText, Package, Headphones, ShieldCheck } from "lucide-react";
 import { buildApiUrl } from "@/lib/api";
 import { useAdminLocale } from "@/lib/admin-locale";
+import { safeNextPath } from "@/lib/admin-session";
 import type { AdminLocale } from "@/lib/admin-copy";
 
 const loginCopy = {
@@ -13,7 +14,7 @@ const loginCopy = {
     headline: "ทีม AI 24x7\nเพื่อบริการลูกค้าที่ดีกว่า", caption: "เชื่อมทีม AI ความรู้ และช่องทางสนทนาของลูกค้าไว้ด้วยกัน",
     username: "ชื่อผู้ใช้", password: "รหัสผ่าน", submit: "เข้าสู่ระบบ", loading: "กำลังเข้าสู่ระบบ",
     show: "แสดงรหัสผ่าน", hide: "ซ่อนรหัสผ่าน", help: "หากเข้าใช้งานไม่ได้ โปรดติดต่อผู้ดูแลระบบ",
-    invalid: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง", failed: "เข้าสู่ระบบไม่สำเร็จ โปรดลองอีกครั้ง",
+    expired: "เซสชันหมดอายุ โปรดเข้าสู่ระบบอีกครั้งเพื่อทำงานต่อ", invalid: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง", failed: "เข้าสู่ระบบไม่สำเร็จ โปรดลองอีกครั้ง",
     products: "ข้อมูลสินค้า", warranty: "รับประกัน", voice: "เสียง", language: "ภาษา",
   },
   en: {
@@ -21,7 +22,7 @@ const loginCopy = {
     headline: "Your 24x7 AI team.\nFor better customer service.", caption: "Connect your AI team, company knowledge, and customer conversations.",
     username: "Username", password: "Password", submit: "Sign in", loading: "Signing in",
     show: "Show password", hide: "Hide password", help: "Need access? Contact your administrator.",
-    invalid: "Incorrect username or password", failed: "Unable to sign in. Please try again.",
+    expired: "Your session has expired. Sign in again to continue.", invalid: "Incorrect username or password", failed: "Unable to sign in. Please try again.",
     products: "Product information", warranty: "Warranty", voice: "Voice", language: "Language",
   },
 } satisfies Record<AdminLocale, Record<string, string>>;
@@ -35,6 +36,11 @@ export default function AdminLoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<"invalid" | "failed" | null>(null);
   const [loading, setLoading] = useState(false);
+  const [expired, setExpired] = useState(false);
+
+  useEffect(() => {
+    setExpired(new URLSearchParams(window.location.search).get("expired") === "1");
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,7 +65,8 @@ export default function AdminLoginPage() {
       localStorage.setItem("isOperatorOnly", data.is_operator_only ? "1" : "0");
       localStorage.setItem("isViewerOnly", data.is_viewer_only ? "1" : "0");
       localStorage.setItem("canManageUsers", data.can_manage_users ? "1" : "0");
-      router.push(data.is_workspace_only || data.is_operator_only ? "/admin/convohub" : "/admin");
+      const next = safeNextPath(new URLSearchParams(window.location.search).get("next"));
+      router.push(next ?? (data.is_workspace_only || data.is_operator_only ? "/admin/convohub" : "/admin"));
     } catch {
       setError("failed");
     } finally {
@@ -103,6 +110,7 @@ export default function AdminLoginPage() {
                 </button>
               </div>
             </div>
+            {expired && !error && <div role="status" className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-3 text-sm leading-6 text-amber-800"><AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" /><span>{copy.expired}</span></div>}
             {error && <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-100 bg-red-50 px-3 py-3 text-sm leading-6 text-red-700"><AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" /><span>{copy[error]}</span></div>}
             <button type="submit" disabled={loading} className="flex h-12 w-full items-center justify-center gap-3 rounded-xl bg-[#155bea] px-5 text-sm font-semibold text-white shadow-[0_4px_14px_rgba(20,125,181,0.16)] transition hover:bg-[#104bca] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-sky-600/25 disabled:cursor-wait disabled:opacity-60">
               {loading ? <><LoaderCircle size={18} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />{copy.loading}</> : <>{copy.submit}<ArrowRight size={18} aria-hidden="true" /></>}

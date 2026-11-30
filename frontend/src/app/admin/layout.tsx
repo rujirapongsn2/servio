@@ -2,7 +2,7 @@
 
 import { useAdminLocale } from "@/lib/admin-locale";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import type { LucideIcon } from "lucide-react";
@@ -23,6 +23,9 @@ import {
 } from "lucide-react";
 import { AdminLocaleProvider } from "@/lib/admin-locale";
 import { TeamProvider } from "@/lib/team-context";
+import { clearAdminSession, installSessionGuard, loginPathAfterExpiry, tokenExpired, useSessionExpiry } from "@/lib/admin-session";
+
+installSessionGuard();
 import TeamSwitcher from "@/components/TeamSwitcher";
 
 type NavigationItem = {
@@ -79,6 +82,20 @@ function AdminLayoutInner({
   const compactChrome = isConvoFlow || pathname === "/admin/convohub";
   const responsiveNavigation = isWorkflow || pathname === "/admin/settings" || pathname === "/admin/teams" || pathname === "/admin/tools/channels" || pathname === "/admin/convohub" || pathname === "/admin/people-access" || pathname.startsWith("/admin/analytics") || isConvoFlow;
 
+  const expiring = useRef(false);
+  const expireSession = useCallback(() => {
+    if (expiring.current) return;
+    expiring.current = true;
+    clearAdminSession();
+    setIsAuthenticated(false);
+    router.replace(loginPathAfterExpiry(window.location));
+  }, [router]);
+
+  useEffect(() => {
+    if (publicPage) expiring.current = false;
+  }, [publicPage]);
+  useSessionExpiry(!publicPage, expireSession);
+
   useEffect(() => {
     // Skip auth check for login page
     if (publicPage) {
@@ -92,6 +109,10 @@ function AdminLayoutInner({
 
     if (!token) {
       router.push("/admin/login");
+      return;
+    }
+    if (tokenExpired(token)) {
+      expireSession();
       return;
     }
 
@@ -155,16 +176,10 @@ function AdminLayoutInner({
       const raw = localStorage.getItem("adminSidebarCollapsed");
       if (raw != null) setCollapsed(raw === "1" || raw === "true");
     } catch { }
-  }, [pathname, publicPage, router]);
+  }, [expireSession, pathname, publicPage, router]);
 
   const handleLogout = () => {
-    localStorage.removeItem("adminToken");
-    localStorage.removeItem("adminUsername");
-    localStorage.removeItem("isSuperAdmin");
-    localStorage.removeItem("isOperatorOnly");
-    localStorage.removeItem("isWorkspaceOnly");
-    localStorage.removeItem("isViewerOnly");
-    localStorage.removeItem("canManageUsers");
+    clearAdminSession();
     router.push("/admin/login");
   };
 
