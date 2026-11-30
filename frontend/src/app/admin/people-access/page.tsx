@@ -267,10 +267,10 @@ export default function PeopleAccessPage() {
           "Decide who can do what in each of your channels. Each person gets a role per channel; the workspace owner can do everything everywhere.")}</p>
       </div>
       <div className="flex flex-wrap gap-2">
-        {workspaces?.canProvision && <Button variant="outline" data-viewer-action-bypass="true" disabled={busy} onClick={() => open({ kind: "workspace" })}>
+        {workspaces?.canProvision && <Button variant="outline" className="h-10 sm:h-[30px]" data-viewer-action-bypass="true" disabled={busy} onClick={() => open({ kind: "workspace" })}>
           {tr("สร้าง Workspace", "Create workspace")}
         </Button>}
-        {managed.length > 0 && <Button data-viewer-action-bypass="true" disabled={busy} onClick={() => open({ kind: "add" })}>
+        {managed.length > 0 && <Button className="h-10 sm:h-[30px]" data-viewer-action-bypass="true" disabled={busy} onClick={() => open({ kind: "add" })}>
           <Plus aria-hidden />{tr("เพิ่มคนเข้าทีม", "Add a person")}
         </Button>}
       </div>
