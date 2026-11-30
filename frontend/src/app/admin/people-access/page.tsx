@@ -323,7 +323,7 @@ export default function PeopleAccessPage() {
             : tr("รอให้เจ้าของ Workspace สร้างช่องทางก่อน", "Wait for the workspace owner to create a channel.")}</p>
           {owner && <Link className="inline-block font-medium text-brand underline underline-offset-2" href="/admin/convohub?view=channels">{tr("สร้างช่องทาง LINE ใน ConvoHub", "Create a LINE channel in ConvoHub")}</Link>}
         </div>}
-        {overview && channels.length > 0 && <ul className="m-0 list-none divide-y divide-hairline p-0!">{visible.map(person => {
+        {overview && channels.length > 0 && <ul className="m-0 list-none! divide-y divide-hairline p-0!">{visible.map(person => {
           const pending = person.pending;
           const access = person.owner ? [] : Object.entries(person.access);
           return <li key={person.username} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 px-4 py-3 text-sm">
@@ -335,7 +335,7 @@ export default function PeopleAccessPage() {
               </p>
               {person.owner ? <p className="m-0 text-fg-2"><span className="me-2 inline-block rounded-md bg-brand/10 px-2 py-0.5 font-medium text-brand">{tr("ทุกช่องทาง · เจ้าของ Workspace", "Every channel · Workspace owner")}</span>
                 {tr("เจ้าของมีสิทธิ์ทั้งหมดเสมอ", "The owner always has full access.")}</p>
-                : <ul aria-label={tr(`ช่องทางที่ ${person.username} เข้าได้`, `Channels ${person.username} can access`)} className="m-0 flex list-none flex-wrap gap-1.5 p-0!">
+                : <ul aria-label={tr(`ช่องทางที่ ${person.username} เข้าได้`, `Channels ${person.username} can access`)} className="m-0 flex list-none! flex-wrap gap-1.5 p-0!">
                   {(pending ? pending.invitations.map(row => [String(row.channelId), row.role] as const) : access).map(([id, role]) =>
                     <li key={id} className="rounded-md border border-hairline px-2 py-0.5">{channelName(Number(id))} · <span className="text-fg-2">{labels[role]}</span></li>)}
                 </ul>}
@@ -371,7 +371,7 @@ export default function PeopleAccessPage() {
           </div>
           {sheetError && <p role="alert" className="m-0 text-danger">{sheetError}</p>}
         </div> : <>
-          <fieldset disabled={busy} className="m-0 min-w-0 space-y-4 border-0 p-0">
+          <fieldset disabled={busy} className="mx-0 min-w-0 space-y-4 border-0 p-0">
             {sheet.kind === "workspace" && <>
               <label className="block text-sm">{tr("ชื่อ Workspace", "Workspace name")}
                 <input className={field} value={workspaceName} onChange={event => setWorkspaceName(event.target.value)} maxLength={120} required />
@@ -391,9 +391,9 @@ export default function PeopleAccessPage() {
                   : lookup ? lookupText[lookup] : <span className="text-fg-2">{tr("ถ้ายังไม่มีบัญชี ระบบจะสร้างลิงก์เชิญให้", "If they don't have an account yet, you'll get an invitation link.")}</span>}
               </span>
             </label>}
-            {sheet.kind !== "workspace" && <fieldset className="m-0 min-w-0 border-0 p-0">
+            {sheet.kind !== "workspace" && <fieldset className="mx-0 min-w-0 border-0 p-0">
               <legend className="mb-2 text-sm font-medium">{tr("ให้เข้าช่องทางไหนบ้าง", "Which channels can they use?")}</legend>
-              <ul className="m-0 list-none space-y-2 p-0!">{managed.map(channel => {
+              <ul className="m-0 list-none! space-y-2 p-0!">{managed.map(channel => {
                 const role = selection[channel.id];
                 const locked = channel.role === "manager" && editingPerson?.access[channel.id] === "manager";
                 return <li key={channel.id} className="rounded-lg border border-hairline p-3 text-sm">
