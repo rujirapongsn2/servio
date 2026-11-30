@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { isRow } from "@/lib/convohub-inbox";
@@ -19,14 +19,15 @@ export function parseOwnedWorkspaces(value: unknown): OwnedWorkspace[] {
 }
 
 // Only a workspace owner can add channels to it, so "owned" is the list that matters for creating and moving channels.
+// null while loading; "failed" keeps a load error apart from owning no workspace.
 export function useOwnedWorkspaces(enabled = true) {
-  const [owned, setOwned] = useState<OwnedWorkspace[] | null>(null);
+  const [owned, setOwned] = useState<OwnedWorkspace[] | "failed" | null>(null);
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
     workflowRequest("/workspaces", { signal: controller.signal }).then(parseOwnedWorkspaces)
       .then(rows => { if (!controller.signal.aborted) setOwned(rows); })
-      .catch(() => { if (!controller.signal.aborted) setOwned([]); });
+      .catch(() => { if (!controller.signal.aborted) setOwned("failed"); });
     return () => controller.abort();
   }, [enabled]);
   return owned;
@@ -58,13 +59,16 @@ export function WorkspaceMove({ channelId, onMoved }: { channelId: number; onMov
   const { locale } = useAdminLocale();
   const th = locale === "th";
   const tr = (thai: string, english: string) => th ? thai : english;
-  const owned = useOwnedWorkspaces();
+  const loaded = useOwnedWorkspaces();
+  const owned = Array.isArray(loaded) ? loaded : null;
   const [workspaceId, setWorkspaceId] = useState<number>();
   const [plan, setPlan] = useState<ReturnType<typeof parseMigration> | "unavailable" | "failed">();
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const target = workspaceId ?? owned?.[0]?.id;
+  const moved = useRef(onMoved);
+  useEffect(() => { moved.current = onMoved; });
 
   useEffect(() => {
     if (target === undefined) return;
@@ -74,12 +78,14 @@ export function WorkspaceMove({ channelId, onMoved }: { channelId: number; onMov
       .catch(problem => {
         if (controller.signal.aborted) return;
         const message = problem instanceof Error ? problem.message : "";
+        // The channel moved already (for example the move reply was lost), so the parent's legacy view is stale.
+        if (message === "Channel is already in a Workspace") moved.current();
         setPlan(["Channel not found", "Workspace not found", "Channel is already in a Workspace"].includes(message) ? "unavailable" : "failed");
       });
     return () => controller.abort();
   }, [channelId, target, refresh]);
 
-  if (!owned?.length || plan === "unavailable" || plan === undefined) return null;
+  if (!owned?.length || (plan === "unavailable" && !error)) return null;
   const reasons: Record<string, string> = {
     team_ownership: tr("ตรวจว่าเจ้าของ Workspace เป็นเจ้าของทีมที่เชื่อมและเป็นผู้ตั้งค่าทีมใน LINE", "Verify that the Workspace owner owns the linked team and configured the LINE binding."),
     unassigned_access: tr("ให้สิทธิ์แก่เจ้าหน้าที่ที่รับช่วงบทสนทนาอยู่ก่อนย้าย", "Grant channel access to assigned operators before moving."),
@@ -120,7 +126,9 @@ export function WorkspaceMove({ channelId, onMoved }: { channelId: number; onMov
         {owned.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select>
     </label>}
-    {plan === "failed" ? <p role="alert" className="m-0 text-sm text-danger">{tr("ตรวจผลกระทบไม่สำเร็จ", "Could not preview the move.")}</p>
+    {plan === undefined ? <p role="status" className="m-0 text-sm text-fg-2">{tr("กำลังตรวจผลกระทบ…", "Checking the impact…")}</p>
+      : plan === "unavailable" ? null
+      : plan === "failed" ? <p role="alert" className="m-0 text-sm text-danger">{tr("ตรวจผลกระทบไม่สำเร็จ", "Could not preview the move.")}</p>
       : <section aria-label={tr("ผลกระทบก่อนย้าย", "Migration preview")} className="space-y-2 rounded-lg border border-hairline p-3 text-sm">
         <p className="m-0">{tr(`${plan.messages} ข้อความ · ${plan.runs} ผลรันเดิม`, `${plan.messages} messages · ${plan.runs} historical runs`)}</p>
         {plan.team && <p className="m-0 break-words">Team Agent · {plan.team}</p>}

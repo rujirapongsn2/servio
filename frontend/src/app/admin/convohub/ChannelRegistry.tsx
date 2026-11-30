@@ -171,7 +171,10 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
   const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const owned = useOwnedWorkspaces(editor.kind === "create");
+  const loaded = useOwnedWorkspaces(editor.kind === "create");
+  const owned = Array.isArray(loaded) ? loaded : null;
+  // Until the owned list arrives, a LINE save can't tell a Workspace channel from a legacy one.
+  const workspacesPending = !channel && type === "line" && !Array.isArray(loaded);
   const [workspaceId, setWorkspaceId] = useState<number>();
   const targetWorkspace = type === "line" ? owned?.find(item => item.id === workspaceId) ?? owned?.[0] : undefined;
   const memberPath = channel && channel.workspaceId === null ? `${path}/${channel.id}/members` : null;
@@ -197,6 +200,7 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
     setBusy(true);
     setError("");
     try {
+      if (workspacesPending) return;
       if (!channel && targetWorkspace) {
         const saved = await workflowRequest(`/workspaces/${targetWorkspace.id}/channels`, { method: "POST", body: JSON.stringify({ name }) });
         onSaved(isRow(saved) && typeof saved.id === "number" ? saved.id : undefined);
@@ -267,9 +271,12 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
           </select>
         </label>}
       </fieldset>
+      {workspacesPending && loaded === "failed" && <p role="alert" className="text-sm text-danger">
+        {tr("โหลดรายการ Workspace ไม่สำเร็จ ปิดฟอร์มแล้วเปิดใหม่อีกครั้ง", "Could not load your workspaces. Close the form and open it again.")}</p>}
+      {workspacesPending && loaded === null && <p role="status" className="text-xs text-fg-2">{tr("กำลังโหลด Workspace…", "Loading workspaces…")}</p>}
       {!channel && type === "line" && <p className="text-xs text-fg-2">{targetWorkspace && owned?.length === 1 ? tr(`สร้างใน Workspace ${targetWorkspace.name} `, `Created in the ${targetWorkspace.name} workspace. `) : ""}
         {tr("ขั้นต่อไปคือเชื่อมบัญชี LINE OA ด้วย Channel Secret และ Access Token", "Next you connect the LINE OA with its Channel Secret and Access Token.")}</p>}
-      <div className="flex gap-2"><Button type="submit" data-viewer-action-bypass={channel?.workspaceId != null} disabled={busy || !name.trim()}>{!channel && type === "line" ? tr("บันทึกและเชื่อมบัญชี", "Save and connect") : tr("บันทึก", "Save")}</Button>
+      <div className="flex gap-2"><Button type="submit" data-viewer-action-bypass={channel?.workspaceId != null} disabled={busy || !name.trim() || workspacesPending}>{!channel && type === "line" ? tr("บันทึกและเชื่อมบัญชี", "Save and connect") : tr("บันทึก", "Save")}</Button>
         {!channel && <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{tr("ปิด", "Close")}</Button>}</div>
     </form>
   );

@@ -651,6 +651,14 @@ def test_invite_creates_scoped_account_and_is_single_use(fixture, monkeypatch):
         row.expires_at = workspace_access.utc_now()
     assert api.post(accept, json={"token": expired, "password": password}).status_code == 404
     both = {**invite, "grants": [*invite["grants"], {"channel_id": second_id, "role": "operator"}]}
+    split = {"username": "split-viewer", "grants": both["grants"]}
+    split_token = api.post(invitations, json=split).json()["token"]
+    first = min(api.get(scope + "/access").json()["invitations"], key=lambda row: row["id"])
+    assert first["channel_id"] == channel_id
+    assert api.delete(f"{scope}/channels/{channel_id}/invitations/{first['id']}").status_code == 204
+    assert api.post(accept, json={"token": split_token, "password": password}).status_code == 201
+    assert {(row["channel_id"], row["role"]) for row in api.get(scope + "/access").json()["people"]
+            if row["username"] == "split-viewer"} == {(second_id, "operator")}
     token = api.post(invitations, json=both).json()["token"]
     assert len(api.get(scope + "/access").json()["invitations"]) == 2
     assert api.post(accept, json={"token": token, "password": password}).status_code == 201

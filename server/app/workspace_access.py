@@ -56,10 +56,18 @@ class InviteGrant(BaseModel):
     role: Role
 
 
+MAX_INVITE_GRANTS = 100
+
+
 class InviteDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: Annotated[str, StringConstraints(strip_whitespace=True, pattern=INVITE_USERNAME)]
-    grants: Annotated[list[InviteGrant], Field(min_length=1, max_length=100)]
+    grants: Annotated[list[InviteGrant], Field(min_length=1, max_length=MAX_INVITE_GRANTS)]
+
+
+# token_digest is unique per row, so each row of one link stores the digest of the token plus its position.
+def invite_digest(token: str, position: int) -> str:
+    return sha256((token if position == 0 else f"{token}#{position}").encode()).hexdigest()
 
 
 class AcceptInvite(BaseModel):
@@ -416,12 +424,10 @@ def create_invite(workspace_id: int, body: InviteDraft, response: Response, user
             WorkspaceInvite.channel_id.in_(select(WorkspaceChannel.channel_id).where(WorkspaceChannel.workspace_id == workspace_id)),
             WorkspaceInvite.username == body.username, WorkspaceInvite.closed_at.is_(None),
         ).values(closed_at=now))
-        # One link carries every channel: accepting any row of the set applies its open siblings too.
         token = token_urlsafe(32)
-        for index, grant in enumerate(body.grants):
-            secret = token if index == 0 else token_urlsafe(32)
+        for position, grant in enumerate(body.grants):
             db.add(WorkspaceInvite(channel_id=grant.channel_id, username=body.username, role=grant.role,
-                                   token_digest=sha256(secret.encode()).hexdigest(), expires_at=now + timedelta(days=1)))
+                                   token_digest=invite_digest(token, position), expires_at=now + timedelta(days=1)))
         response.headers["Cache-Control"] = "no-store"
         return {"token": token}
 
@@ -444,23 +450,25 @@ def accept_invite(body: AcceptInvite):
     password = body.password.get_secret_value()
     if len(password) < 12 or len(password.encode()) > 72:
         raise HTTPException(422, "Use at least 12 characters and at most 72 UTF-8 bytes")
-    digest = sha256(body.token.encode()).hexdigest()
+    digests = [invite_digest(body.token, position) for position in range(MAX_INVITE_GRANTS)]
     try:
         with get_db() as db:
-            invite = db.scalar(select(WorkspaceInvite).where(WorkspaceInvite.token_digest == digest))
-            now = utc_now()
-            if not invite or invite.closed_at or invite.expires_at <= now:
+            # Any open row of the link works, so cancelling or deleting one channel leaves the rest usable.
+            def open_invite():
+                return db.scalar(select(WorkspaceInvite).join(HubChannel, HubChannel.id == WorkspaceInvite.channel_id).where(
+                    WorkspaceInvite.token_digest.in_(digests), WorkspaceInvite.closed_at.is_(None),
+                    WorkspaceInvite.expires_at > utc_now(), HubChannel.deleted_at.is_(None),
+                ).order_by(WorkspaceInvite.id).execution_options(populate_existing=True))
+            invite = open_invite()
+            if not invite:
                 raise HTTPException(404, "Invitation is unavailable")
             channel_id = invite.channel_id
-            channel = db.get(HubChannel, channel_id, with_for_update=True)
-            if not channel or channel.deleted_at:
-                raise HTTPException(404, "Invitation is unavailable")
-            invite = db.scalar(select(WorkspaceInvite).where(
-                WorkspaceInvite.token_digest == digest,
-            ).execution_options(populate_existing=True))
+            db.get(HubChannel, channel_id, with_for_update=True, populate_existing=True)
+            invite = open_invite()
             link = db.get(WorkspaceChannel, channel_id)
-            if not invite or not link or invite.closed_at or invite.expires_at <= utc_now():
+            if not invite or invite.channel_id != channel_id or not link:
                 raise HTTPException(404, "Invitation is unavailable")
+            now = utc_now()
             account = Admin(username=invite.username, password_hash=get_password_hash(password), is_super_admin=False)
             db.add(account)
             db.flush()

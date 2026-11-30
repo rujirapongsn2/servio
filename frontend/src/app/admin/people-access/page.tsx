@@ -58,6 +58,7 @@ export default function PeopleAccessPage() {
   const [ownerName, setOwnerName] = useState("");
   const [workspaceName, setWorkspaceName] = useState("");
   const [lookup, setLookup] = useState<Lookup>();
+  const [lookupRun, setLookupRun] = useState(0);
   const [selection, setSelection] = useState<Access>({});
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -96,7 +97,10 @@ export default function PeopleAccessPage() {
     failed: tr("ตรวจชื่อนี้ไม่สำเร็จ ลองอีกครั้ง", "Could not check this username. Try again."),
   };
   const people = overview?.people ?? [];
-  const existingPerson = sheet?.kind === "add" ? people.find(person => !person.owner && person.username === username.trim()) : undefined;
+  // An invitee who hasn't accepted has no account yet, so adding them again issues a fresh link instead.
+  const typed = sheet?.kind === "add" ? people.find(person => !person.owner && person.username === username.trim()) : undefined;
+  const existingPerson = typed?.pending ? undefined : typed;
+  const reinvite = typed?.pending && lookup === "new" && owner;
   const editingPerson = sheet?.kind === "edit" ? people.find(person => person.username === sheet.username) : undefined;
   const chosen = Object.keys(selection).length;
   const invite = sheet?.kind === "add" && lookup === "new" && owner;
@@ -138,7 +142,7 @@ export default function PeopleAccessPage() {
       }).catch(() => { if (!controller.signal.aborted) setLookup("failed"); });
     }, 400);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [lookupName, workspaceId]);
+  }, [lookupName, workspaceId, lookupRun]);
 
   useEffect(() => { if (sheet) heading.current?.focus(); }, [sheet]);
 
@@ -223,6 +227,7 @@ export default function PeopleAccessPage() {
     } catch (problem) {
       setSheetError(failure(problem instanceof Error ? problem.message : ""));
       setRefresh(count => count + 1);
+      if (sheet.kind === "add") { setLookup("checking"); setLookupRun(count => count + 1); }
     } finally {
       setBusy(false);
     }
@@ -383,11 +388,17 @@ export default function PeopleAccessPage() {
             </>}
             {sheet.kind === "add" && <label className="block text-sm">{tr("ชื่อผู้ใช้ Servio ของเขา", "Their Servio username")}
               <input className={field} value={username} autoComplete="off" spellCheck={false} maxLength={255} required
-                aria-describedby="lookup-result" onChange={event => { setUsername(event.target.value); setLookup(event.target.value.trim() ? "checking" : undefined); }} />
+                aria-describedby="lookup-result" onChange={event => {
+                  const next = event.target.value.trim();
+                  if (next !== username.trim()) setLookup(next ? "checking" : undefined);
+                  setUsername(event.target.value);
+                }} />
               <span id="lookup-result" role="status" className={`mt-1 block ${lookup === "existing" || invite ? "text-fg" : lookup === "checking" ? "text-fg-2" : "text-danger"}`}>
                 {existingPerson ? <>{tr(`${existingPerson.username} อยู่ในทีมแล้ว`, `${existingPerson.username} is already on the team.`)}{" "}
                   {editable(existingPerson) && <button type="button" className="font-medium text-brand underline underline-offset-2" onClick={() => open({ kind: "edit", username: existingPerson.username })}>
                     {tr("แก้ไขสิทธิ์แทน", "Edit their access instead")}</button>}</>
+                  : reinvite ? tr(`${username.trim()} ยังไม่ได้ตอบรับคำเชิญเดิม ระบบจะสร้างลิงก์ใหม่ให้ และลิงก์เดิมจะใช้ไม่ได้`,
+                    `${username.trim()} hasn't accepted yet. You'll get a new link, and the old one stops working.`)
                   : lookup ? lookupText[lookup] : <span className="text-fg-2">{tr("ถ้ายังไม่มีบัญชี ระบบจะสร้างลิงก์เชิญให้", "If they don't have an account yet, you'll get an invitation link.")}</span>}
               </span>
             </label>}
