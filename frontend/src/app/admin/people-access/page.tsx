@@ -96,7 +96,7 @@ export default function PeopleAccessPage() {
     failed: tr("ตรวจชื่อนี้ไม่สำเร็จ ลองอีกครั้ง", "Could not check this username. Try again."),
   };
   const people = overview?.people ?? [];
-  const existingPerson = sheet?.kind === "add" ? people.find(person => person.username === username.trim()) : undefined;
+  const existingPerson = sheet?.kind === "add" ? people.find(person => !person.owner && person.username === username.trim()) : undefined;
   const editingPerson = sheet?.kind === "edit" ? people.find(person => person.username === sheet.username) : undefined;
   const chosen = Object.keys(selection).length;
   const invite = sheet?.kind === "add" && lookup === "new" && owner;
