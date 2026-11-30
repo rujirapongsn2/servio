@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import re
 from secrets import token_urlsafe
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -46,10 +47,19 @@ class LegacyChannel(BaseModel):
     preview_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
+INVITE_USERNAME = r"^[a-zA-Z0-9_.@-]{3,120}$"
+
+
+class InviteGrant(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    channel_id: Annotated[int, Field(strict=True, gt=0)]
+    role: Role
+
+
 class InviteDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    username: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[a-zA-Z0-9_.@-]{3,120}$")]
-    role: Role
+    username: Annotated[str, StringConstraints(strip_whitespace=True, pattern=INVITE_USERNAME)]
+    grants: Annotated[list[InviteGrant], Field(min_length=1, max_length=100)]
 
 
 class AcceptInvite(BaseModel):
@@ -148,9 +158,31 @@ def access_overview(workspace_id: int, user: str = Depends(get_current_user)):
                 WorkspaceChannel.workspace_id == workspace_id, HubChannel.deleted_at.is_(None),
                 WorkspaceInvite.closed_at.is_(None), WorkspaceInvite.expires_at > utc_now(),
             ).order_by(WorkspaceInvite.id.desc()))
-            invitations = [{"id": row.id, "channel_id": row.channel_id, "username": row.username,
-                            "role": row.role} for row in pending]
+            invitations = [{"id": row.id, "channel_id": row.channel_id, "username": row.username, "role": row.role,
+                            "expires_at": row.expires_at.replace(tzinfo=timezone.utc).isoformat()} for row in pending]
         return {"channels": channels, "people": people, "invitations": invitations}
+
+
+@router.get("/{workspace_id}/people/lookup")
+def lookup_person(workspace_id: int, username: Username, user: str = Depends(get_current_user)):
+    """Tell an owner or manager whether a username can be granted access or needs an invitation."""
+    with get_db() as db:
+        actor = principal(db, user)
+        workspace = db.get(Workspace, workspace_id)
+        manages = workspace is not None and (workspace.owner_id == actor.id or db.scalar(
+            select(WorkspaceAccess.user_id).join(WorkspaceChannel, WorkspaceChannel.channel_id == WorkspaceAccess.channel_id).join(
+                HubChannel, HubChannel.id == WorkspaceChannel.channel_id,
+            ).where(WorkspaceChannel.workspace_id == workspace_id, WorkspaceAccess.user_id == actor.id,
+                    WorkspaceAccess.role == "manager", HubChannel.deleted_at.is_(None)).limit(1)) is not None)
+        if not manages:
+            raise HTTPException(404, "Workspace not found")
+        target = db.scalar(select(Admin).where(Admin.username == username))
+        if target is None:
+            return {"status": "new" if re.fullmatch(INVITE_USERNAME, username) else "invalid"}
+        if target.id == workspace.owner_id:
+            return {"status": "owner"}
+        account = db.get(WorkspaceAccount, target.id)
+        return {"status": "unavailable" if account and account.workspace_id != workspace_id else "existing"}
 
 
 @router.post("/{workspace_id}/channels", status_code=201)
@@ -367,23 +399,29 @@ def migrate_legacy_line(workspace_id: int, body: LegacyChannel, user: str = Depe
         return {"id": channel.id}
 
 
-@router.post("/{workspace_id}/channels/{channel_id}/invitations", status_code=201)
-def create_invite(workspace_id: int, channel_id: int, body: InviteDraft, response: Response,
-                  user: str = Depends(get_current_user)):
+@router.post("/{workspace_id}/invitations", status_code=201)
+def create_invite(workspace_id: int, body: InviteDraft, response: Response, user: str = Depends(get_current_user)):
+    channel_ids = [grant.channel_id for grant in body.grants]
+    if len(set(channel_ids)) != len(channel_ids):
+        raise HTTPException(422, "Choose each channel once")
     with get_db() as db:
         actor = principal(db, user)
         require_owner(db, workspace_id, actor)
-        workspace_channel(db, workspace_id, channel_id)
+        for channel_id in sorted(channel_ids):
+            workspace_channel(db, workspace_id, channel_id)
         if db.scalar(select(Admin.id).where(Admin.username == body.username)) is not None:
             raise HTTPException(409, "Servio account already exists")
         now = utc_now()
         db.execute(update(WorkspaceInvite).where(
-            WorkspaceInvite.channel_id == channel_id, WorkspaceInvite.username == body.username,
-            WorkspaceInvite.closed_at.is_(None),
+            WorkspaceInvite.channel_id.in_(select(WorkspaceChannel.channel_id).where(WorkspaceChannel.workspace_id == workspace_id)),
+            WorkspaceInvite.username == body.username, WorkspaceInvite.closed_at.is_(None),
         ).values(closed_at=now))
+        # One link carries every channel: accepting any row of the set applies its open siblings too.
         token = token_urlsafe(32)
-        db.add(WorkspaceInvite(channel_id=channel_id, username=body.username, role=body.role,
-                               token_digest=sha256(token.encode()).hexdigest(), expires_at=now + timedelta(days=1)))
+        for index, grant in enumerate(body.grants):
+            secret = token if index == 0 else token_urlsafe(32)
+            db.add(WorkspaceInvite(channel_id=grant.channel_id, username=body.username, role=grant.role,
+                                   token_digest=sha256(secret.encode()).hexdigest(), expires_at=now + timedelta(days=1)))
         response.headers["Cache-Control"] = "no-store"
         return {"token": token}
 
@@ -426,11 +464,16 @@ def accept_invite(body: AcceptInvite):
             account = Admin(username=invite.username, password_hash=get_password_hash(password), is_super_admin=False)
             db.add(account)
             db.flush()
-            db.add_all([
-                WorkspaceAccount(user_id=account.id, workspace_id=link.workspace_id),
-                WorkspaceAccess(channel_id=channel_id, user_id=account.id, role=invite.role),
-            ])
-            invite.closed_at = now
+            siblings = db.scalars(select(WorkspaceInvite).join(WorkspaceChannel).join(
+                HubChannel, HubChannel.id == WorkspaceChannel.channel_id,
+            ).where(
+                WorkspaceChannel.workspace_id == link.workspace_id, WorkspaceInvite.username == invite.username,
+                WorkspaceInvite.closed_at.is_(None), WorkspaceInvite.expires_at > now, HubChannel.deleted_at.is_(None),
+            ).order_by(WorkspaceInvite.id)).all()
+            db.add(WorkspaceAccount(user_id=account.id, workspace_id=link.workspace_id))
+            for row in siblings:
+                db.add(WorkspaceAccess(channel_id=row.channel_id, user_id=account.id, role=row.role))
+                row.closed_at = now
             username = account.username
     except IntegrityError:
         raise HTTPException(409, "Invitation is unavailable") from None

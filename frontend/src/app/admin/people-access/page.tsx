@@ -1,31 +1,26 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { Plus, Shield, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { isRow } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 
-import { WorkspaceTeams } from "./WorkspaceTeams";
+import { groupPeople, isRole, isWorkspaceRole, planAccessChanges, roles, type Access, type WorkspaceRole } from "./people";
 
 const endpoint = "/workspaces";
 const field = "mt-1 block w-full rounded-lg border border-control bg-surface px-3 py-2 text-sm text-fg";
-const roles = ["manager", "operator", "viewer"] as const;
-type Role = (typeof roles)[number];
-type WorkspaceRole = Role | "owner";
-type Person = { username: string; role: WorkspaceRole; channelId: number | null };
-type Editor = "workspace" | "channel" | "grant" | "invite" | "migrate";
-const isRole = (value: unknown): value is Role => roles.some(role => role === value);
-const isWorkspaceRole = (value: unknown): value is WorkspaceRole => value === "owner" || isRole(value);
 const canManage = (role: WorkspaceRole) => role === "owner" || role === "manager";
+type Lookup = "checking" | "existing" | "new" | "owner" | "unavailable" | "invalid" | "failed";
+type Sheet = { kind: "add" } | { kind: "edit"; username: string } | { kind: "workspace" };
 
 function parseWorkspaces(value: unknown) {
   if (!isRow(value) || !Array.isArray(value.items) || typeof value.can_provision !== "boolean") throw new Error();
   const items = value.items.map((row: unknown) => {
     if (!isRow(row) || typeof row.id !== "number" || typeof row.name !== "string" || typeof row.can_create_channel !== "boolean") throw new Error();
-    return { id: row.id, name: row.name, canCreateChannel: row.can_create_channel };
+    return { id: row.id, name: row.name, owned: row.can_create_channel };
   });
   return { items, canProvision: value.can_provision };
 }
@@ -34,43 +29,20 @@ function parseAccess(value: unknown) {
   if (!isRow(value) || !Array.isArray(value.channels) || !Array.isArray(value.people)) throw new Error();
   const channels = value.channels.map((row: unknown) => {
     if (!isRow(row) || typeof row.id !== "number" || typeof row.name !== "string" || !isWorkspaceRole(row.role)) throw new Error();
-    return { id: row.id, name: row.name, role: row.role, kind: row.kind === "web_chat" ? "web_chat" : "line" };
+    return { id: row.id, name: row.name, role: row.role, webChat: row.kind === "web_chat" };
   });
-  const people = value.people.map((row: unknown): Person => {
+  const rows = value.people.map((row: unknown) => {
     if (!isRow(row) || typeof row.username !== "string" || !isWorkspaceRole(row.role) || !(row.channel_id === null || typeof row.channel_id === "number")) throw new Error();
     return { username: row.username, role: row.role, channelId: row.channel_id };
   });
   const rawInvitations = value.invitations ?? [];
   if (!Array.isArray(rawInvitations)) throw new Error();
   const invitations = rawInvitations.map((row: unknown) => {
-    if (!isRow(row) || typeof row.id !== "number" || typeof row.channel_id !== "number"
-      || typeof row.username !== "string" || !isRole(row.role)) throw new Error();
-    return { id: row.id, channelId: row.channel_id, username: row.username, role: row.role };
+    if (!isRow(row) || typeof row.id !== "number" || typeof row.channel_id !== "number" || typeof row.username !== "string"
+      || !isRole(row.role) || typeof row.expires_at !== "string") throw new Error();
+    return { id: row.id, channelId: row.channel_id, username: row.username, role: row.role, expiresAt: row.expires_at };
   });
-  return { channels, people, invitations };
-}
-
-function parseMigration(value: unknown) {
-  if (!isRow(value) || typeof value.preview_revision !== "string" || typeof value.messages !== "number"
-    || typeof value.runs !== "number" || !Array.isArray(value.blockers) || !Array.isArray(value.workflows)
-    || !Array.isArray(value.members)) throw new Error("Invalid migration preview");
-  const team = isRow(value.team) && typeof value.team.name === "string" ? value.team.name : null;
-  if (value.team !== null && team === null) throw new Error("Invalid migration team");
-  const workflowRows = value.workflows.map((row: unknown) => {
-    if (!isRow(row) || typeof row.id !== "number" || typeof row.name !== "string" || typeof row.runs !== "number"
-      || typeof row.pause_schedule !== "boolean") throw new Error("Invalid migration workflow");
-    return { id: row.id, name: row.name, runs: row.runs, pauseSchedule: row.pause_schedule };
-  });
-  const members = value.members.map((row: unknown) => {
-    if (!isRow(row) || typeof row.username !== "string" || row.role !== "operator") throw new Error("Invalid migration member");
-    return row.username;
-  });
-  const blockers = value.blockers.map((item: unknown) => {
-    if (typeof item !== "string") throw new Error("Invalid migration blocker");
-    return item;
-  });
-  return { revision: value.preview_revision, messages: value.messages, runs: value.runs,
-    team, workflows: workflowRows, members, blockers };
+  return { channels, people: groupPeople(rows, invitations) };
 }
 
 export default function PeopleAccessPage() {
@@ -80,42 +52,55 @@ export default function PeopleAccessPage() {
   const [workspaces, setWorkspaces] = useState<ReturnType<typeof parseWorkspaces>>();
   const [workspaceId, setWorkspaceId] = useState<number>();
   const [overview, setOverview] = useState<ReturnType<typeof parseAccess>>();
-  const [tab, setTab] = useState<"people" | "channels" | "teams">("people");
   const [channelFilter, setChannelFilter] = useState("");
-  const [editor, setEditor] = useState<Editor>();
+  const [sheet, setSheet] = useState<Sheet>();
   const [username, setUsername] = useState("");
-  const [name, setName] = useState("");
-  const [role, setRole] = useState<Role>("operator");
-  const [channelId, setChannelId] = useState<number>();
-  const [editing, setEditing] = useState(false);
+  const [ownerName, setOwnerName] = useState("");
+  const [workspaceName, setWorkspaceName] = useState("");
+  const [lookup, setLookup] = useState<Lookup>();
+  const [selection, setSelection] = useState<Access>({});
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const [sheetError, setSheetError] = useState("");
   const [inviteLink, setInviteLink] = useState("");
-  const [legacyChannels, setLegacyChannels] = useState<{ id: number; name: string }[]>();
-  const [legacyChannelId, setLegacyChannelId] = useState("");
-  const [migration, setMigration] = useState<ReturnType<typeof parseMigration>>();
-  const [previewError, setPreviewError] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
   const workspace = workspaces?.items.find(item => item.id === workspaceId);
   const channels = overview?.channels ?? [];
-  const managedChannels = channels.filter(channel => canManage(channel.role));
-  const selectedChannel = managedChannels.find(channel => channel.id === channelId);
-  const labels = {
+  const managed = channels.filter(channel => canManage(channel.role));
+  const owner = Boolean(workspace?.owned);
+  const labels: Record<WorkspaceRole, string> = {
     owner: tr("เจ้าของ Workspace", "Workspace owner"),
     manager: tr("ผู้ดูแลช่องทาง", "Channel manager"),
     operator: tr("เจ้าหน้าที่ตอบแชต", "Operator"),
     viewer: tr("ดูอย่างเดียว", "Viewer"),
   };
-  const explanation = {
-    manager: tr("ตั้งค่าช่องทาง ตอบแชต และจัดการสิทธิ์เจ้าหน้าที่และผู้ดู", "Configure the channel, reply, and manage operators and viewers."),
-    operator: tr("รับช่วงและตอบแชตในช่องทางนี้", "Take over and reply in this channel."),
-    viewer: tr("อ่านบทสนทนาในช่องทางนี้", "Read conversations in this channel."),
+  const explanation: Record<WorkspaceRole, string> = {
+    owner: tr("ทำได้ทุกอย่างในทุกช่องทาง และเป็นคนเดียวที่เพิ่มผู้ดูแลหรือเชิญบัญชีใหม่ได้", "Can do everything in every channel, and is the only one who can add managers or invite new accounts."),
+    manager: tr("ตั้งค่าช่องทาง ตอบแชต และเพิ่มหรือนำเจ้าหน้าที่และผู้ดูออกได้", "Configures the channel, replies, and adds or removes operators and viewers."),
+    operator: tr("รับช่วงบทสนทนาและตอบลูกค้าในช่องทางนี้", "Takes over conversations and replies to customers in this channel."),
+    viewer: tr("อ่านบทสนทนาได้ แต่ตอบไม่ได้", "Reads conversations but cannot reply."),
   };
-
-  useEffect(() => {
-    if (new URLSearchParams(window.location.search).get("tab") === "teams") setTab("teams");
-  }, []);
+  const lookupText: Record<Lookup, string> = {
+    checking: tr("กำลังตรวจชื่อนี้…", "Checking this username…"),
+    existing: tr("พบบัญชีนี้แล้ว เขาจะเข้าช่องทางที่เลือกได้ทันทีที่บันทึก", "Account found. They get access to the selected channels as soon as you save."),
+    new: owner
+      ? tr("ยังไม่มีบัญชีนี้ ระบบจะสร้างลิงก์เชิญให้คุณส่งต่อ ลิงก์ใช้ได้ครั้งเดียวภายใน 24 ชั่วโมง เขาจะตั้งรหัสผ่านเอง และบัญชีนี้จะใช้ได้เฉพาะ Workspace นี้",
+        "No account yet. You'll get an invitation link to send. It works once within 24 hours, they set their own password, and the account only works in this workspace.")
+      : tr("ยังไม่มีบัญชีนี้ เฉพาะเจ้าของ Workspace เท่านั้นที่เชิญบัญชีใหม่ได้", "No account yet. Only the workspace owner can invite new accounts."),
+    owner: tr("บัญชีนี้เป็นเจ้าของ Workspace และเข้าได้ทุกช่องทางอยู่แล้ว", "This is the workspace owner, who already has every channel."),
+    unavailable: tr("บัญชีนี้ผูกกับ Workspace อื่น จึงเพิ่มที่นี่ไม่ได้", "This account belongs to another workspace and can't be added here."),
+    invalid: tr("ชื่อผู้ใช้ต้องยาว 3–120 ตัว ใช้ได้เฉพาะ a–z, 0–9 และ _ . @ -", "Use 3–120 characters: letters, numbers, and _ . @ -"),
+    failed: tr("ตรวจชื่อนี้ไม่สำเร็จ ลองอีกครั้ง", "Could not check this username. Try again."),
+  };
+  const people = overview?.people ?? [];
+  const existingPerson = sheet?.kind === "add" ? people.find(person => person.username === username.trim()) : undefined;
+  const editingPerson = sheet?.kind === "edit" ? people.find(person => person.username === sheet.username) : undefined;
+  const chosen = Object.keys(selection).length;
+  const invite = sheet?.kind === "add" && lookup === "new" && owner;
+  const ready = sheet?.kind === "edit" || (sheet?.kind === "add" && !existingPerson && (lookup === "existing" || invite) && chosen > 0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -136,317 +121,311 @@ export default function PeopleAccessPage() {
     }).catch(() => {
       if (controller.signal.aborted) return;
       setOverview(undefined);
-      setError(th ? "โหลดสิทธิ์ไม่สำเร็จ" : "Could not load access.");
+      setError(th ? "โหลดรายชื่อทีมงานไม่สำเร็จ" : "Could not load your team.");
     });
     return () => controller.abort();
   }, [workspaceId, refresh, th]);
 
+  const lookupName = sheet?.kind === "add" ? username.trim() : "";
   useEffect(() => {
-    if (editor !== "migrate" || workspaceId === undefined) return;
+    if (!lookupName || workspaceId === undefined) return;
     const controller = new AbortController();
-    workflowRequest(`${endpoint}/${workspaceId}/legacy-line-channels`, { signal: controller.signal }).then(value => {
-      if (!Array.isArray(value)) throw new Error();
-      const rows = value.map((row: unknown) => {
-        if (!isRow(row) || typeof row.id !== "number" || typeof row.name !== "string") throw new Error();
-        return { id: row.id, name: row.name };
-      });
-      if (!controller.signal.aborted) setLegacyChannels(rows);
-    }).catch(() => {
-      if (!controller.signal.aborted) setError(th ? "โหลดช่องทางเดิมไม่สำเร็จ" : "Could not load existing channels.");
-    });
-    return () => controller.abort();
-  }, [editor, workspaceId, th]);
+    const timer = window.setTimeout(() => {
+      workflowRequest(`${endpoint}/${workspaceId}/people/lookup?username=${encodeURIComponent(lookupName)}`, { signal: controller.signal }).then(value => {
+        if (controller.signal.aborted) return;
+        const found = isRow(value) ? value.status : null;
+        setLookup(found === "existing" || found === "new" || found === "owner" || found === "unavailable" || found === "invalid" ? found : "failed");
+      }).catch(() => { if (!controller.signal.aborted) setLookup("failed"); });
+    }, 400);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [lookupName, workspaceId]);
 
-  useEffect(() => {
-    if (editor !== "migrate" || !legacyChannelId || workspaceId === undefined) return;
-    const controller = new AbortController();
-    workflowRequest(`${endpoint}/${workspaceId}/legacy-line-channels/${legacyChannelId}/preview`, { signal: controller.signal })
-      .then(parseMigration).then(plan => { if (!controller.signal.aborted) setMigration(plan); })
-      .catch(() => { if (!controller.signal.aborted) setPreviewError(true); });
-    return () => controller.abort();
-  }, [editor, workspaceId, legacyChannelId, refresh]);
+  useEffect(() => { if (sheet) heading.current?.focus(); }, [sheet]);
 
-  function openEditor(kind: Editor, person?: Person) {
-    setEditing(Boolean(person));
-    setEditor(kind);
-    setName("");
-    setInviteLink("");
-    setLegacyChannels(undefined);
-    setLegacyChannelId("");
-    setMigration(undefined);
-    setPreviewError(false);
-    setUsername(person?.username ?? "");
-    setRole(person && person.role !== "owner" ? person.role : "operator");
-    setChannelId(person?.channelId ?? managedChannels.find(channel => String(channel.id) === channelFilter)?.id ?? managedChannels[0]?.id);
-    setError("");
+  function open(next: Sheet) {
+    setSheet(next);
+    setSheetError("");
     setStatus("");
+    setInviteLink("");
+    setCopied(false);
+    setLookup(undefined);
+    if (next.kind === "workspace") { setWorkspaceName(""); setOwnerName(""); return; }
+    if (next.kind === "add") {
+      setUsername("");
+      const filtered = managed.find(channel => String(channel.id) === channelFilter) ?? (managed.length === 1 ? managed[0] : undefined);
+      setSelection(filtered ? { [filtered.id]: "operator" } : {});
+      return;
+    }
+    setSelection({ ...people.find(person => person.username === next.username)?.access });
   }
 
-  async function mutate(path: string, init: RequestInit) {
+  function toggle(channelId: number, checked: boolean) {
+    setSelection(current => {
+      const next = { ...current };
+      if (checked) next[channelId] = editingPerson?.access[channelId] ?? "operator";
+      else delete next[channelId];
+      return next;
+    });
+  }
+
+  function failure(message: string) {
+    const errors: Record<string, string> = {
+      "Servio account required": tr("ไม่พบบัญชีนี้ ตรวจชื่อผู้ใช้อีกครั้ง", "That account no longer exists. Check the username."),
+      "Servio account already exists": tr("มีคนสร้างบัญชีชื่อนี้ไปแล้ว ลองบันทึกอีกครั้งเพื่อให้สิทธิ์แทน", "Someone just created this account. Save again to grant access instead."),
+      "Account is unavailable in this workspace": lookupText.unavailable,
+      "Only the workspace owner can assign channel managers": tr("เฉพาะเจ้าของ Workspace ที่ตั้งหรือเปลี่ยนผู้ดูแลช่องทางได้", "Only the workspace owner can set or change channel managers."),
+      "Workspace account cannot own a different workspace": tr("บัญชีนี้ผูกกับ Workspace อื่น จึงเป็นเจ้าของไม่ได้", "This account belongs to another workspace and can't be an owner."),
+    };
+    return errors[message] ?? tr("บันทึกไม่สำเร็จ โปรดลองอีกครั้ง", "Could not save. Try again.");
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !sheet || (sheet.kind !== "workspace" && workspaceId === undefined)) return;
     setBusy(true);
-    setError("");
-    setStatus("");
+    setSheetError("");
     try {
-      const value = await workflowRequest(path, init);
-      if (path === endpoint && isRow(value) && typeof value.id === "number" && value.visible === true) {
-        setOverview(undefined);
-        setWorkspaceId(value.id);
+      if (sheet.kind === "workspace") {
+        const created = await workflowRequest(endpoint, { method: "POST", body: JSON.stringify({ name: workspaceName, owner: ownerName }) });
+        const visible = isRow(created) && created.visible === true && typeof created.id === "number";
+        if (visible) { setOverview(undefined); setWorkspaceId(created.id as number); }
+        setSheet(undefined);
+        setStatus(visible ? tr("สร้าง Workspace แล้ว", "Workspace created.")
+          : tr(`สร้าง Workspace แล้ว ${ownerName} จะเห็นในบัญชีของตัวเอง`, `Workspace created. ${ownerName} will see it in their account.`));
+        setRefresh(count => count + 1);
+        return;
       }
-      if (init.method === "POST" && path.endsWith("/invitations")) {
-        if (!isRow(value) || typeof value.token !== "string") throw new Error();
-        setInviteLink(`${window.location.origin}/admin/accept-invite#${value.token}`);
+      const name = sheet.kind === "add" ? username.trim() : sheet.username;
+      if (invite) {
+        const grants = Object.entries(selection).map(([channelId, role]) => ({ channel_id: Number(channelId), role }));
+        const created = await workflowRequest(`${endpoint}/${workspaceId}/invitations`, { method: "POST", body: JSON.stringify({ username: name, grants }) });
+        if (!isRow(created) || typeof created.token !== "string") throw new Error();
+        setInviteLink(`${window.location.origin}/admin/accept-invite#${created.token}`);
+        setRefresh(count => count + 1);
+        return;
       }
-      setEditor(undefined);
-      setStatus(path === endpoint ? tr("สร้าง Workspace แล้ว", "Workspace created.") : tr("บันทึกการเปลี่ยนแปลงแล้ว", "Changes saved."));
+      const before = editingPerson?.access ?? {};
+      const changes = planAccessChanges(before, selection, managed.map(channel => channel.id));
+      const removed = changes.filter(change => change.role === null);
+      if (removed.length && !window.confirm(tr(
+        `นำ ${name} ออกจาก ${removed.map(change => channels.find(channel => channel.id === change.channelId)?.name).join(", ")}?`,
+        `Remove ${name} from ${removed.map(change => channels.find(channel => channel.id === change.channelId)?.name).join(", ")}?`))) return;
+      for (const change of changes) {
+        const path = `${endpoint}/${workspaceId}/channels/${change.channelId}/access`;
+        await workflowRequest(change.role === null ? `${path}?username=${encodeURIComponent(name)}` : path, change.role === null
+          ? { method: "DELETE" } : { method: "PUT", body: JSON.stringify({ username: name, role: change.role }) });
+      }
+      setSheet(undefined);
+      setStatus(changes.length === 0 ? tr("ไม่มีการเปลี่ยนแปลง", "Nothing changed.")
+        : Object.keys(selection).length === 0 ? tr(`นำ ${name} ออกจากทีมแล้ว`, `${name} removed from the team.`)
+        : tr(`บันทึกสิทธิ์ของ ${name} แล้ว`, `Saved access for ${name}.`));
       setRefresh(count => count + 1);
-    } catch (failure) {
-      const message = failure instanceof Error ? failure.message : "";
-      const errors: Record<string, string> = {
-        "Servio account required": tr("ไม่พบบัญชี Servio ชื่อนี้", "That Servio account could not be found."),
-        "Servio account already exists": tr("มีบัญชีนี้แล้ว ให้ใช้ปุ่มเพิ่มสิทธิ์", "This account already exists. Use Grant access."),
-        "Migration preview changed. Review it again.": tr("รายการเปลี่ยนแล้ว ตรวจผลกระทบอีกครั้ง", "The migration plan changed. Review it again."),
-        "Resolve migration blockers before moving this channel.": tr("พบเงื่อนไขที่ต้องแก้ก่อนย้าย", "Resolve the blockers before moving this channel."),
-      };
-      if (editor === "migrate") { setMigration(undefined); setPreviewError(false); setRefresh(count => count + 1); }
-      setError(errors[message] ?? tr("บันทึกไม่สำเร็จ โปรดตรวจสอบสิทธิ์และลองอีกครั้ง", "Could not save. Check your access and try again."));
+    } catch (problem) {
+      setSheetError(failure(problem instanceof Error ? problem.message : ""));
+      setRefresh(count => count + 1);
     } finally {
       setBusy(false);
     }
   }
 
-  function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    if (editor === "workspace") void mutate(endpoint, { method: "POST", body: JSON.stringify({ name, owner: username }) });
-    if (editor === "channel") void mutate(`${endpoint}/${workspaceId}/channels`, { method: "POST", body: JSON.stringify({ name }) });
-    if (editor === "migrate" && legacyChannelId && migration && !migration.blockers.length
-      && window.confirm(tr("ย้ายช่องทางนี้เข้า Workspace ที่เลือกหรือไม่?", "Move this channel into the selected workspace?"))) {
-      void mutate(`${endpoint}/${workspaceId}/legacy-line-channels`, { method: "POST",
-        body: JSON.stringify({ channel_id: Number(legacyChannelId), preview_revision: migration.revision }) });
+  async function cancelInvitation(person: (typeof people)[number]) {
+    if (busy || !person.pending || !window.confirm(tr(`ยกเลิกคำเชิญของ ${person.username}?`, `Cancel ${person.username}'s invitation?`))) return;
+    setBusy(true);
+    setStatus("");
+    setError("");
+    try {
+      for (const row of person.pending.invitations) {
+        await workflowRequest(`${endpoint}/${workspaceId}/channels/${row.channelId}/invitations/${row.id}`, { method: "DELETE" });
+      }
+      setStatus(tr(`ยกเลิกคำเชิญของ ${person.username} แล้ว`, `Cancelled ${person.username}'s invitation.`));
+    } catch {
+      setError(tr("ยกเลิกคำเชิญไม่สำเร็จ โปรดลองอีกครั้ง", "Could not cancel the invitation. Try again."));
+    } finally {
+      setBusy(false);
+      setRefresh(count => count + 1);
     }
-    if (editor === "invite" && selectedChannel) void mutate(`${endpoint}/${workspaceId}/channels/${selectedChannel.id}/invitations`,
-      { method: "POST", body: JSON.stringify({ username, role }) });
-    if (editor === "grant" && selectedChannel) void mutate(`${endpoint}/${workspaceId}/channels/${selectedChannel.id}/access`,
-      { method: "PUT", body: JSON.stringify({ username, role }) });
   }
 
-  function revoke(person: Person) {
-    if (busy || !window.confirm(tr(`ถอนสิทธิ์ของ ${person.username} ในช่องทางนี้?`, `Revoke ${person.username}'s access to this channel?`))) return;
-    void mutate(`${endpoint}/${workspaceId}/channels/${person.channelId}/access?username=${encodeURIComponent(person.username)}`, { method: "DELETE" });
-  }
-
-  const visiblePeople = overview?.people.filter(person => !channelFilter || person.channelId === null || String(person.channelId) === channelFilter) ?? [];
-  const editorTitle = editor === "invite" ? tr("เชิญสมาชิกใหม่", "Invite new member")
-    : editor === "migrate" ? tr("ย้ายช่องทาง LINE เดิม", "Move existing LINE channel") : editor === "workspace" ? tr("สร้าง Workspace", "Create workspace") : editor === "channel"
-    ? tr("สร้างช่องทาง LINE", "Create LINE channel") : editing ? tr("แก้ไขสิทธิ์", "Edit access") : tr("เพิ่มสิทธิ์", "Grant access");
+  const visible = people.filter(person => !channelFilter || person.owner || channelFilter in person.access
+    || person.pending?.invitations.some(row => String(row.channelId) === channelFilter));
+  const channelName = (id: number) => channels.find(channel => channel.id === id)?.name ?? tr("ช่องทางที่ถูกลบ", "Deleted channel");
+  const editable = (person: (typeof people)[number]) => !person.owner && !person.pending
+    && Object.entries(person.access).some(([id, role]) => {
+      const mine = channels.find(channel => channel.id === Number(id))?.role;
+      return mine === "owner" || (mine === "manager" && role !== "manager");
+    });
+  const sheetTitle = sheet?.kind === "workspace" ? tr("สร้าง Workspace", "Create workspace")
+    : sheet?.kind === "edit" ? tr(`สิทธิ์ของ ${sheet.username}`, `Access for ${sheet.username}`) : tr("เพิ่มคนเข้าทีม", "Add a person");
+  const submitLabel = busy ? tr("กำลังบันทึก…", "Saving…") : sheet?.kind === "workspace" ? tr("สร้าง Workspace", "Create workspace")
+    : sheet?.kind === "edit" ? tr("บันทึกสิทธิ์", "Save access") : invite ? tr("สร้างลิงก์เชิญ", "Create invitation link") : tr("ให้สิทธิ์", "Grant access");
 
   return <div className="space-y-5">
-    <header className="flex flex-wrap items-center justify-between gap-3">
-      <h1 className="flex items-center gap-2 text-2xl font-semibold"><Shield size={23} aria-hidden />{tr("ผู้ใช้และสิทธิ์", "People & Access")}</h1>
-      {workspaces?.canProvision && <Button variant="outline" data-viewer-action-bypass="true" disabled={busy} onClick={() => openEditor("workspace")}>
-        <Plus aria-hidden />{tr("สร้าง Workspace", "Create workspace")}
-      </Button>}
+    <header className="flex flex-wrap items-start justify-between gap-3">
+      <div className="min-w-0 space-y-1">
+        <h1 className="flex items-center gap-2 text-2xl font-semibold"><Shield size={23} aria-hidden />{tr("ทีมงานและสิทธิ์", "Team & Access")}</h1>
+        <p className="m-0 max-w-[65ch] text-sm text-fg-2">{tr("กำหนดว่าใครทำอะไรได้ในแต่ละช่องทางของคุณ แต่ละคนได้บทบาทแยกตามช่องทาง ส่วนเจ้าของ Workspace ทำได้ทุกอย่างในทุกช่องทาง",
+          "Decide who can do what in each of your channels. Each person gets a role per channel; the workspace owner can do everything everywhere.")}</p>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {workspaces?.canProvision && <Button variant="outline" data-viewer-action-bypass="true" disabled={busy} onClick={() => open({ kind: "workspace" })}>
+          {tr("สร้าง Workspace", "Create workspace")}
+        </Button>}
+        {managed.length > 0 && <Button data-viewer-action-bypass="true" disabled={busy} onClick={() => open({ kind: "add" })}>
+          <Plus aria-hidden />{tr("เพิ่มคนเข้าทีม", "Add a person")}
+        </Button>}
+      </div>
     </header>
-    {workspaces && workspaces.items.length > 0 && <div className="flex flex-wrap items-end justify-between gap-3">
-      <div className="w-full text-sm font-medium sm:w-64">
-        <label htmlFor="workspace-picker">Workspace</label>
-        <select id="workspace-picker" className={field} disabled={busy} value={workspaceId ?? ""} onChange={event => {
-          setOverview(undefined);
-          setEditor(undefined);
-          setInviteLink("");
-          setChannelFilter("");
-          setError("");
-          setStatus("");
-          setWorkspaceId(Number(event.target.value));
-        }}>
-          {workspaces.items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select>
-      </div>
-      {workspace?.canCreateChannel && <Button data-viewer-action-bypass="true" disabled={busy} onClick={() => openEditor("channel")}>
-        <Plus aria-hidden />{tr("สร้างช่องทาง LINE", "Create LINE channel")}
-      </Button>}
+    {workspaces && workspaces.items.length > 1 && <div className="w-full text-sm font-medium sm:w-72">
+      <label htmlFor="workspace-picker">Workspace</label>
+      <select id="workspace-picker" className={field} disabled={busy} value={workspaceId ?? ""} onChange={event => {
+        setOverview(undefined);
+        setSheet(undefined);
+        setChannelFilter("");
+        setError("");
+        setStatus("");
+        setWorkspaceId(Number(event.target.value));
+      }}>
+        {workspaces.items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select>
     </div>}
-    {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-    {status && <p role="status" className="text-sm text-fg-2">{status}</p>}
-    {inviteLink && <div className="rounded-xl border border-hairline bg-surface p-4">
-      <label className="block text-sm">{tr("ลิงก์เชิญใช้ได้ครั้งเดียวภายใน 24 ชั่วโมง", "One-time invitation link · expires in 24 hours")}
-        <input className={field} value={inviteLink} readOnly onFocus={event => event.target.select()} />
-      </label>
-      <div className="mt-2 flex gap-2">
-        <Button variant="outline" onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(inviteLink);
-            setStatus(tr("คัดลอกลิงก์แล้ว", "Link copied."));
-          } catch {
-            setError(tr("เลือกและคัดลอกลิงก์จากช่องด้านบน", "Select and copy the link above."));
-          }
-        }}>{tr("คัดลอกลิงก์", "Copy link")}</Button>
-        <Button variant="ghost" onClick={() => setInviteLink("")}>{tr("ปิด", "Close")}</Button>
-      </div>
-    </div>}
+    {error && <p role="alert" className="m-0 text-sm text-danger">{error}</p>}
     {!workspaces && !error && <p role="status" className="text-sm text-fg-2">{tr("กำลังโหลด…", "Loading…")}</p>}
-    {workspaces?.items.length === 0 && <p className="rounded-xl border border-hairline bg-surface p-5 text-sm text-fg-2">
-      {tr("ยังไม่มี Workspace ที่คุณเข้าถึงได้", "You have no accessible workspaces.")}
+    {workspaces?.items.length === 0 && sheet?.kind !== "workspace" && <p className="rounded-xl border border-hairline bg-surface p-5 text-sm text-fg-2">
+      {workspaces.canProvision ? tr("ยังไม่มี Workspace เริ่มจากสร้าง Workspace ให้เจ้าของร้าน", "No workspaces yet. Start by creating one for a shop owner.")
+        : tr("คุณยังไม่ได้อยู่ในทีมของ Workspace ใด ติดต่อเจ้าของร้านเพื่อขอสิทธิ์", "You're not on any workspace team yet. Ask the shop owner for access.")}
     </p>}
-    {workspace && <div className={`grid grid-cols-[minmax(0,1fr)] items-start gap-4 ${editor ? "xl:grid-cols-[minmax(0,1fr)_22rem]" : ""}`}>
-      <section className="min-w-0 rounded-xl border border-hairline bg-surface">
-        <div className="flex flex-wrap items-center gap-2 border-b border-hairline px-4 py-3">
-          <Button variant={tab === "people" ? "primary" : "ghost"} size="sm" aria-pressed={tab === "people"} onClick={() => setTab("people")}>{tr("ผู้ใช้", "People")}</Button>
-          <Button variant={tab === "channels" ? "primary" : "ghost"} size="sm" aria-pressed={tab === "channels"} onClick={() => setTab("channels")}>{tr("ช่องทาง", "Channels")}</Button>
-          {(workspace.canCreateChannel || managedChannels.length > 0) && <Button variant={tab === "teams" ? "primary" : "ghost"} size="sm"
-            aria-pressed={tab === "teams"} onClick={() => { setTab("teams"); setEditor(undefined); }}>
-            {tr("ทีมผู้ช่วย AI", "Team Agents")}
-          </Button>}
-          {workspace.canCreateChannel && tab === "channels" && <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={() => openEditor("migrate")}>
-            {tr("ย้ายช่องทาง LINE เดิม", "Move existing LINE channel")}
-          </Button>}
-          {tab === "people" && managedChannels.length > 0 && <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={() => openEditor("grant")}>
-            <Plus aria-hidden />{tr("เพิ่มสิทธิ์", "Grant access")}
-          </Button>}
-          {tab === "people" && workspace.canCreateChannel && managedChannels.length > 0 && <Button variant="outline" size="sm" disabled={busy} onClick={() => openEditor("invite")}>
-            {tr("เชิญสมาชิกใหม่", "Invite new member")}
-          </Button>}
-        </div>
-        {!overview && !error && <p role="status" className="p-4 text-sm text-fg-2">{tr("กำลังโหลดสิทธิ์…", "Loading access…")}</p>}
-        {overview && tab === "people" && <>
-          {channels.length > 0 && <div className="px-4 py-3"><label className="block max-w-64 text-sm">{tr("กรองตามช่องทาง", "Filter by channel")}
+    {(workspace || sheet?.kind === "workspace") && <div className={`grid grid-cols-[minmax(0,1fr)] items-start gap-4 ${sheet ? "xl:grid-cols-[minmax(0,1fr)_24rem]" : ""}`}>
+      {workspace && <section aria-labelledby="team-heading" className="min-w-0 rounded-xl border border-hairline bg-surface">
+        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-hairline px-4 py-3">
+          <div>
+            <h2 id="team-heading" className="m-0 text-base font-semibold">{tr(`ทีมงานของ ${workspace.name}`, `${workspace.name} team`)}</h2>
+            <details className="mt-1 text-sm">
+              <summary className="cursor-pointer text-brand">{tr("ความหมายของแต่ละบทบาท", "What each role can do")}</summary>
+              <dl className="mt-2 grid gap-x-4 gap-y-1 sm:grid-cols-[max-content_minmax(0,1fr)]">
+                {(["owner", ...roles] as WorkspaceRole[]).map(role => <div key={role} className="contents">
+                  <dt className="font-medium">{labels[role]}</dt><dd className="m-0 text-fg-2">{explanation[role]}</dd>
+                </div>)}
+              </dl>
+            </details>
+          </div>
+          {channels.length > 1 && <label className="block w-full text-sm sm:w-64">{tr("แสดงเฉพาะคนในช่องทาง", "Show people in")}
             <select className={field} value={channelFilter} onChange={event => setChannelFilter(event.target.value)}>
               <option value="">{tr("ทุกช่องทาง", "All channels")}</option>
               {channels.map(channel => <option key={channel.id} value={channel.id}>{channel.name}</option>)}
             </select>
-          </label></div>}
-          {visiblePeople.length > 0 ? <div className="overflow-x-auto"><table className="w-full text-left text-sm">
-            <thead className="border-b border-hairline text-fg-2"><tr>
-              <th className="px-4 py-2" scope="col">{tr("ผู้ใช้", "User")}</th>
-              <th className="px-4 py-2" scope="col">{tr("บทบาท", "Role")}</th>
-              <th className="px-4 py-2" scope="col">{tr("ขอบเขต", "Scope")}</th>
-              <th className="px-4 py-2" scope="col">{tr("การจัดการ", "Actions")}</th>
-            </tr></thead>
-            <tbody className="divide-y divide-hairline">{visiblePeople.map(person => {
-              const channel = channels.find(item => item.id === person.channelId);
-              const editable = channel && (channel.role === "owner" || (channel.role === "manager" && person.role !== "manager"));
-              return <tr key={`${person.channelId}/${person.username}`}>
-                <td className="px-4 py-2 font-medium">{person.username}</td>
-                <td className="px-4 py-2">{labels[person.role]}</td>
-                <td className="px-4 py-2">{channel?.name ?? workspace.name}</td>
-                <td className="px-4 py-2">{editable && <div className="flex flex-wrap gap-1">
-                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => openEditor("grant", person)}>{tr("แก้ไข", "Edit")}</Button>
-                  <Button size="sm" variant="ghost" className="text-danger" disabled={busy} onClick={() => revoke(person)}>{tr("ถอนสิทธิ์", "Revoke")}</Button>
-                </div>}</td>
-              </tr>;
-            })}</tbody>
-          </table></div> : <p className="p-4 text-sm text-fg-2">{tr("ไม่มีรายชื่อผู้ใช้ให้จัดการ", "No users to manage.")}</p>}
-        </>}
-        {tab === "people" && Boolean(overview?.invitations.length) && <section className="border-t border-hairline px-4 py-3">
-          <h2 className="text-sm font-semibold">{tr("คำเชิญที่รอตอบรับ", "Pending invitations")}</h2>
-          <div className="divide-y divide-hairline">{overview?.invitations.map(invitation => <div key={invitation.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
-            <span>{invitation.username} · {channels.find(channel => channel.id === invitation.channelId)?.name} · {labels[invitation.role]}</span>
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => {
-              if (window.confirm(tr("ยกเลิกคำเชิญนี้?", "Cancel this invitation?"))) {
-                setInviteLink("");
-                void mutate(`${endpoint}/${workspaceId}/channels/${invitation.channelId}/invitations/${invitation.id}`, { method: "DELETE" });
-              }
-            }}>{tr("ยกเลิกคำเชิญ", "Cancel invitation")}</Button>
-          </div>)}</div>
-        </section>}
-        {tab === "teams" && (workspace.canCreateChannel || managedChannels.length > 0) &&
-          <WorkspaceTeams key={workspace.id} workspaceId={workspace.id} />}
-        {tab === "teams" && overview && !workspace.canCreateChannel && managedChannels.length === 0 &&
-          <p className="p-4 text-sm text-fg-2">{tr("บัญชีนี้ไม่มีสิทธิ์จัดการทีมผู้ช่วย AI", "This account cannot manage Team Agents.")}</p>}
-        {overview && tab === "channels" && (channels.length ? <ul className="divide-y divide-hairline">
-          {channels.map(channel => <li key={channel.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
-            <div><p className="font-medium">{channel.name}</p><p className="text-fg-2">{channel.kind === "web_chat" ? "Web Chat · ConvoSight" : "LINE"} · {labels[channel.role]}</p></div>
-            {channel.kind === "web_chat" ? <Link className="text-brand underline" href="/admin/analytics">ConvoSight</Link>
-              : <Link className="text-brand underline" href={canManage(channel.role) ? "/admin/convohub?channels=1" : "/admin/convohub"}>ConvoHub</Link>}
-          </li>)}
-        </ul> : <p className="p-4 text-sm text-fg-2">{tr("ยังไม่มีช่องทาง LINE ใน Workspace นี้", "No LINE channels in this workspace.")}</p>)}
-      </section>
-      {editor && <form aria-label={editorTitle} className="space-y-4 rounded-xl border border-hairline bg-surface p-4" onSubmit={save}>
-        <div className="flex items-center justify-between gap-2"><h2 className="font-semibold">{editorTitle}</h2>
-          <Button type="button" size="icon" variant="ghost" aria-label={tr("ปิด", "Close")} disabled={busy} onClick={() => setEditor(undefined)}><X aria-hidden /></Button>
+          </label>}
         </div>
-        <fieldset disabled={busy} className="space-y-3">
-          {(editor === "workspace" || editor === "channel") && <label className="block text-sm">{editor === "workspace" ? tr("ชื่อ Workspace", "Workspace name") : tr("ชื่อช่องทาง", "Channel name")}
-            <input className={field} value={name} onChange={event => setName(event.target.value)} maxLength={120} required />
-          </label>}
-          {(editor === "workspace" || editor === "grant" || editor === "invite") && <label className="block text-sm">{editor === "workspace" ? tr("ชื่อบัญชีเจ้าของ Workspace", "Workspace owner username") : tr("ชื่อผู้ใช้ Servio", "Servio username")}
-            <input className={field} value={username} readOnly={editing} onChange={event => setUsername(event.target.value)} maxLength={editor === "invite" ? 120 : 255} pattern={editor === "invite" ? "[A-Za-z0-9_.@\\-]{3,120}" : undefined} required />
-          </label>}
-          {editor === "migrate" && <>
-            <label className="block text-sm">{tr("ช่องทาง LINE เดิม", "Existing LINE channel")}
-              <select className={field} required value={legacyChannelId} onChange={event => {
-                setMigration(undefined); setPreviewError(false); setLegacyChannelId(event.target.value);
-              }}>
-                <option value="">{!legacyChannels ? tr("กำลังโหลด…", "Loading…") : legacyChannels.length ? tr("เลือกช่องทาง", "Select a channel") : tr("ไม่มีช่องทางเดิม", "No existing channels")}</option>
-                {legacyChannels?.map(channel => <option key={channel.id} value={channel.id}>{channel.name}</option>)}
-              </select>
-            </label>
-            {legacyChannelId && <MigrationPreview plan={migration} failed={previewError} tr={tr} />}
-          </>}
-          {(editor === "grant" || editor === "invite") && <>
-            <label className="block text-sm">{tr("ช่องทาง", "Channel")}
-              <select className={field} required disabled={editing} value={channelId ?? ""} onChange={event => {
-                setChannelId(Number(event.target.value));
-                setRole("operator");
-              }}>
-                {managedChannels.map(channel => <option key={channel.id} value={channel.id}>{channel.name}</option>)}
-              </select>
-            </label>
-            <div className="text-sm">
-              <label htmlFor="access-role">{tr("บทบาท", "Role")}</label>
-              <select id="access-role" className={field} value={role} onChange={event => { if (isRole(event.target.value)) setRole(event.target.value); }}>
-                {roles.filter(value => value !== "manager" || selectedChannel?.role === "owner").map(value => <option key={value} value={value}>{labels[value]}</option>)}
-              </select>
+        {status && <p role="status" className="m-0 border-b border-hairline bg-success/10 px-4 py-2 text-sm">{status}</p>}
+        {!overview && !error && <p role="status" className="p-4 text-sm text-fg-2">{tr("กำลังโหลดทีมงาน…", "Loading your team…")}</p>}
+        {overview && channels.length === 0 && <div className="space-y-2 p-4 text-sm">
+          <p className="m-0 font-medium">{tr("ยังไม่มีช่องทางใน Workspace นี้", "This workspace has no channels yet.")}</p>
+          <p className="m-0 text-fg-2">{owner ? tr("คนในทีมได้สิทธิ์เป็นรายช่องทาง จึงต้องสร้างช่องทางก่อน", "People get access per channel, so create a channel first.")
+            : tr("รอให้เจ้าของ Workspace สร้างช่องทางก่อน", "Wait for the workspace owner to create a channel.")}</p>
+          {owner && <Link className="inline-block font-medium text-brand underline underline-offset-2" href="/admin/convohub?view=channels">{tr("สร้างช่องทาง LINE ใน ConvoHub", "Create a LINE channel in ConvoHub")}</Link>}
+        </div>}
+        {overview && channels.length > 0 && <ul className="m-0 list-none divide-y divide-hairline p-0!">{visible.map(person => {
+          const pending = person.pending;
+          const access = person.owner ? [] : Object.entries(person.access);
+          return <li key={person.username} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 px-4 py-3 text-sm">
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <p className="m-0 break-words font-medium">{person.username}
+                {pending && <span className="ms-2 rounded-full bg-warning/15 px-2 py-0.5 text-xs font-normal">
+                  {tr("รอตอบรับคำเชิญ", "Invitation pending")} · {tr("หมดอายุ", "expires")} {new Date(pending.expiresAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}
+                </span>}
+              </p>
+              {person.owner ? <p className="m-0 text-fg-2"><span className="me-2 inline-block rounded-md bg-brand/10 px-2 py-0.5 font-medium text-brand">{tr("ทุกช่องทาง · เจ้าของ Workspace", "Every channel · Workspace owner")}</span>
+                {tr("เจ้าของมีสิทธิ์ทั้งหมดเสมอ", "The owner always has full access.")}</p>
+                : <ul aria-label={tr(`ช่องทางที่ ${person.username} เข้าได้`, `Channels ${person.username} can access`)} className="m-0 flex list-none flex-wrap gap-1.5 p-0!">
+                  {(pending ? pending.invitations.map(row => [String(row.channelId), row.role] as const) : access).map(([id, role]) =>
+                    <li key={id} className="rounded-md border border-hairline px-2 py-0.5">{channelName(Number(id))} · <span className="text-fg-2">{labels[role]}</span></li>)}
+                </ul>}
             </div>
-            <p className="text-sm text-fg-2">{explanation[role]}</p>
-          </>}
-        </fieldset>
-        <Button type="submit" data-viewer-action-bypass="true" disabled={busy || ((editor === "grant" || editor === "invite") && !selectedChannel)
-          || (editor === "migrate" && (!migration || migration.blockers.length > 0))}>
-          {busy ? tr("กำลังบันทึก…", "Saving…") : editor === "invite" ? tr("สร้างลิงก์เชิญ", "Create invitation link") : editor === "migrate" ? tr("ย้ายช่องทาง", "Move channel") : tr("บันทึก", "Save")}
-        </Button>
+            {editable(person) && <Button variant="outline" size="sm" className="h-9 sm:h-7" disabled={busy} onClick={() => open({ kind: "edit", username: person.username })}>
+              {tr("แก้ไขสิทธิ์", "Edit access")}
+            </Button>}
+            {pending && owner && <Button variant="ghost" size="sm" className="h-9 text-danger sm:h-7" disabled={busy} onClick={() => void cancelInvitation(person)}>
+              {tr("ยกเลิกคำเชิญ", "Cancel invitation")}
+            </Button>}
+          </li>;
+        })}</ul>}
+        {overview && channels.length > 0 && managed.length > 0 && people.filter(person => !person.owner).length === 0 && <p className="m-0 border-t border-hairline px-4 py-3 text-sm text-fg-2">
+          {tr("ยังไม่มีใครในทีม กด \"เพิ่มคนเข้าทีม\" เพื่อให้คนอื่นช่วยตอบแชต", "No one else is on the team yet. Use \"Add a person\" to bring in help.")}
+        </p>}
+      </section>}
+      {sheet && <form aria-labelledby="sheet-heading" className="space-y-4 rounded-xl border border-hairline bg-surface p-4" onSubmit={save}>
+        <div className="flex items-start justify-between gap-2">
+          <h2 id="sheet-heading" ref={heading} tabIndex={-1} className="m-0 break-words text-base font-semibold outline-none">{sheetTitle}</h2>
+          <Button type="button" size="icon" variant="ghost" aria-label={tr("ปิด", "Close")} disabled={busy} onClick={() => setSheet(undefined)}><X aria-hidden /></Button>
+        </div>
+        {inviteLink ? <div className="space-y-3 text-sm">
+          <p role="status" className="m-0">{tr(`สร้างลิงก์เชิญ ${username.trim()} แล้ว ส่งลิงก์นี้ให้เขาเอง เขาจะตั้งรหัสผ่านและเข้าช่องทางที่เลือกได้ทันที`,
+            `Invitation link for ${username.trim()} is ready. Send it to them; they set a password and get the selected channels right away.`)}</p>
+          <label className="block">{tr("ลิงก์เชิญ · ใช้ได้ครั้งเดียวภายใน 24 ชั่วโมง", "Invitation link · works once within 24 hours")}
+            <input className={field} value={inviteLink} readOnly onFocus={event => event.target.select()} />
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" onClick={async () => {
+              try { await navigator.clipboard.writeText(inviteLink); setCopied(true); } catch { setSheetError(tr("เลือกและคัดลอกลิงก์จากช่องด้านบน", "Select and copy the link above.")); }
+            }}>{copied ? tr("คัดลอกแล้ว", "Copied") : tr("คัดลอกลิงก์", "Copy link")}</Button>
+            <Button type="button" variant="outline" onClick={() => setSheet(undefined)}>{tr("เสร็จแล้ว", "Done")}</Button>
+          </div>
+          {sheetError && <p role="alert" className="m-0 text-danger">{sheetError}</p>}
+        </div> : <>
+          <fieldset disabled={busy} className="m-0 min-w-0 space-y-4 border-0 p-0">
+            {sheet.kind === "workspace" && <>
+              <label className="block text-sm">{tr("ชื่อ Workspace", "Workspace name")}
+                <input className={field} value={workspaceName} onChange={event => setWorkspaceName(event.target.value)} maxLength={120} required />
+              </label>
+              <label className="block text-sm">{tr("ชื่อผู้ใช้ของเจ้าของ", "Owner's username")}
+                <input className={field} value={ownerName} onChange={event => setOwnerName(event.target.value)} maxLength={255} required />
+                <span className="mt-1 block text-fg-2">{tr("ต้องเป็นบัญชี Servio ที่มีอยู่แล้ว", "Must be an existing Servio account.")}</span>
+              </label>
+            </>}
+            {sheet.kind === "add" && <label className="block text-sm">{tr("ชื่อผู้ใช้ Servio ของเขา", "Their Servio username")}
+              <input className={field} value={username} autoComplete="off" spellCheck={false} maxLength={255} required
+                aria-describedby="lookup-result" onChange={event => { setUsername(event.target.value); setLookup(event.target.value.trim() ? "checking" : undefined); }} />
+              <span id="lookup-result" role="status" className={`mt-1 block ${lookup === "existing" || invite ? "text-fg" : lookup === "checking" ? "text-fg-2" : "text-danger"}`}>
+                {existingPerson ? <>{tr(`${existingPerson.username} อยู่ในทีมแล้ว`, `${existingPerson.username} is already on the team.`)}{" "}
+                  {editable(existingPerson) && <button type="button" className="font-medium text-brand underline underline-offset-2" onClick={() => open({ kind: "edit", username: existingPerson.username })}>
+                    {tr("แก้ไขสิทธิ์แทน", "Edit their access instead")}</button>}</>
+                  : lookup ? lookupText[lookup] : <span className="text-fg-2">{tr("ถ้ายังไม่มีบัญชี ระบบจะสร้างลิงก์เชิญให้", "If they don't have an account yet, you'll get an invitation link.")}</span>}
+              </span>
+            </label>}
+            {sheet.kind !== "workspace" && <fieldset className="m-0 min-w-0 border-0 p-0">
+              <legend className="mb-2 text-sm font-medium">{tr("ให้เข้าช่องทางไหนบ้าง", "Which channels can they use?")}</legend>
+              <ul className="m-0 list-none space-y-2 p-0!">{managed.map(channel => {
+                const role = selection[channel.id];
+                const locked = channel.role === "manager" && editingPerson?.access[channel.id] === "manager";
+                return <li key={channel.id} className="rounded-lg border border-hairline p-3 text-sm">
+                  <label className="flex min-h-6 items-center gap-2 font-medium">
+                    <input type="checkbox" className="size-4 accent-[var(--color-brand)]" checked={role !== undefined} disabled={locked}
+                      onChange={event => toggle(channel.id, event.target.checked)} />
+                    <span className="min-w-0 break-words">{channel.name}{channel.webChat && <span className="font-normal text-fg-2"> · Web Chat</span>}</span>
+                  </label>
+                  {locked && <p className="m-0 mt-1 text-fg-2">{tr("เป็นผู้ดูแลช่องทางนี้ เฉพาะเจ้าของ Workspace ที่แก้ได้", "Manages this channel. Only the workspace owner can change that.")}</p>}
+                  {role !== undefined && !locked && <div className="mt-2 ps-6">
+                    <label className="block text-fg-2">{tr("บทบาท", "Role")}
+                      <select className={field} value={role} onChange={event => {
+                        const value = event.target.value;
+                        if (isRole(value)) setSelection(current => ({ ...current, [channel.id]: value }));
+                      }}>
+                        {roles.filter(value => value !== "manager" || channel.role === "owner").map(value => <option key={value} value={value}>{labels[value]}</option>)}
+                      </select>
+                    </label>
+                    <p className="m-0 mt-1 text-fg-2">{explanation[role]}</p>
+                  </div>}
+                </li>;
+              })}</ul>
+              {sheet.kind === "edit" && chosen === 0 && <p className="m-0 mt-2 text-sm text-danger">{tr("ไม่ได้เลือกช่องทางใดเลย บันทึกแล้วคนนี้จะออกจากทีม", "No channels selected. Saving removes this person from the team.")}</p>}
+            </fieldset>}
+          </fieldset>
+          {sheetError && <p role="alert" className="m-0 text-sm text-danger">{sheetError}</p>}
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" data-viewer-action-bypass="true" disabled={busy || (sheet.kind !== "workspace" && !ready)}>{submitLabel}</Button>
+            <Button type="button" variant="outline" disabled={busy} onClick={() => setSheet(undefined)}>{tr("ยกเลิก", "Cancel")}</Button>
+          </div>
+        </>}
       </form>}
     </div>}
-    {!workspace && editor === "workspace" && <form aria-label={editorTitle} className="max-w-md space-y-4 rounded-xl border border-hairline bg-surface p-4" onSubmit={save}>
-      <h2 className="font-semibold">{editorTitle}</h2>
-      <label className="block text-sm">{tr("ชื่อ Workspace", "Workspace name")}<input className={field} value={name} onChange={event => setName(event.target.value)} maxLength={120} required /></label>
-      <label className="block text-sm">{tr("ชื่อบัญชีเจ้าของ Workspace", "Workspace owner username")}<input className={field} value={username} onChange={event => setUsername(event.target.value)} maxLength={255} required /></label>
-      <div className="flex gap-2">
-        <Button type="submit" data-viewer-action-bypass="true" disabled={busy}>{tr("บันทึก", "Save")}</Button>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => setEditor(undefined)}>{tr("ยกเลิก", "Cancel")}</Button>
-      </div>
-    </form>}
   </div>;
-}
-
-function MigrationPreview({ plan, failed, tr }: {
-  plan: ReturnType<typeof parseMigration> | undefined;
-  failed: boolean;
-  tr: (thai: string, english: string) => string;
-}) {
-  if (failed) return <p role="alert" className="text-sm text-danger">{tr("ตรวจผลกระทบไม่สำเร็จ", "Could not preview the move.")}</p>;
-  if (!plan) return <p role="status" className="text-sm text-fg-2">{tr("กำลังตรวจผลกระทบ…", "Checking the move…")}</p>;
-  const reasons: Record<string, string> = {
-    team_ownership: tr("ตรวจว่าเจ้าของ Workspace เป็นเจ้าของทีมที่เชื่อมและเป็นผู้ตั้งค่าทีมใน LINE", "Verify that the Workspace owner owns the linked team and configured the LINE binding."),
-    unassigned_access: tr("ให้สิทธิ์แก่เจ้าหน้าที่ที่รับช่วงบทสนทนาอยู่ก่อนย้าย", "Grant channel access to assigned operators before moving."),
-    workflow_ownership: tr("มี Workflow ที่มีเจ้าของหรือ Workspace อื่น", "A workflow belongs to another owner or Workspace."),
-    workflow_source: tr("มี Workflow หรือผลรันที่อ้างถึงแหล่งข้อมูลอื่น", "A workflow or historical run uses another source."),
-    workflow_destination: tr("มี Action ที่ตั้งค่าปลายทางไว้ ให้ตรวจและถอดปลายทางก่อนย้าย", "A report destination is configured. Review and remove it before moving."),
-    workflow_running: tr("มีรอบรันหรือการส่งรายงานค้างอยู่", "A workflow run or report delivery is still pending."),
-  };
-  return <section aria-label={tr("ผลกระทบก่อนย้าย", "Migration preview")} className="space-y-2 rounded-lg border border-hairline p-3 text-sm">
-    <p>{tr(`${plan.messages} ข้อความ · ${plan.runs} ผลรันเดิม`, `${plan.messages} messages · ${plan.runs} historical runs`)}</p>
-    {plan.team && <p className="break-words">Team Agent · {plan.team}</p>}
-    {plan.workflows.length > 0 && <details>
-      <summary className="cursor-pointer">{plan.workflows.length} Workflow</summary>
-      <ul className="mt-1 list-disc space-y-1 ps-5">
-        {plan.workflows.map(flow => <li key={flow.id} className="break-words">{flow.name} · {tr(`${flow.runs} รอบ`, `${flow.runs} runs`)}
-          {flow.pauseSchedule && <span> · {tr("พักตารางเวลา", "Schedule will pause")}</span>}</li>)}
-      </ul>
-    </details>}
-    <p className="break-words">{tr("สมาชิกที่จะได้รับสิทธิ์เจ้าหน้าที่", "Members retaining operator access")} · {plan.members.join(", ") || tr("ไม่มี", "None")}</p>
-    {plan.blockers.length > 0 && <ul role="alert" className="list-disc ps-5 text-danger">
-      {plan.blockers.map(reason => <li key={reason}>{reasons[reason] ?? tr("ตรวจการตั้งค่าช่องทางก่อนย้าย", "Review the channel configuration before moving.")}</li>)}
-    </ul>}
-  </section>;
 }

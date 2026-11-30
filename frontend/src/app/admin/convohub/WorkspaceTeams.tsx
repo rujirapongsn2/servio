@@ -31,7 +31,7 @@ function parseTeamList(value: unknown) {
   return { items, channels, canCreateShared: value.can_create_shared };
 }
 
-export function WorkspaceTeams({ workspaceId }: { workspaceId: number }) {
+export function WorkspaceTeams({ workspaceId, onChange }: { workspaceId: number; onChange?: () => void }) {
   const { locale } = useAdminLocale();
   const thai = locale === "th";
   const tr = (th: string, en: string) => thai ? th : en;
@@ -45,7 +45,7 @@ export function WorkspaceTeams({ workspaceId }: { workspaceId: number }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
-  const channelLabel = (id: number | null) => id === null ? tr("ใช้ได้ทั้ง Workspace", "Workspace-wide")
+  const channelLabel = (id: number | null) => id === null ? tr("ใช้ได้ทุกช่องทางใน Workspace", "Any channel in the workspace")
     : list?.channels.find(channel => channel.id === id)?.name ?? tr("ช่องทางเดิม", "Unavailable channel");
 
   useEffect(() => {
@@ -53,7 +53,7 @@ export function WorkspaceTeams({ workspaceId }: { workspaceId: number }) {
     workflowRequest(path, { signal: controller.signal }).then(parseTeamList).then(result => {
       if (!controller.signal.aborted) setList(result);
     }).catch(() => {
-      if (!controller.signal.aborted) setError(thai ? "โหลดทีมผู้ช่วย AI ไม่สำเร็จ" : "Could not load Team Agents.");
+      if (!controller.signal.aborted) setError(thai ? "โหลดทีม AI ไม่สำเร็จ" : "Could not load AI teams.");
     });
     return () => controller.abort();
   }, [path, refresh, thai]);
@@ -77,6 +77,7 @@ export function WorkspaceTeams({ workspaceId }: { workspaceId: number }) {
       setDraft(undefined);
       setRefresh(count => count + 1);
       setStatus(init.method === "DELETE" ? tr("เก็บทีมแล้ว", "Team archived.") : tr("บันทึกทีมแล้ว", "Team saved."));
+      onChange?.();
     } catch (failure) {
       const conflict = failure instanceof Error && failure.message === "Team changed. Reload and try again.";
       setError(conflict ? tr("ทีมถูกแก้ไขแล้ว โปรดโหลดรายการใหม่", "The team changed. Reload the list.")
@@ -101,9 +102,9 @@ export function WorkspaceTeams({ workspaceId }: { workspaceId: number }) {
     }
   }
 
-  return <section className="min-w-0 space-y-3 p-4">
+  return <section className="min-w-0 space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="flex items-center gap-2 font-semibold"><Bot size={18} aria-hidden />{tr("ทีมผู้ช่วย AI", "Team Agents")}</h2>
+      <h4 className="m-0 flex items-center gap-2 text-sm font-semibold"><Bot size={16} aria-hidden />{tr("ทีม AI ของ Workspace", "Workspace AI teams")}</h4>
       {list && <Button type="button" size="sm" data-viewer-action-bypass="true" disabled={busy} onClick={() => open()}>
         <Plus aria-hidden />{tr("สร้างทีม", "Create team")}
       </Button>}
@@ -115,7 +116,7 @@ export function WorkspaceTeams({ workspaceId }: { workspaceId: number }) {
       }}>{tr("โหลดรายการใหม่", "Reload list")}</Button>
     </div>}
     {!list && !error && <p role="status" className="text-sm text-fg-2">{tr("กำลังโหลดทีม…", "Loading teams…")}</p>}
-    {list?.items.length === 0 && <p className="text-sm text-fg-2">{tr("ยังไม่มีทีมผู้ช่วย AI", "No Team Agents yet.")}</p>}
+    {list?.items.length === 0 && <p className="text-sm text-fg-2">{tr("ยังไม่มีทีม AI สร้างทีมแล้วเลือกใช้ในช่องด้านบน", "No AI teams yet. Create one, then pick it above.")}</p>}
     {list && <div className="divide-y divide-hairline">
       {list.items.map(team => <div key={team.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
         <div className="min-w-0 break-words"><p className="m-0 text-sm font-medium">{team.name}</p>
@@ -131,14 +132,14 @@ export function WorkspaceTeams({ workspaceId }: { workspaceId: number }) {
       </div>)}
     </div>}
     {list && draft && <form className="space-y-3 border-t border-hairline pt-4" onSubmit={save}>
-      <h3 className="text-sm font-semibold">{draft.kind === "new" ? tr("สร้างทีม", "Create team") : tr("แก้ไขทีม", "Edit team")}</h3>
+      <h5 className="m-0 text-sm font-semibold">{draft.kind === "new" ? tr("สร้างทีม", "Create team") : tr("แก้ไขทีม", "Edit team")}</h5>
       <fieldset className="space-y-3" disabled={busy}>
         <label className="block text-sm">{tr("ชื่อทีม", "Team name")}
           <input className={field} required maxLength={100} value={name} onChange={event => setName(event.target.value)} />
         </label>
-        {draft.kind === "new" && <label className="block text-sm">{tr("ขอบเขตทีม", "Team scope")}
+        {draft.kind === "new" && <label className="block text-sm">{tr("ช่องทางที่เลือกใช้ทีมนี้ได้", "Channels that can use this team")}
           <select className={field} required={!list.canCreateShared} value={channelId} onChange={event => setChannelId(event.target.value)}>
-            {list.canCreateShared && <option value="">{tr("ใช้ได้ทั้ง Workspace", "Workspace-wide")}</option>}
+            {list.canCreateShared && <option value="">{tr("ทุกช่องทางใน Workspace", "Every channel in the workspace")}</option>}
             {list.channels.map(channel => <option value={channel.id} key={channel.id}>{channel.name}</option>)}
           </select>
         </label>}

@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { getApiBaseUrl } from "@/lib/api";
@@ -8,6 +7,7 @@ import { useAdminLocale } from "@/lib/admin-locale";
 import { isRow } from "@/lib/convohub-inbox";
 import { LineAgentSettings } from "./LineAgentSettings";
 import { SettingsSection } from "./SettingsSection";
+import { WorkspaceTeams } from "./WorkspaceTeams";
 import { workflowRequest } from "@/lib/team-workflow";
 
 function parseSettings(value: unknown) {
@@ -32,6 +32,7 @@ export function RegistryLineSettings({ channelId, onSaved, workspaceId }: { chan
   const [secret, setSecret] = useState("");
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
+  const [teamsVersion, setTeamsVersion] = useState(0);
   const [message, setMessage] = useState<{ text: string; error: boolean; area: "load" | "connection" | "webhook" } | null>(null);
   const feedback = (area: NonNullable<typeof message>["area"]) => message?.area === area
     ? <p role={message.error ? "alert" : "status"} className={message.error ? "text-sm text-danger" : "text-sm text-fg-2"}>{message.text}</p>
@@ -165,10 +166,11 @@ export function RegistryLineSettings({ channelId, onSaved, workspaceId }: { chan
           "If LINE sends a duplicate canned reply, turn off Auto-response messages under Response settings in LINE Official Account Manager.")}</p>
       </SettingsSection>
       <SettingsSection step={4} title={tr("การตอบด้วย AI", "AI replies")} status={tr("ไม่บังคับ", "Optional")}>
-        <LineAgentSettings key={settings.botId ?? "draft"} channelId={channelId} workspaceManaged={workspaceManaged} />
-        {workspaceManaged && <Link className="text-sm text-brand underline" href={`/admin/people-access?workspace=${workspaceId}&tab=teams`}>
-          {tr("จัดการทีมผู้ช่วย AI ใน Workspace", "Manage Workspace Team Agents")}
-        </Link>}
+        <LineAgentSettings key={`${settings.botId ?? "draft"}/${teamsVersion}`} channelId={channelId} workspaceManaged={workspaceManaged} />
+        {workspaceId !== null && <details className="rounded-lg border border-hairline px-3 py-2">
+          <summary className="cursor-pointer text-sm font-medium text-brand">{tr("สร้างหรือแก้ไขทีม AI", "Create or edit AI teams")}</summary>
+          <div className="pt-3"><WorkspaceTeams workspaceId={workspaceId} onChange={() => setTeamsVersion(count => count + 1)} /></div>
+        </details>}
       </SettingsSection>
     </>}
     {settings?.enabled && message?.area === "connection" && !message.error && <p role="status" className="sr-only">{message.text}</p>}

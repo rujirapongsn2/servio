@@ -9,6 +9,7 @@ import { workflowRequest } from "@/lib/team-workflow";
 import { isRow } from "@/lib/convohub-inbox";
 import { RegistryLineSettings } from "./RegistryLineSettings";
 import { SettingsSection } from "./SettingsSection";
+import { useOwnedWorkspaces, WorkspaceMove } from "./WorkspaceMove";
 
 const path = "/convohub/registry";
 const input = "mt-1 block w-full rounded-lg border border-control bg-surface px-3 py-2 text-sm text-fg";
@@ -95,8 +96,10 @@ export function ChannelRegistry({ onOpen }: { onOpen: (channel: Channel) => void
         setRows(data);
         setFailure(false);
       }
+      return data;
     } catch {
       if (!signal?.aborted) setFailure(true);
+      return null;
     }
   }, []);
   useEffect(() => {
@@ -115,7 +118,11 @@ export function ChannelRegistry({ onOpen }: { onOpen: (channel: Channel) => void
       <Button className="[[data-workspace-only=1]_&]:hidden" disabled={editor !== null || rows === null} onClick={() => setEditor({ kind: "create" })}><Plus />{tr("สร้างช่องทาง", "Create channel")}</Button>
     </div>
     {editor && <ChannelEditor key={editor.kind === "create" ? "new" : editor.channel.id} editor={editor}
-      onClose={() => setEditor(null)} onSaved={created => { setEditor(created ? { kind: "edit", channel: created } : null); void load(); }}
+      onClose={() => setEditor(null)} onSaved={created => {
+        if (typeof created !== "number") { setEditor(created ? { kind: "edit", channel: created } : null); void load(); return; }
+        setEditor(null);
+        void load().then(data => { const found = data?.find(row => row.id === created); if (found) setEditor({ kind: "edit", channel: found }); });
+      }}
       onSettingsSaved={() => void load()}
       onDeleted={id => { setRows(current => current?.filter(channel => channel.id !== id) ?? null); setEditor(null); }} />}
     {failure ? <div role="alert" className="space-y-2 text-sm text-danger"><p>{tr("โหลดช่องทางไม่สำเร็จ", "Could not load channels.")}</p>
@@ -148,7 +155,7 @@ export function ChannelRegistry({ onOpen }: { onOpen: (channel: Channel) => void
 const sorted = (rows: Channel[]) => [...rows].sort((a, b) => healthOrder.indexOf(healthOf(a)) - healthOrder.indexOf(healthOf(b)));
 
 function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }: {
-  editor: Editor; onClose: () => void; onSaved: (created?: Channel) => void; onSettingsSaved: () => void; onDeleted: (id: number) => void;
+  editor: Editor; onClose: () => void; onSaved: (created?: Channel | number) => void; onSettingsSaved: () => void; onDeleted: (id: number) => void;
 }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
@@ -164,6 +171,9 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
   const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const owned = useOwnedWorkspaces(editor.kind === "create");
+  const [workspaceId, setWorkspaceId] = useState<number>();
+  const targetWorkspace = type === "line" ? owned?.find(item => item.id === workspaceId) ?? owned?.[0] : undefined;
   const memberPath = channel && channel.workspaceId === null ? `${path}/${channel.id}/members` : null;
   const loadMembers = useCallback(async (signal?: AbortSignal) => {
     if (!memberPath) return;
@@ -187,6 +197,11 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
     setBusy(true);
     setError("");
     try {
+      if (!channel && targetWorkspace) {
+        const saved = await workflowRequest(`/workspaces/${targetWorkspace.id}/channels`, { method: "POST", body: JSON.stringify({ name }) });
+        onSaved(isRow(saved) && typeof saved.id === "number" ? saved.id : undefined);
+        return;
+      }
       const data = channel ? { name } : type === "team_agent" ? { type, name, source_id: Number(sourceId) }
         : { type, name };
       const saved: unknown = await workflowRequest(channel ? `${path}/${channel.id}` : path, { method: channel ? "PATCH" : "POST", body: JSON.stringify(data) });
@@ -240,6 +255,11 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
           <option value="facebook" disabled>{tr("Facebook Messenger (เร็วๆ นี้)", "Facebook Messenger (coming soon)")}</option>
         </select></label>}
         <label className="text-sm">{tr("ชื่อช่องทาง", "Channel name")}<input className={input} required value={name} maxLength={255} onChange={e => setName(e.target.value)} /></label>
+        {!channel && type === "line" && owned && owned.length > 1 && <label className="text-sm sm:col-span-2">Workspace
+          <select className={input} value={targetWorkspace?.id} onChange={event => setWorkspaceId(Number(event.target.value))}>
+            {owned.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        </label>}
         {!channel && type === "team_agent" && <label className="text-sm sm:col-span-2">{tr("Web Chat หรือ Bubble ที่จะเชื่อม", "Web Chat or Bubble to link")}
           <select className={input} required value={sourceId} onChange={event => setSourceId(event.target.value)}>
             <option value="">{sources === null ? tr("กำลังโหลด…", "Loading…") : sources.length ? tr("เลือกช่องทาง", "Select source") : tr("ไม่มีช่องทางที่มีสิทธิ์", "No accessible sources")}</option>
@@ -247,7 +267,8 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
           </select>
         </label>}
       </fieldset>
-      {!channel && type === "line" && <p className="text-xs text-fg-2">{tr("ขั้นต่อไปคือเชื่อมบัญชี LINE OA ด้วย Channel Secret และ Access Token", "Next you connect the LINE OA with its Channel Secret and Access Token.")}</p>}
+      {!channel && type === "line" && <p className="text-xs text-fg-2">{targetWorkspace && owned?.length === 1 ? tr(`สร้างใน Workspace ${targetWorkspace.name} `, `Created in the ${targetWorkspace.name} workspace. `) : ""}
+        {tr("ขั้นต่อไปคือเชื่อมบัญชี LINE OA ด้วย Channel Secret และ Access Token", "Next you connect the LINE OA with its Channel Secret and Access Token.")}</p>}
       <div className="flex gap-2"><Button type="submit" data-viewer-action-bypass={channel?.workspaceId != null} disabled={busy || !name.trim()}>{!channel && type === "line" ? tr("บันทึกและเชื่อมบัญชี", "Save and connect") : tr("บันทึก", "Save")}</Button>
         {!channel && <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{tr("ปิด", "Close")}</Button>}</div>
     </form>
@@ -261,7 +282,7 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
     {channel ? <SettingsSection title={tr("ข้อมูลช่องทาง", "Channel details")}>{channelForm}</SettingsSection> : channelForm}
     {error && <p role="alert" className="text-sm text-danger">{error}</p>}
     {channel?.workspaceId != null && <Link className="text-sm text-brand underline" href={`/admin/people-access?workspace=${channel.workspaceId}`}>
-      {tr("จัดการสิทธิ์ในผู้ใช้และสิทธิ์", "Manage in People & Access")}
+      {tr("จัดการคนที่เข้าช่องทางนี้ได้ ในหน้าทีมงานและสิทธิ์", "Manage who can use this channel in Team & Access")}
     </Link>}
     {channel?.workspaceId === null && <SettingsSection title={tr("ผู้เข้าถึงช่องทาง", "Channel access")}>
       <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); void changeMember(true, member); }}>
@@ -272,6 +293,7 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
         <span>{username}</span><Button variant="ghost" size="sm" disabled={busy} onClick={() => void changeMember(false, username)}>{tr("ถอนสิทธิ์", "Revoke")}</Button>
       </li>)}</ul>
     </SettingsSection>}
+    {channel?.type === "line" && channel.workspaceId === null && channel.canDelete && <WorkspaceMove channelId={channel.id} onMoved={() => onSaved(channel.id)} />}
     {channel?.canDelete && <div className="border-t border-hairline pt-3">
       <Button variant="outline" size="sm" className="text-danger" data-admin-write="true" data-viewer-action-bypass={channel.workspaceId !== null} disabled={busy} onClick={() => void removeChannel()}>
         <Trash2 aria-hidden />{tr("ลบช่องทาง", "Delete channel")}

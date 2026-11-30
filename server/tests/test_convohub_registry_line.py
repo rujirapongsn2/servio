@@ -628,9 +628,12 @@ def test_invite_creates_scoped_account_and_is_single_use(fixture, monkeypatch):
     workspace_id = api.post(workspaces, json={"name": "Invite shop", "owner": "owner"}).json()["id"]
     scope = f"{workspaces}/{workspace_id}"
     channel_id = api.post(scope + "/channels", json={"name": "Invite LINE"}).json()["id"]
-    invitations = f"{scope}/channels/{channel_id}/invitations"
-    invite = {"username": "new-viewer", "role": "viewer"}
-    assert api.post(invitations, json={"username": "operator", "role": "operator"}).status_code == 409
+    second_id = api.post(scope + "/channels", json={"name": "Second LINE"}).json()["id"]
+    invitations = f"{scope}/invitations"
+    invite = {"username": "new-viewer", "grants": [{"channel_id": channel_id, "role": "viewer"}]}
+    assert api.post(invitations, json={"username": "operator", "grants": [{"channel_id": channel_id, "role": "operator"}]}).status_code == 409
+    assert api.post(invitations, json={"username": "new-viewer", "grants": [
+        {"channel_id": channel_id, "role": "viewer"}, {"channel_id": channel_id, "role": "operator"}]}).status_code == 422
     actor[0] = "operator"
     assert api.post(invitations, json=invite).status_code == 404
     actor[0] = "owner"
@@ -638,8 +641,8 @@ def test_invite_creates_scoped_account_and_is_single_use(fixture, monkeypatch):
     assert cancelled.status_code == 201, cancelled.text
     assert cancelled.headers["Cache-Control"] == "no-store"
     pending, = api.get(scope + "/access").json()["invitations"]
-    assert "token" not in pending
-    assert api.delete(invitations + f"/{pending['id']}").status_code == 204
+    assert "token" not in pending and pending["expires_at"].endswith("+00:00")
+    assert api.delete(f"{scope}/channels/{channel_id}/invitations/{pending['id']}").status_code == 204
     password = "test password uses words"
     assert api.post(accept, json={"token": cancelled.json()["token"], "password": password}).status_code == 404
     expired = api.post(invitations, json=invite).json()["token"]
@@ -647,10 +650,16 @@ def test_invite_creates_scoped_account_and_is_single_use(fixture, monkeypatch):
         row = db.query(registry.WorkspaceInvite).filter_by(closed_at=None).one()
         row.expires_at = workspace_access.utc_now()
     assert api.post(accept, json={"token": expired, "password": password}).status_code == 404
-    token = api.post(invitations, json=invite).json()["token"]
+    both = {**invite, "grants": [*invite["grants"], {"channel_id": second_id, "role": "operator"}]}
+    token = api.post(invitations, json=both).json()["token"]
+    assert len(api.get(scope + "/access").json()["invitations"]) == 2
     assert api.post(accept, json={"token": token, "password": password}).status_code == 201
     assert api.post(accept, json={"token": token, "password": password}).status_code == 404
-    assert api.get(scope + "/access").json()["invitations"] == []
+    overview = api.get(scope + "/access").json()
+    assert overview["invitations"] == []
+    assert {(row["channel_id"], row["role"]) for row in overview["people"] if row["username"] == "new-viewer"} == {
+        (channel_id, "viewer"), (second_id, "operator")}
+    assert api.delete(f"{scope}/channels/{second_id}/access", params={"username": "new-viewer"}).status_code == 204
 
     actor[0] = invite["username"]
     login = api.post("/api/admin/auth/login", json={"username": actor[0], "password": password})
@@ -668,6 +677,33 @@ def test_invite_creates_scoped_account_and_is_single_use(fixture, monkeypatch):
     actor[0] = invite["username"]
     assert api.get(REGISTRY, headers=headers).json() == []
     assert api.get("/api/admin/team-agents", headers=headers).status_code == 403
+
+
+def test_lookup_tells_owner_whether_to_grant_or_invite(fixture, monkeypatch):
+    api, actor, _, get_db = fixture
+    workspaces = "/api/admin/workspaces"
+    with get_db() as db:
+        db.get(Admin, 1).is_super_admin = True
+    workspace_id = api.post(workspaces, json={"name": "Lookup shop", "owner": "owner"}).json()["id"]
+    other_id = api.post(workspaces, json={"name": "Elsewhere", "owner": "other"}).json()["id"]
+    scope = f"{workspaces}/{workspace_id}"
+    channel_id = api.post(scope + "/channels", json={"name": "Lookup LINE"}).json()["id"]
+    lookup = scope + "/people/lookup"
+    status = lambda name: api.get(lookup, params={"username": name}).json()["status"]
+    assert status("operator") == "existing"
+    assert status("owner") == "owner"
+    assert status("brand-new.person") == "new"
+    assert status("no spaces allowed") == "invalid"
+    with get_db() as db:
+        target = db.query(Admin).filter_by(username="other").one()
+        db.add(registry.WorkspaceAccount(user_id=target.id, workspace_id=other_id))
+    assert status("other") == "unavailable"
+    actor[0] = "operator"
+    assert api.get(lookup, params={"username": "other"}).status_code == 404
+    actor[0] = "owner"
+    assert api.put(scope + f"/channels/{channel_id}/access", json={"username": "operator", "role": "manager"}).status_code == 200
+    actor[0] = "operator"
+    assert status("brand-new.person") == "new"
 
 
 def test_migrate_legacy_line_preserves_team_workflows_history_and_grants(fixture, monkeypatch):
