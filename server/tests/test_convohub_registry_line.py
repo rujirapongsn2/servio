@@ -665,6 +665,12 @@ def test_invite_creates_scoped_account_and_is_single_use(fixture, monkeypatch):
     assert api.post(accept, json={"token": token, "password": password}).status_code == 404
     overview = api.get(scope + "/access").json()
     assert overview["invitations"] == []
+    candidates = {row["username"]: row["workspaces"] for row in api.get(workspaces + "/owner-candidates").json()["items"]}
+    assert candidates["owner"] == 1 and candidates["operator"] == 0
+    assert "new-viewer" not in candidates and "split-viewer" not in candidates
+    actor[0] = "operator"
+    assert api.get(workspaces + "/owner-candidates").status_code == 403
+    actor[0] = "owner"
     assert {(row["channel_id"], row["role"]) for row in overview["people"] if row["username"] == "new-viewer"} == {
         (channel_id, "viewer"), (second_id, "operator")}
     assert api.delete(f"{scope}/channels/{second_id}/access", params={"username": "new-viewer"}).status_code == 204

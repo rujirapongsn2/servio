@@ -127,6 +127,20 @@ def provision(body: WorkspaceDraft, user: str = Depends(get_current_user)):
         return {"id": workspace.id, "visible": owner.id == actor.id}
 
 
+@router.get("/owner-candidates")
+def owner_candidates(user: str = Depends(get_current_user)):
+    with get_db() as db:
+        actor = principal(db, user)
+        if not actor.is_super_admin or workspace_only_request.get():
+            raise HTTPException(403, "Platform admin required")
+        owned = select(func.count(Workspace.id)).where(Workspace.owner_id == Admin.id).scalar_subquery()
+        # An invited account is bound to its own workspace, so provisioning would reject it as an owner.
+        rows = db.execute(select(Admin.username, owned).where(
+            Admin.id.not_in(select(WorkspaceAccount.user_id)),
+        ).order_by(Admin.username).limit(1000)).all()
+        return {"items": [{"username": username, "workspaces": count} for username, count in rows]}
+
+
 @router.get("/{workspace_id}/access")
 def access_overview(workspace_id: int, user: str = Depends(get_current_user)):
     with get_db() as db:

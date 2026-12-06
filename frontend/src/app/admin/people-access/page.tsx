@@ -57,6 +57,7 @@ export default function PeopleAccessPage() {
   const [username, setUsername] = useState("");
   const [ownerName, setOwnerName] = useState("");
   const [workspaceName, setWorkspaceName] = useState("");
+  const [candidates, setCandidates] = useState<{ username: string; workspaces: number }[] | "failed" | null>(null);
   const [lookup, setLookup] = useState<Lookup>();
   const [lookupRun, setLookupRun] = useState(0);
   const [selection, setSelection] = useState<Access>({});
@@ -144,6 +145,25 @@ export default function PeopleAccessPage() {
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [lookupName, workspaceId, lookupRun]);
 
+  const provisioning = sheet?.kind === "workspace";
+  useEffect(() => {
+    if (!provisioning) return;
+    const controller = new AbortController();
+    setCandidates(null);
+    workflowRequest(`${endpoint}/owner-candidates`, { signal: controller.signal }).then(value => {
+      if (!isRow(value) || !Array.isArray(value.items)) throw new Error();
+      const rows = value.items.map((row: unknown) => {
+        if (!isRow(row) || typeof row.username !== "string" || typeof row.workspaces !== "number") throw new Error();
+        return { username: row.username, workspaces: row.workspaces };
+      });
+      if (!controller.signal.aborted) setCandidates(rows);
+    }).catch(() => { if (!controller.signal.aborted) setCandidates("failed"); });
+    return () => controller.abort();
+  }, [provisioning]);
+  const ownerMatch = Array.isArray(candidates) ? candidates.find(row => row.username === ownerName.trim()) : undefined;
+  // With the list loaded, only a listed account can own; if it failed to load, the server still checks the name.
+  const ownerReady = candidates === "failed" || ownerMatch !== undefined;
+
   useEffect(() => { if (sheet) heading.current?.focus(); }, [sheet]);
 
   function open(next: Sheet) {
@@ -174,7 +194,7 @@ export default function PeopleAccessPage() {
 
   function failure(message: string) {
     const errors: Record<string, string> = {
-      "Servio account required": tr("ไม่พบบัญชีนี้ ตรวจชื่อผู้ใช้อีกครั้ง", "That account no longer exists. Check the username."),
+      "Servio account required": tr("ไม่พบบัญชีชื่อนี้ ตรวจชื่อผู้ใช้อีกครั้ง", "No account has this username. Check it and try again."),
       "Servio account already exists": tr("มีคนสร้างบัญชีชื่อนี้ไปแล้ว ลองบันทึกอีกครั้งเพื่อให้สิทธิ์แทน", "Someone just created this account. Save again to grant access instead."),
       "Account is unavailable in this workspace": lookupText.unavailable,
       "Only the workspace owner can assign channel managers": tr("เฉพาะเจ้าของ Workspace ที่ตั้งหรือเปลี่ยนผู้ดูแลช่องทางได้", "Only the workspace owner can set or change channel managers."),
@@ -382,8 +402,21 @@ export default function PeopleAccessPage() {
                 <input className={field} value={workspaceName} onChange={event => setWorkspaceName(event.target.value)} maxLength={120} required />
               </label>
               <label className="block text-sm">{tr("ชื่อผู้ใช้ของเจ้าของ", "Owner's username")}
-                <input className={field} value={ownerName} onChange={event => setOwnerName(event.target.value)} maxLength={255} required />
-                <span className="mt-1 block text-fg-2">{tr("ต้องเป็นบัญชี Servio ที่มีอยู่แล้ว", "Must be an existing Servio account.")}</span>
+                <input className={field} value={ownerName} onChange={event => setOwnerName(event.target.value)} maxLength={255} required
+                  list="owner-candidates" autoComplete="off" spellCheck={false} aria-describedby="owner-result" />
+                <datalist id="owner-candidates">
+                  {Array.isArray(candidates) && candidates.map(row => <option key={row.username} value={row.username} />)}
+                </datalist>
+                <span id="owner-result" role="status" className={`mt-1 block ${ownerName.trim() && Array.isArray(candidates) && !ownerMatch ? "text-danger" : ownerMatch ? "text-fg" : "text-fg-2"}`}>
+                  {candidates === null ? tr("กำลังโหลดรายชื่อบัญชี…", "Loading accounts…")
+                    : candidates === "failed" ? tr("โหลดรายชื่อบัญชีไม่สำเร็จ พิมพ์ชื่อผู้ใช้ให้ตรงทุกตัวอักษร", "Could not load accounts. Type the exact username.")
+                    : ownerMatch ? (ownerMatch.workspaces
+                      ? tr(`${ownerMatch.username} จะเป็นเจ้าของ Workspace นี้ (เป็นเจ้าของอยู่แล้ว ${ownerMatch.workspaces} แห่ง)`, `${ownerMatch.username} will own this workspace (already owns ${ownerMatch.workspaces}).`)
+                      : tr(`${ownerMatch.username} จะเป็นเจ้าของ Workspace นี้`, `${ownerMatch.username} will own this workspace.`))
+                    : ownerName.trim() ? tr("ไม่พบบัญชีชื่อนี้ เลือกจากรายการที่ขึ้นมา", "No account has this username. Pick one from the list.")
+                    : tr("พิมพ์เพื่อค้นหา แล้วเลือกบัญชีจากรายการ เจ้าของคือคนที่ login ด้วยชื่อนี้และจัดการ Workspace ได้ทั้งหมด",
+                      "Type to search, then pick an account. The owner logs in with this username and manages the whole workspace.")}
+                </span>
               </label>
             </>}
             {sheet.kind === "add" && <label className="block text-sm">{tr("ชื่อผู้ใช้ Servio ของเขา", "Their Servio username")}
@@ -432,7 +465,7 @@ export default function PeopleAccessPage() {
           </fieldset>
           {sheetError && <p role="alert" className="m-0 text-sm text-danger">{sheetError}</p>}
           <div className="flex flex-wrap gap-2">
-            <Button type="submit" data-viewer-action-bypass="true" disabled={busy || (sheet.kind !== "workspace" && !ready)}>{submitLabel}</Button>
+            <Button type="submit" data-viewer-action-bypass="true" disabled={busy || (sheet.kind === "workspace" ? !ownerReady : !ready)}>{submitLabel}</Button>
             <Button type="button" variant="outline" disabled={busy} onClick={() => setSheet(undefined)}>{tr("ยกเลิก", "Cancel")}</Button>
           </div>
         </>}
