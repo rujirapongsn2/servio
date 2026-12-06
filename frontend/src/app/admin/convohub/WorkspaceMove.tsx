@@ -22,15 +22,17 @@ export function parseOwnedWorkspaces(value: unknown): OwnedWorkspace[] {
 // null while loading; "failed" keeps a load error apart from owning no workspace.
 export function useOwnedWorkspaces(enabled = true) {
   const [owned, setOwned] = useState<OwnedWorkspace[] | "failed" | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!enabled) return;
+    setOwned(null);
     const controller = new AbortController();
     workflowRequest("/workspaces", { signal: controller.signal }).then(parseOwnedWorkspaces)
       .then(rows => { if (!controller.signal.aborted) setOwned(rows); })
       .catch(() => { if (!controller.signal.aborted) setOwned("failed"); });
     return () => controller.abort();
-  }, [enabled]);
-  return owned;
+  }, [enabled, attempt]);
+  return [owned, () => setAttempt(count => count + 1)] as const;
 }
 
 export function parseMigration(value: unknown) {
@@ -59,7 +61,7 @@ export function WorkspaceMove({ channelId, onMoved }: { channelId: number; onMov
   const { locale } = useAdminLocale();
   const th = locale === "th";
   const tr = (thai: string, english: string) => th ? thai : english;
-  const loaded = useOwnedWorkspaces();
+  const [loaded] = useOwnedWorkspaces();
   const owned = Array.isArray(loaded) ? loaded : null;
   const [workspaceId, setWorkspaceId] = useState<number>();
   const [plan, setPlan] = useState<ReturnType<typeof parseMigration> | "unavailable" | "failed">();
@@ -79,7 +81,7 @@ export function WorkspaceMove({ channelId, onMoved }: { channelId: number; onMov
         if (controller.signal.aborted) return;
         const message = problem instanceof Error ? problem.message : "";
         // The channel moved already (for example the move reply was lost), so the parent's legacy view is stale.
-        if (message === "Channel is already in a Workspace") moved.current();
+        if (message === "Channel is already in a Workspace") { setError(""); moved.current(); }
         setPlan(["Channel not found", "Workspace not found", "Channel is already in a Workspace"].includes(message) ? "unavailable" : "failed");
       });
     return () => controller.abort();

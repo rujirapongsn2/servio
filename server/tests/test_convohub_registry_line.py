@@ -667,6 +667,8 @@ def test_invite_creates_scoped_account_and_is_single_use(fixture, monkeypatch):
     assert overview["invitations"] == []
     candidates = {row["username"]: row["workspaces"] for row in api.get(workspaces + "/owner-candidates").json()["items"]}
     assert candidates["owner"] == 1 and candidates["operator"] == 0
+    assert [row["username"] for row in api.get(workspaces + "/owner-candidates", params={"q": "OPER"}).json()["items"]] == ["operator"]
+    assert api.get(workspaces + "/owner-candidates", params={"q": "%"}).json()["items"] == []
     assert "new-viewer" not in candidates and "split-viewer" not in candidates
     actor[0] = "operator"
     assert api.get(workspaces + "/owner-candidates").status_code == 403

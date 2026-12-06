@@ -171,7 +171,7 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
   const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const loaded = useOwnedWorkspaces(editor.kind === "create");
+  const [loaded, retryWorkspaces] = useOwnedWorkspaces(editor.kind === "create");
   const owned = Array.isArray(loaded) ? loaded : null;
   // Until the owned list arrives, a LINE save can't tell a Workspace channel from a legacy one.
   const workspacesPending = !channel && type === "line" && !Array.isArray(loaded);
@@ -271,8 +271,10 @@ function ChannelEditor({ editor, onClose, onSaved, onSettingsSaved, onDeleted }:
           </select>
         </label>}
       </fieldset>
-      {workspacesPending && loaded === "failed" && <p role="alert" className="text-sm text-danger">
-        {tr("โหลดรายการ Workspace ไม่สำเร็จ ปิดฟอร์มแล้วเปิดใหม่อีกครั้ง", "Could not load your workspaces. Close the form and open it again.")}</p>}
+      {workspacesPending && loaded === "failed" && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-danger">
+        <span>{tr("โหลดรายการ Workspace ไม่สำเร็จ จึงยังบอกไม่ได้ว่าจะสร้างช่องทางนี้ใน Workspace ไหน", "Could not load your workspaces, so it's unclear which workspace this channel belongs to.")}</span>
+        <Button type="button" variant="outline" size="sm" onClick={retryWorkspaces}>{tr("ลองอีกครั้ง", "Try again")}</Button>
+      </div>}
       {workspacesPending && loaded === null && <p role="status" className="text-xs text-fg-2">{tr("กำลังโหลด Workspace…", "Loading workspaces…")}</p>}
       {!channel && type === "line" && <p className="text-xs text-fg-2">{targetWorkspace && owned?.length === 1 ? tr(`สร้างใน Workspace ${targetWorkspace.name} `, `Created in the ${targetWorkspace.name} workspace. `) : ""}
         {tr("ขั้นต่อไปคือเชื่อมบัญชี LINE OA ด้วย Channel Secret และ Access Token", "Next you connect the LINE OA with its Channel Secret and Access Token.")}</p>}

@@ -7,7 +7,7 @@ from secrets import token_urlsafe
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -128,16 +128,18 @@ def provision(body: WorkspaceDraft, user: str = Depends(get_current_user)):
 
 
 @router.get("/owner-candidates")
-def owner_candidates(user: str = Depends(get_current_user)):
+def owner_candidates(q: Annotated[str, Query(max_length=255)] = "", user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = principal(db, user)
         if not actor.is_super_admin or workspace_only_request.get():
             raise HTTPException(403, "Platform admin required")
         owned = select(func.count(Workspace.id)).where(Workspace.owner_id == Admin.id).scalar_subquery()
         # An invited account is bound to its own workspace, so provisioning would reject it as an owner.
+        term = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        # Shortest names first, so an exact match always makes the cut.
         rows = db.execute(select(Admin.username, owned).where(
-            Admin.id.not_in(select(WorkspaceAccount.user_id)),
-        ).order_by(Admin.username).limit(1000)).all()
+            Admin.id.not_in(select(WorkspaceAccount.user_id)), Admin.username.ilike(f"%{term}%", escape="\\"),
+        ).order_by(func.length(Admin.username), Admin.username).limit(20)).all()
         return {"items": [{"username": username, "workspaces": count} for username, count in rows]}
 
 
@@ -473,14 +475,18 @@ def accept_invite(body: AcceptInvite):
                     WorkspaceInvite.token_digest.in_(digests), WorkspaceInvite.closed_at.is_(None),
                     WorkspaceInvite.expires_at > utc_now(), HubChannel.deleted_at.is_(None),
                 ).order_by(WorkspaceInvite.id).execution_options(populate_existing=True))
-            invite = open_invite()
-            if not invite:
-                raise HTTPException(404, "Invitation is unavailable")
-            channel_id = invite.channel_id
-            db.get(HubChannel, channel_id, with_for_update=True, populate_existing=True)
-            invite = open_invite()
-            link = db.get(WorkspaceChannel, channel_id)
-            if not invite or invite.channel_id != channel_id or not link:
+            # A sibling can close while we wait for its channel lock; then move on to the next open row.
+            for _ in range(3):
+                invite = open_invite()
+                if not invite:
+                    raise HTTPException(404, "Invitation is unavailable")
+                channel_id = invite.channel_id
+                channel = db.get(HubChannel, channel_id, with_for_update=True, populate_existing=True)
+                db.refresh(invite)
+                link = db.get(WorkspaceChannel, channel_id)
+                if link and channel and not channel.deleted_at and invite.closed_at is None and invite.expires_at > utc_now():
+                    break
+            else:
                 raise HTTPException(404, "Invitation is unavailable")
             now = utc_now()
             account = Admin(username=invite.username, password_hash=get_password_hash(password), is_super_admin=False)

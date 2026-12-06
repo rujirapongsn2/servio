@@ -57,7 +57,7 @@ export default function PeopleAccessPage() {
   const [username, setUsername] = useState("");
   const [ownerName, setOwnerName] = useState("");
   const [workspaceName, setWorkspaceName] = useState("");
-  const [candidates, setCandidates] = useState<{ username: string; workspaces: number }[] | "failed" | null>(null);
+  const [candidates, setCandidates] = useState<{ query: string; rows: { username: string; workspaces: number }[] } | "failed" | null>(null);
   const [lookup, setLookup] = useState<Lookup>();
   const [lookupRun, setLookupRun] = useState(0);
   const [selection, setSelection] = useState<Access>({});
@@ -145,24 +145,27 @@ export default function PeopleAccessPage() {
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [lookupName, workspaceId, lookupRun]);
 
-  const provisioning = sheet?.kind === "workspace";
+  const ownerQuery = sheet?.kind === "workspace" ? ownerName.trim() : null;
   useEffect(() => {
-    if (!provisioning) return;
+    if (ownerQuery === null) { setCandidates(null); return; }
     const controller = new AbortController();
-    setCandidates(null);
-    workflowRequest(`${endpoint}/owner-candidates`, { signal: controller.signal }).then(value => {
-      if (!isRow(value) || !Array.isArray(value.items)) throw new Error();
-      const rows = value.items.map((row: unknown) => {
-        if (!isRow(row) || typeof row.username !== "string" || typeof row.workspaces !== "number") throw new Error();
-        return { username: row.username, workspaces: row.workspaces };
-      });
-      if (!controller.signal.aborted) setCandidates(rows);
-    }).catch(() => { if (!controller.signal.aborted) setCandidates("failed"); });
-    return () => controller.abort();
-  }, [provisioning]);
-  const ownerMatch = Array.isArray(candidates) ? candidates.find(row => row.username === ownerName.trim()) : undefined;
-  // With the list loaded, only a listed account can own; if it failed to load, the server still checks the name.
-  const ownerReady = candidates === "failed" || ownerMatch !== undefined;
+    const timer = window.setTimeout(() => {
+      workflowRequest(`${endpoint}/owner-candidates?q=${encodeURIComponent(ownerQuery)}`, { signal: controller.signal }).then(value => {
+        if (!isRow(value) || !Array.isArray(value.items)) throw new Error();
+        const rows = value.items.map((row: unknown) => {
+          if (!isRow(row) || typeof row.username !== "string" || typeof row.workspaces !== "number") throw new Error();
+          return { username: row.username, workspaces: row.workspaces };
+        });
+        if (!controller.signal.aborted) setCandidates({ query: ownerQuery, rows });
+      }).catch(() => { if (!controller.signal.aborted) setCandidates("failed"); });
+    }, 250);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [ownerQuery]);
+  const ownerRows = candidates && candidates !== "failed" ? candidates.rows : [];
+  const ownerSearching = candidates === null || (candidates !== "failed" && candidates.query !== ownerQuery);
+  const ownerMatch = ownerSearching ? undefined : ownerRows.find(row => row.username === ownerQuery);
+  // The server searches every eligible account, so a typed name either matches here or can't own; if search fails, the server still checks the name on save.
+  const ownerReady = candidates === "failed" ? Boolean(ownerQuery) : ownerMatch !== undefined;
 
   useEffect(() => { if (sheet) heading.current?.focus(); }, [sheet]);
 
@@ -210,12 +213,12 @@ export default function PeopleAccessPage() {
     setSheetError("");
     try {
       if (sheet.kind === "workspace") {
-        const created = await workflowRequest(endpoint, { method: "POST", body: JSON.stringify({ name: workspaceName, owner: ownerName }) });
+        const created = await workflowRequest(endpoint, { method: "POST", body: JSON.stringify({ name: workspaceName.trim(), owner: ownerName.trim() }) });
         const visible = isRow(created) && created.visible === true && typeof created.id === "number";
         if (visible) { setOverview(undefined); setWorkspaceId(created.id as number); }
         setSheet(undefined);
         setStatus(visible ? tr("สร้าง Workspace แล้ว", "Workspace created.")
-          : tr(`สร้าง Workspace แล้ว ${ownerName} จะเห็นในบัญชีของตัวเอง`, `Workspace created. ${ownerName} will see it in their account.`));
+          : tr(`สร้าง Workspace แล้ว ${ownerName.trim()} จะเห็นในบัญชีของตัวเอง`, `Workspace created. ${ownerName.trim()} will see it in their account.`));
         setRefresh(count => count + 1);
         return;
       }
@@ -405,15 +408,15 @@ export default function PeopleAccessPage() {
                 <input className={field} value={ownerName} onChange={event => setOwnerName(event.target.value)} maxLength={255} required
                   list="owner-candidates" autoComplete="off" spellCheck={false} aria-describedby="owner-result" />
                 <datalist id="owner-candidates">
-                  {Array.isArray(candidates) && candidates.map(row => <option key={row.username} value={row.username} />)}
+                  {ownerRows.map(row => <option key={row.username} value={row.username} />)}
                 </datalist>
-                <span id="owner-result" role="status" className={`mt-1 block ${ownerName.trim() && Array.isArray(candidates) && !ownerMatch ? "text-danger" : ownerMatch ? "text-fg" : "text-fg-2"}`}>
-                  {candidates === null ? tr("กำลังโหลดรายชื่อบัญชี…", "Loading accounts…")
-                    : candidates === "failed" ? tr("โหลดรายชื่อบัญชีไม่สำเร็จ พิมพ์ชื่อผู้ใช้ให้ตรงทุกตัวอักษร", "Could not load accounts. Type the exact username.")
+                <span id="owner-result" role="status" className={`mt-1 block ${ownerQuery && !ownerSearching && candidates !== "failed" && !ownerMatch ? "text-danger" : ownerMatch ? "text-fg" : "text-fg-2"}`}>
+                  {candidates === "failed" ? tr("โหลดรายชื่อบัญชีไม่สำเร็จ พิมพ์ชื่อผู้ใช้ให้ตรงทุกตัวอักษร", "Could not load accounts. Type the exact username.")
                     : ownerMatch ? (ownerMatch.workspaces
                       ? tr(`${ownerMatch.username} จะเป็นเจ้าของ Workspace นี้ (เป็นเจ้าของอยู่แล้ว ${ownerMatch.workspaces} แห่ง)`, `${ownerMatch.username} will own this workspace (already owns ${ownerMatch.workspaces}).`)
                       : tr(`${ownerMatch.username} จะเป็นเจ้าของ Workspace นี้`, `${ownerMatch.username} will own this workspace.`))
-                    : ownerName.trim() ? tr("ไม่พบบัญชีชื่อนี้ เลือกจากรายการที่ขึ้นมา", "No account has this username. Pick one from the list.")
+                    : ownerQuery && ownerSearching ? tr("กำลังค้นหาบัญชี…", "Searching accounts…")
+                    : ownerQuery ? tr("ไม่พบบัญชีชื่อนี้ เลือกจากรายการที่ขึ้นมา", "No account has this username. Pick one from the list.")
                     : tr("พิมพ์เพื่อค้นหา แล้วเลือกบัญชีจากรายการ เจ้าของคือคนที่ login ด้วยชื่อนี้และจัดการ Workspace ได้ทั้งหมด",
                       "Type to search, then pick an account. The owner logs in with this username and manages the whole workspace.")}
                 </span>
@@ -425,13 +428,16 @@ export default function PeopleAccessPage() {
                   const next = event.target.value.trim();
                   if (next !== username.trim()) setLookup(next ? "checking" : undefined);
                   setUsername(event.target.value);
+                  // A new link replaces every open invitation for this name, so start from what they were already offered.
+                  const invited = people.find(person => person.pending && person.username === next)?.pending;
+                  if (invited && next !== username.trim()) setSelection(Object.fromEntries(invited.invitations.map(row => [row.channelId, row.role])));
                 }} />
               <span id="lookup-result" role="status" className={`mt-1 block ${lookup === "existing" || invite ? "text-fg" : lookup === "checking" ? "text-fg-2" : "text-danger"}`}>
                 {existingPerson ? <>{tr(`${existingPerson.username} อยู่ในทีมแล้ว`, `${existingPerson.username} is already on the team.`)}{" "}
                   {editable(existingPerson) && <button type="button" className="font-medium text-brand underline underline-offset-2" onClick={() => open({ kind: "edit", username: existingPerson.username })}>
                     {tr("แก้ไขสิทธิ์แทน", "Edit their access instead")}</button>}</>
-                  : reinvite ? tr(`${username.trim()} ยังไม่ได้ตอบรับคำเชิญเดิม ระบบจะสร้างลิงก์ใหม่ให้ และลิงก์เดิมจะใช้ไม่ได้`,
-                    `${username.trim()} hasn't accepted yet. You'll get a new link, and the old one stops working.`)
+                  : reinvite ? tr(`${username.trim()} ยังไม่ได้ตอบรับคำเชิญเดิม เลือกช่องทางเดิมไว้ให้แล้ว ลิงก์ใหม่จะใช้แทนลิงก์เดิม ช่องทางที่ไม่ได้เลือกจะไม่ได้สิทธิ์`,
+                    `${username.trim()} hasn't accepted yet. Their channels are selected. The new link replaces the old one, and unselected channels are dropped.`)
                   : lookup ? lookupText[lookup] : <span className="text-fg-2">{tr("ถ้ายังไม่มีบัญชี ระบบจะสร้างลิงก์เชิญให้", "If they don't have an account yet, you'll get an invitation link.")}</span>}
               </span>
             </label>}
