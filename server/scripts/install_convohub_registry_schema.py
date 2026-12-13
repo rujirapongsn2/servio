@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
+from app.omnichannel_consent import ContactConsent  # noqa: F401  registers the consent table
 from app.omnichannel_ledger import RegistryBase
 
 UPGRADES = (
