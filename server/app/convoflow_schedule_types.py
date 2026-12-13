@@ -86,6 +86,8 @@ class Job(Base):
     failure_reason: Mapped[str | None] = mapped_column(String(48))
     model_started: Mapped[bool] = mapped_column(default=False, server_default=false())
     run_id: Mapped[int | None] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="SET NULL"))
+    # The accounts this slot reads and the ones it could not, fixed when its input is first frozen.
+    sources: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
 
 def stalled(job, now):
@@ -141,7 +143,7 @@ class JobPage(Base):
 
     job_id: Mapped[int] = mapped_column(ForeignKey("convoflow_jobs.id", ondelete="CASCADE"), primary_key=True)
     position: Mapped[int] = mapped_column(primary_key=True)
-    message_ids: Mapped[list[int]] = mapped_column(JSON)
+    message_ids: Mapped[list[int | str]] = mapped_column(JSON)
     results: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
 
 

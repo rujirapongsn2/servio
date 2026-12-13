@@ -949,6 +949,11 @@ def test_migrate_legacy_line_preserves_team_workflows_history_and_grants(fixture
     with get_db() as db:
         assert not db.get(Schedule, workflow_ids[0]).enabled
         assert db.get(Schedule, workflow_ids[0]).paused_by_edit
+        # A moved workflow is stored with the selection that reads exactly what its channel Source read.
+        for key in workflow_ids:
+            assert db.get(convoflow.Workflow, key).definition["nodes"][1] == {
+                "kind": "source", "id": "source", "x": 200, "y": 0,
+                "selection": {"kind": "rooms", "rooms": [{"channel_id": channel_id, "room_id": thread_id}]}}
 
     responder = AsyncMock(return_value=LineAgentReply("Same team reply"))
     monkeypatch.setattr(line, "agent_reply", responder)

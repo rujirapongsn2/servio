@@ -41,7 +41,7 @@ export function workflowIssues(definition: Definition): Issue[] {
       issues.push({ ...issue, code: "connect", from: node.kind === "action" || node.kind === "artifacts" ? "summary" : undefined });
     }
     switch (node.kind) {
-      case "source": if (node.channel_id === null) issues.push({ ...issue, code: "channel" }); break;
+      case "source": if (node.channel_id === null && !node.selection) issues.push({ ...issue, code: "channel" }); break;
       case "semantic": if (!node.rule.trim()) issues.push({ ...issue, code: "rule" }); break;
       case "condition": {
         if (!node.conditions) break;

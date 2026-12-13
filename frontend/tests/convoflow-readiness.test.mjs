@@ -155,3 +155,47 @@ test("step results keep chain counts and logic branch counts apart", () => {
   assert.deepEqual(logic.output.logic.branches[0].ids, [3, 1]);
   assert.throws(() => model.parseStepRun({ at: "t", progress, entry: { kind: "window", input_count: 3 } }));
 });
+
+test("a Workspace Source round-trips its selection and a selection counts as chosen", () => {
+  const base = { id: "source", kind: "source", x: 0, y: 0 };
+  const parseSource = node => model.parseWorkflow({ id: 1, name: "n", revision: 1, workspace_id: 11, channel_id: 1,
+    definition: { version: 1, nodes: [node], edges: [] } }).definition.nodes[0];
+  const rule = { kind: "channel_types", channel_types: ["line", "whatsapp"], membership: "static", pinned: [1, 5] };
+  assert.deepEqual(parseSource({ ...base, selection: rule }), { ...base, channel_id: null, thread_id: null, selection: rule });
+  const growing = { kind: "workspace", membership: "include_new", pinned: null };
+  assert.deepEqual(parseSource({ ...base, selection: growing }).selection, growing);
+  const room = parseSource({ ...base, selection: { kind: "rooms", rooms: [{ channel_id: 1, room_id: 11 }] } });
+  assert.deepEqual(model.selectedChannel(room), { channelId: 1, roomId: 11 });
+  assert.equal(model.selectedChannel(parseSource({ ...base, selection: rule })), null);
+  assert.deepEqual(model.channelSelection(1, null), { kind: "accounts", channel_ids: [1] });
+  assert.deepEqual(parseSource({ ...base, channel_id: 2, thread_id: null }).selection, null);
+  for (const invalid of [{ kind: "accounts", channel_ids: [] }, { kind: "channel_types", channel_types: ["sms"], membership: "static" },
+    { kind: "workspace", membership: "sometimes" }]) {
+    assert.throws(() => parseSource({ ...base, selection: invalid }), /Invalid Source selection/);
+  }
+  const flow = valid();
+  flow.nodes[1] = { ...base, channel_id: null, thread_id: null, selection: rule };
+  assert.deepEqual(workflowIssues(flow), []);
+});
+
+test("runs carry LINE, WhatsApp and Web Chat evidence and mark a partial Source by accounts", () => {
+  const run = model.parseRun({
+    id: 1, revision: 1, matched_count: 3, at: "t", start_at: "s", channel: "OA", status: "partial",
+    messages: [
+      { id: 9, text: "a", at: "t", room: "A", kind: "user", href: "/admin/convohub?line_channel_id=1&thread_id=12&message_id=9" },
+      { id: "whatsapp:1", text: "b", at: "t", room: "Wan", kind: "user", href: "/admin/convohub?whatsapp_channel_id=5&thread_id=11&message_id=1" },
+      { id: "web:1", text: "c", at: "t", room: null, kind: "user", href: "/admin/convohub?team_agent_id=7&web_source_id=20&conversation_id=11&message_id=1" },
+    ],
+    logic: [{ node_id: "source", kind: "source", skipped: false, branches: [], input_count: 1,
+      excluded: [{ channel_id: 6, reason: "no_permission" }],
+      coverage: { total: 2, incomplete: 1, reasons: { no_permission: 1 }, unit: "accounts" } },
+    { node_id: "c", kind: "condition", skipped: false, branches: [{ key: "true", selected: true, room_count: 3, message_ids: [9, "whatsapp:1", "web:1"] }] }],
+  });
+  assert.deepEqual(run.messages.map(message => message.id), [9, "whatsapp:1", "web:1"]);
+  assert.deepEqual(run.logic[0].coverage, { total: 2, incomplete: 1, reasons: [{ reason: "no_permission", count: 1 }], unit: "accounts" });
+  assert.deepEqual(run.logic[1].branches[0].ids, [9, "whatsapp:1", "web:1"]);
+  const bad = (id, href) => () => model.parseRun({ id: 1, revision: 1, matched_count: 1, at: "t", start_at: "s", channel: "OA",
+    messages: [{ id, text: "a", at: "t", room: null, kind: "user", href }] });
+  assert.throws(bad("sms:1", "/admin/convohub?line_channel_id=1&thread_id=1&message_id=1"), /Invalid message reference/);
+  assert.throws(bad("whatsapp:1", "https://example.com/?whatsapp_channel_id=1"), /Invalid message reference/);
+});

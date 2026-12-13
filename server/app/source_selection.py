@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -18,7 +18,6 @@ from app.convohub_registry import (
 )
 from app.convohub_registry_line import HubLineThread
 from app.convohub_whatsapp import WhatsAppAccount, WhatsAppNumber, WhatsAppThread
-from app.convosight_sources import key_owner
 from app.db_config import get_db
 from app.omnichannel import ChannelType
 from app.omnichannel_ledger import ADAPTERS, ScopedChannel, scoped_channels
@@ -140,6 +139,11 @@ def readable_workspace(db: Session, actor: Admin, workspace_id: int) -> Workspac
     if workspace is None:
         raise HTTPException(404, "Workspace not found")
     return workspace
+
+
+def key_owner(owner_id):
+    return and_(TeamUserMembership.admin_id == owner_id, TeamUserMembership.team_agent_id == ApiKey.team_agent_id,
+                TeamUserMembership.role == "owner")
 
 
 def web_key_held(db: Session, workspace: Workspace, scope: ScopedChannel) -> bool:

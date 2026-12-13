@@ -15,7 +15,7 @@ TIMEOUT_SECONDS = 12
 
 
 class SourceExcerpt(TypedDict):
-    id: int
+    id: int | str  # a ConvoFlow message key; see convoflow_sources
     role: str
     text: str
 
@@ -56,7 +56,7 @@ THIRD_PERSON_DRAFT = re.compile(r"^(?:ผู้ใช้งาน|ผู้ใ�
 
 class SummaryResult(TypedDict):
     status: Literal["ready", "no_evidence", "unavailable", "invalid_response"]
-    input_ids: list[int]
+    input_ids: list[int | str]
     points: list[dict]
     limited: bool
 
