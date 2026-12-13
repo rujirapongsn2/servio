@@ -72,9 +72,15 @@ def runtime_secrets(agent):
             continue
         seen.add(id(current))
         secrets.update(getattr(current, '_servio_secrets', set()))
-        pending.extend(item for item in current.handoffs if hasattr(item, 'tools'))
+        targets = [getattr(item, '_servio_agent', item) for item in current.handoffs]
+        pending.extend(item for item in targets if hasattr(item, 'tools'))
     secrets.update(value for key in ('OPENAI_API_KEY', 'VOICE_API_KEY', 'GEMINI_API_KEY') if (value := os.getenv(key)))
     return secrets
+
+
+def resumable(agent):
+    """A turn may end on a team agent's no-transfer copy; the next turn must start from the original."""
+    return getattr(agent, '_servio_resume', agent)
 
 
 async def run_agent(agent, history, check=None):

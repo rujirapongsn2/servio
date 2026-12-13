@@ -437,7 +437,8 @@ class WebsocketHelper:
     ):
         if is_agent_updated(event):
             previous_agent_name = getattr(self.latest_agent, "name", None)
-            self.latest_agent = event.new_agent
+            from app.agent_execution import resumable
+            self.latest_agent = resumable(event.new_agent)
             self.analytics.track_handoff(previous_agent_name, getattr(self.latest_agent, "name", None))
             await self.websocket.send_text(
             json.dumps(_sanitize_payload(
@@ -534,7 +535,8 @@ class WebsocketHelper:
                 )
 
             self.partial_response = ""
-            self.latest_agent = output.last_agent
+            from app.agent_execution import resumable
+            self.latest_agent = resumable(output.last_agent)
             from app.tool_execution import redact
             from app.agent_execution import runtime_secrets
             self.history = redact([item for item in output.to_input_list() if knowledge_context is None or item != knowledge_context], runtime_secrets(self.latest_agent))

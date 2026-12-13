@@ -22,7 +22,7 @@ from app.tool_execution import protect_tools, redact
 from app.chat_inputs import ChatInput, prepare_input
 from app.a2ui_discovery import ActionRequest
 from app.chat_presentations import private_presenter, present_result, current_turn_presentations
-from app.agent_execution import (execution_scope, run_agent, SESSION_IDLE_SECONDS, MAX_HISTORY_BYTES,
+from app.agent_execution import (execution_scope, resumable, run_agent, SESSION_IDLE_SECONDS, MAX_HISTORY_BYTES,
                                   MAX_ACTIVE_RUNS, TIMEOUT_SECONDS, MAX_MESSAGE_CHARS)
 
 TTL_SECONDS = SESSION_IDLE_SECONDS
@@ -183,7 +183,8 @@ def _capture(team_id, request, saved_agents=None):
 
 def _build(team_id, team, agents, target_agent_id, check):
     from app.agent_config import get_runtime_starting_agent
-    coordinator = get_runtime_starting_agent(team_id, captured_team=team, captured_agents=agents)
+    coordinator = get_runtime_starting_agent(team_id, captured_team=team, captured_agents=agents,
+                                             team_policy=target_agent_id is None)
     runtime_agents = list(coordinator.handoffs)
     secrets = protect_tools([coordinator, *runtime_agents], agents, check)
     if target_agent_id is not None:
@@ -245,7 +246,7 @@ async def _run_text(session, message, context=None):
         raise HTTPException(404, "Preview expired. Restart the preview.")
     if len(json.dumps(new_history, ensure_ascii=False).encode()) > MAX_HISTORY_BYTES:
         raise HTTPException(409, "Preview conversation is full. Start a new preview.")
-    session.history, session.agent = redact(new_history, session.secrets), output.last_agent
+    session.history, session.agent = redact(new_history, session.secrets), resumable(output.last_agent)
     session.turns += 1
     session.expires_at = time.monotonic() + TTL_SECONDS
     used_calls = {item.to_input_item().get('call_id') for item in output.new_items}
