@@ -8,7 +8,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.intent_contract import DECISION_MODEL_SHA256, DECISION_PROFILE, INTENT_COLORS
+from app.intent_contract import (
+    CONVERSATION_TOPICS, DECISION_MODEL_SHA256, DECISION_PROFILE, INTENT_COLORS,
+    TOPIC_DECISION_PROFILE, workflow_question,
+)
 from decision_service.service import MetalEngine, create_app
 
 HEADERS = {'Authorization': 'Bearer test-decision-key'}
@@ -29,6 +32,19 @@ class Engine:
 
     def close(self):
         self.closed = True
+
+    def evaluate_topic(self, context):
+        self.contexts.append(context)
+        return {'schema_version': 1, 'profile': TOPIC_DECISION_PROFILE,
+                'selected_key': 'pricing', 'confidence': .95,
+                'probabilities': {key: .96 if key == 'pricing' else .01 for key in CONVERSATION_TOPICS}}
+
+    def evaluate_workflow(self, context, rule, *, choice=None):
+        self.contexts.append((context, rule) if choice is None else (context, choice))
+        criteria, _, profile = workflow_question(rule, choice)
+        winner = next(iter(criteria)) if choice else ("product_usage" if rule is None else "match")
+        return {"schema_version": 1, "profile": profile, "selected_key": winner, "confidence": .98,
+                "probabilities": {key: .97 if key == winner else .03 / (len(criteria) - 1) for key in criteria}}
 
 
 @pytest.fixture
@@ -66,6 +82,19 @@ def test_context_reaches_model_and_returns_fixed_contract(client):
     assert set(response.json()) == {'schema_version', 'profile', 'selected_key', 'confidence', 'probabilities'}
     assert engine.contexts == [PAYLOAD['context']]
     assert 'human_requested' not in response.json()
+
+
+def test_topic_route_uses_separate_profile_and_existing_auth(client):
+    http, engine = client
+    payload = {'schema_version': 1, 'context': 'user: รุ่นนี้ราคาเท่าไร'}
+    assert http.post('/v1/conversation-topic', json=payload).status_code == 401
+    topic = http.post('/v1/conversation-topic', headers=HEADERS, json=payload)
+    monitor = http.post('/v1/intent', headers=HEADERS, json=PAYLOAD)
+    assert topic.status_code == monitor.status_code == 200
+    assert topic.json()['profile'] == TOPIC_DECISION_PROFILE
+    assert topic.json()['selected_key'] == 'pricing'
+    assert monitor.json()['profile'] == DECISION_PROFILE
+    assert engine.contexts == [payload['context'], PAYLOAD['context']]
 
 
 @pytest.mark.parametrize('payload', [
@@ -204,3 +233,31 @@ def test_valid_sdk_scores_preserve_the_wire_contract():
     engine.question = object()
     engine.maker = SimpleNamespace(evaluate_choice=Mock(return_value=SimpleNamespace(**result)))
     assert engine.evaluate('user: test') == result
+
+
+@pytest.mark.parametrize("rule,expected", [(None, "product_usage"), ("แจ้งว่าสินค้าชำรุด", "match")])
+def test_workflow_profile_has_separate_endpoint_and_contract(client, rule, expected):
+    http, engine = client
+    payload = {**PAYLOAD, "rule": rule}
+    assert http.post("/v1/workflow-logic", json=payload).status_code == 401
+    assert http.post("/v1/intent", headers=HEADERS, json=payload).status_code == 400
+    result = http.post("/v1/workflow-logic", headers=HEADERS, json=payload)
+    assert result.status_code == 200
+    assert result.json()["selected_key"] == expected
+    assert result.json()["profile"] == workflow_question(rule)[2]
+    assert engine.contexts == [(PAYLOAD["context"], rule)]
+
+
+def test_service_accepts_custom_choices_and_rejects_mixed_or_reserved_options(client):
+    http, engine = client
+    options = [{"key": "shipping", "label": "การจัดส่ง"}, {"key": "returns", "label": "คืนสินค้า"}]
+    choice = {"options": options, "instructions": "เลือกคำขอหลักของลูกค้า"}
+    payload = {**PAYLOAD, "rule": None, "choice": choice}
+    result = http.post("/v1/workflow-logic", headers=HEADERS, json=payload)
+    assert result.status_code == 200
+    assert result.json()["selected_key"] == "shipping"
+    assert set(result.json()["probabilities"]) == {"shipping", "returns", "uncertain"}
+    assert engine.contexts[0][1].options[0].label == "การจัดส่ง"
+    assert http.post("/v1/workflow-logic", headers=HEADERS, json={**payload, "rule": "Example"}).status_code == 400
+    reserved = {**choice, "options": [{**options[0], "key": "error"}, options[1]]}
+    assert http.post("/v1/workflow-logic", headers=HEADERS, json={**payload, "choice": reserved}).status_code == 400

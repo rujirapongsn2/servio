@@ -1,11 +1,14 @@
 "use client";
 
 import { useEffect, useState, useRef, useMemo } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { getApiBaseUrl, getWebsocketBaseUrl } from "@/lib/api";
 import { useTeam } from "@/lib/team-context";
+import { useAdminLocale } from "@/lib/admin-locale";
+import { useLiveSessionAccess } from "@/lib/use-live-session-access";
 import ReactMarkdown from "react-markdown";
 
 function formatTimeAgo(timestamp: number) {
@@ -60,12 +63,27 @@ interface Session {
 }
 
 export default function MonitorPage() {
+    const allowed = useLiveSessionAccess();
+    const router = useRouter();
+    const { copy } = useAdminLocale();
+    useEffect(() => {
+        if (allowed === false) router.replace("/admin/convohub");
+    }, [allowed, router]);
+    if (!allowed) return null;
+    return <div className="space-y-4">
+        <h1 className="text-2xl font-semibold">{copy.liveSessions}</h1>
+        <LiveSessions />
+    </div>;
+}
+
+function LiveSessions() {
     const { selectedTeamId, selectedTeam, loading: teamsLoading } = useTeam();
     const [sessions, setSessions] = useState<Session[]>([]);
     const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
     const [messages, setMessages] = useState<any[]>([]);
     const [mode, setMode] = useState<"AI" | "MANUAL">("AI");
     const [inputMessage, setInputMessage] = useState("");
+    const [refused, setRefused] = useState<string | null>(null);
     const [isConnected, setIsConnected] = useState(false);
     const apiBaseUrl = getApiBaseUrl();
     const websocketBase = getWebsocketBaseUrl();
@@ -136,6 +154,7 @@ export default function MonitorPage() {
         if (selectedTeamId) params.set("team_agent_id", String(selectedTeamId));
         const wsUrl = `${websocketBase}/admin/monitor?${params}`;
         const ws = new WebSocket(wsUrl);
+        setRefused(null);
 
         ws.onopen = () => {
             setIsConnected(true);
@@ -151,6 +170,11 @@ export default function MonitorPage() {
                 if (session) setMode(session.mode);
             } else if (data.type === "new_message") {
                 setMessages(prev => [...prev, data.message]);
+            } else if (data.type === "admin_message.refused" && data.session_id === selectedSessionId) {
+                setRefused(data.reasons?.includes("opted_out")
+                    ? "Not sent: this visitor opted out of messages."
+                    : "Not sent: this message is not allowed for this conversation.");
+                setInputMessage(current => current || data.content);
             } else if (data.type === "mode_update") {
                 setMode(data.mode);
                 // Update session list too
@@ -176,6 +200,7 @@ export default function MonitorPage() {
 
     const handleSendMessage = () => {
         if (!inputMessage.trim() || !wsRef.current || mode !== "MANUAL") return;
+        setRefused(null);
 
         wsRef.current.send(JSON.stringify({
             type: "admin_message",
@@ -193,8 +218,6 @@ export default function MonitorPage() {
             session_id: selectedSessionId,
             mode: newMode
         }));
-        // Optimistic update
-        setMode(newMode);
     };
 
     return (
@@ -333,6 +356,7 @@ export default function MonitorPage() {
 
                         {/* Input Area */}
                         <div className="p-4 border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
+                            {refused && <p role="alert" className="mb-2 text-sm text-red-600 dark:text-red-400">{refused}</p>}
                             {mode === "MANUAL" ? (
                                 <form
                                     onSubmit={(e) => {

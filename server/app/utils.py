@@ -24,6 +24,7 @@ from app.knowledge_image_search import ImageSearchSession, ImageSearchRequest, I
 from app.knowledge_audio_presentations import hydrate_knowledge_media
 from app.local_video_rag import hydrate_knowledge_videos
 from app.carousel_marker import strip_marker, build_carousel_message, MARKER
+from app.convohub_media import image_preview
 
 
 def _sanitize_payload(value):
@@ -158,6 +159,7 @@ class WebsocketHelper:
         self.team_agent_id = team_agent_id
         self.session_id = session_id
         self.voice_response_enabled = voice_response_enabled
+        self.persist_chat_previews = persist_analytics and channel_type == "web_widget"
 
         # Initialize analytics tracking
         self.analytics = AnalyticsService() if persist_analytics else EphemeralAnalytics()
@@ -171,6 +173,7 @@ class WebsocketHelper:
 
     def reset_presentations(self):
         self.presentations.clear()
+        self._last_carousel_message_id = None
         self._knowledge_calls.clear()
         self._knowledge_image_refs.clear()
         self.image_search_session.reset()
@@ -185,7 +188,7 @@ class WebsocketHelper:
         if session is None or session.mode != "MANUAL":
             return False
         user_input = "ค้นหาสินค้าจากรูปภาพ" + (f"\n{request.query}" if request.query else "")
-        await self.show_user_input(user_input)
+        await self.show_user_input(user_input, image_data_url=f"data:{request.image.mime};base64,{request.image.base64}")
         await session_manager.update_session(self.session_id, {"content": user_input}, is_user=True)
         await self.websocket.send_json({"type": "knowledge.image.error", "request_id": request.request_id,
             "code": "manual_mode", "message": "เจ้าหน้าที่กำลังดูแลการสนทนานี้", "retryable": False})
@@ -258,8 +261,10 @@ class WebsocketHelper:
             from app.session_manager import session_manager
 
             summary = presentation.summary if result.status == "matched" else content
-            self.analytics.track_message(role="user", content=user_input, agent_name=self.latest_agent.name)
-            self.analytics.track_message(role="assistant", content=summary, agent_name=self.latest_agent.name)
+            await self.track_chat_user(user_input, agent_name=self.latest_agent.name,
+                image_data_url=f"data:{request.image.mime};base64,{request.image.base64}" if not surface_id else None)
+            self.analytics.track_message(role="assistant", content=summary, agent_name=self.latest_agent.name,
+                **self._carousel_analytics(message_id))
             await session_manager.update_session(self.session_id, {"content": user_input}, is_user=True)
             await session_manager.update_session(self.session_id, {"content": summary}, is_user=False)
             if generation != self.image_search_session.generation:
@@ -290,8 +295,17 @@ class WebsocketHelper:
                 return product_inquiry(product)
         return None
 
-    async def show_user_input(self, user_input: str):
+    async def track_chat_user(self, user_input, *, agent_name=None, image_data_url=None):
         from app.chat_inputs import display_text
+        if image_data_url is None and isinstance(user_input, list):
+            image_data_url = next((part.get("image_url") for part in user_input
+                                   if isinstance(part, dict) and part.get("type") == "input_image"), None)
+        preview = await asyncio.to_thread(image_preview, image_data_url) if self.persist_chat_previews and image_data_url else None
+        options = {"image_preview": preview} if preview else {}
+        self.analytics.track_message(role="user", content=display_text(user_input), agent_name=agent_name, **options)
+
+    async def show_user_input(self, user_input: str, *, image_data_url=None):
+        self._last_carousel_message_id = None
         self.history.append(
             {
                 "type": "message",
@@ -301,11 +315,7 @@ class WebsocketHelper:
         )
 
         # Track user message in analytics
-        self.analytics.track_message(
-            role="user",
-            content=display_text(user_input),
-            agent_name=None
-        )
+        await self.track_chat_user(user_input, image_data_url=image_data_url)
 
         await self.websocket.send_text(
             json.dumps(_sanitize_payload(
@@ -401,6 +411,17 @@ class WebsocketHelper:
         self._last_carousel_message_id = message_id
         item["id"] = message_id
 
+    def _carousel_analytics(self, message_id):
+        if not self.persist_chat_previews or not message_id:
+            return {}
+        presentation = self.presentations.get(message_id)
+        entry = self.image_search_session.refs.get(message_id)
+        if presentation is None or entry is None:
+            return {}
+        from app.convohub_products import snapshot_carousel
+        carousel = snapshot_carousel(presentation, entry[1])
+        return {"product_carousel": carousel} if carousel else {}
+
     @staticmethod
     def _marker_summary(item):
         content = item.get("content")
@@ -416,7 +437,8 @@ class WebsocketHelper:
     ):
         if is_agent_updated(event):
             previous_agent_name = getattr(self.latest_agent, "name", None)
-            self.latest_agent = event.new_agent
+            from app.agent_execution import resumable
+            self.latest_agent = resumable(event.new_agent)
             self.analytics.track_handoff(previous_agent_name, getattr(self.latest_agent, "name", None))
             await self.websocket.send_text(
             json.dumps(_sanitize_payload(
@@ -503,15 +525,18 @@ class WebsocketHelper:
             )
         else:
             # Track agent response in analytics before clearing partial_response
-            if self.partial_response:
+            carousel = self._carousel_analytics(self._last_carousel_message_id)
+            if self.partial_response or carousel:
                 self.analytics.track_message(
                     role="assistant",
-                    content=self.partial_response,
-                    agent_name=self.latest_agent.name
+                    content=self.partial_response.replace(MARKER, "").rstrip(),
+                    agent_name=self.latest_agent.name,
+                    **carousel
                 )
 
             self.partial_response = ""
-            self.latest_agent = output.last_agent
+            from app.agent_execution import resumable
+            self.latest_agent = resumable(output.last_agent)
             from app.tool_execution import redact
             from app.agent_execution import runtime_secrets
             self.history = redact([item for item in output.to_input_list() if knowledge_context is None or item != knowledge_context], runtime_secrets(self.latest_agent))

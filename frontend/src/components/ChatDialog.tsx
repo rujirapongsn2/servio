@@ -155,7 +155,7 @@ export function ChatHistory({ locale = "th", messages, isLoading, collapsed = fa
           if (productResponse && message.type === "message" && message.role === "assistant") {
             return <details key={`answer-${index}`} className="rounded-lg border border-gray-200 px-3 py-2 dark:border-gray-700">
               <summary className="cursor-pointer text-sm text-gray-500">คำตอบเพิ่มเติม</summary>
-              <div className="mt-3"><MessageBubble message={message} collapsed={collapsed} /></div>
+              <div className="mt-3"><MessageBubble message={message} collapsed={collapsed} locale={locale} /></div>
             </details>;
           }
 
@@ -172,6 +172,7 @@ export function ChatHistory({ locale = "th", messages, isLoading, collapsed = fa
               isLoading={isLoading}
               hasNextFunctionCall={hasNextFunctionCall}
               collapsed={collapsed}
+              locale={locale}
             />
           );
         }).map((messageNode, index) => (

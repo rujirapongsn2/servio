@@ -5,6 +5,7 @@ load_environment()
 configure_logging()
 
 import time
+import re
 from collections.abc import AsyncIterator
 from logging import getLogger
 from typing import Any, Dict
@@ -23,6 +24,7 @@ from agents.voice import (
 )
 import numpy as np
 from app.agent_config import get_runtime_starting_agent
+from fastapi.concurrency import run_in_threadpool
 from app.auth import get_current_user, decode_access_token
 from app.utils import (
     WebsocketHelper,
@@ -52,6 +54,8 @@ app = FastAPI()
 
 # Import and include admin and public routes
 from app.admin_routes import router as admin_router, public_router
+from app.convohub_inbox import web_send_check
+from app.omnichannel_policy import refusal
 app.include_router(admin_router)
 app.include_router(public_router)
 from app.widget_theme_routes import admin_router as widget_theme_admin_router, public_router as widget_theme_public_router
@@ -74,6 +78,10 @@ from app.database import init_database
 @app.on_event("startup")
 async def startup_event():
     logger.info("Starting up server...")
+    # Supervise separately even when the scheduler runs in another process or fails to start.
+    if os.getenv("CONVOFLOW_MONITOR_ENABLED", "true").lower() == "true":
+        from app.convoflow_monitor import monitor_loop
+        app.state.convoflow_monitor = asyncio.create_task(monitor_loop())
     try:
         init_database()
         logger.info("Database initialized successfully")
@@ -81,19 +89,23 @@ async def startup_event():
         from app.video_attachments import worker_loop
         if enabled():
             app.state.video_worker = asyncio.create_task(worker_loop())
+        if os.getenv("CONVOFLOW_WORKER_ENABLED", "").lower() == "true":
+            from app.convoflow_worker import worker_loop as convoflow_worker
+            app.state.convoflow_worker = asyncio.create_task(convoflow_worker())
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")
 
 
 @app.on_event("shutdown")
-async def shutdown_video_worker():
-    task = getattr(app.state, "video_worker", None)
-    if task is not None:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+async def shutdown_workers():
+    for name in ("video_worker", "convoflow_worker", "convoflow_monitor"):
+        task = getattr(app.state, name, None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 logger = getLogger(__name__)
@@ -125,35 +137,40 @@ app.add_middleware(
 
 
 @app.middleware("http")
-async def enforce_operator_online_agent_scope(request: Request, call_next):
+async def enforce_admin_scope(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/api/admin"):
-        allowed_auth_paths = {
-            "/api/admin/auth/login",
-            "/api/admin/auth/me",
-            "/api/admin/auth/change-password",
-        }
-        is_allowed = (
-            (path in allowed_auth_paths)
-            or (path == "/api/admin/team-agents" and request.method == "GET")
-            or (path == "/api/admin/sessions" and request.method == "GET")
-        )
-        if not is_allowed:
-            auth_header = request.headers.get("Authorization", "")
-            token = auth_header[7:] if auth_header.startswith("Bearer ") else None
-            if token:
-                try:
-                    payload = decode_access_token(token)
-                    username = payload.get("sub")
-                except Exception:
-                    username = None
-                if username:
-                    from app import database as _db
-                    if _db.is_operator_only_user(username):
-                        return JSONResponse(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            content={"detail": "Operator role is limited to Online Agent only"},
-                        )
+    authorization = request.headers.get("Authorization", "")
+    auth_paths = {"/api/admin/auth/login", "/api/admin/auth/me", "/api/admin/auth/change-password"}
+    if path.startswith("/api/") and path not in auth_paths and authorization.startswith("Bearer "):
+        try:
+            payload = decode_access_token(authorization.removeprefix("Bearer "))
+            username = payload.get("sub")
+        except Exception:
+            username = None
+        if username:
+            from app import database as _db
+            from app.convohub_registry import workspace_account, workspace_only_request
+            scoped = payload.get("is_workspace_only") is True or await run_in_threadpool(workspace_account, username)
+            operator_route = (
+                request.method == "GET" and path in {"/api/admin/team-agents", "/api/admin/convohub/registry/team-sources"}
+                or re.match(r"^/api/admin/team-agents/[0-9]+/convohub/channels(?:/|$)", path)
+            )
+            if scoped or (path.startswith("/api/admin") and not operator_route
+                          and await run_in_threadpool(_db.is_operator_only_user, username)):
+                workspace_route = path == "/api/admin/workspaces" or path.startswith("/api/admin/workspaces/")
+                registry_list = path == "/api/admin/convohub/registry" and request.method == "GET"
+                standalone_line = re.match(r"/api/admin/convohub/registry/[0-9]+/line/", path)
+                registry_edit = request.method in {"PATCH", "DELETE"} and re.fullmatch(
+                    r"/api/admin/convohub/registry/[0-9]+", path,
+                )
+                convoflow_route = path.startswith("/api/admin/convoflow/")
+                if workspace_route or registry_list or standalone_line or registry_edit or convoflow_route:
+                    context = workspace_only_request.set(True)
+                    try:
+                        return await call_next(request)
+                    finally:
+                        workspace_only_request.reset(context)
+                return JSONResponse(status_code=403, content={"detail": "This account cannot access this resource"})
     return await call_next(request)
 
 # Serve Softnix.png placed at repo root via a simple static endpoint
@@ -183,12 +200,15 @@ class Workflow(VoiceWorkflowBase):
         await session_manager.update_session(self.session_id, {"content": input_text}, is_user=True)
 
         # Check for Manual Mode
-        if session_manager.sessions.get(self.session_id) and session_manager.sessions[self.session_id].mode == "MANUAL":
+        session = session_manager.sessions.get(self.session_id)
+        if session and session.mode == "MANUAL":
             # In manual mode, we don't run the agent. 
             # The admin will respond via a separate channel (WebSocket).
             # We might want to send a "typing" indicator or just nothing.
             return
 
+        if session:
+            session.response_in_progress = True
         try:
             evidence = build_knowledge_context(knowledge_context, knowledge_context_kind)
             with execution_scope(latest_agent, getattr(self.connection, 'check_access', None)):
@@ -214,6 +234,9 @@ class Workflow(VoiceWorkflowBase):
             await self.connection.send_assistant_message(error_message)
             await session_manager.update_session(self.session_id, {"content": error_message}, is_user=False)
             return
+        finally:
+            if session:
+                session.response_in_progress = False
         
         # Update session manager with agent response (full response is in connection.partial_response or we can capture it here)
         # Actually connection.text_output_complete clears partial_response.
@@ -317,6 +340,18 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
 
             workflow = Workflow(connection, session_id)
             image_search_task = None
+
+            def start_image_search(request, generation, surface_id=None):
+                live = session_manager.sessions.get(session_id)
+                if live:
+                    live.background_responses += 1
+                task = asyncio.create_task(connection.search_knowledge_image(request, generation, surface_id))
+                if live:
+                    def finished(_):
+                        live.background_responses -= 1
+                    task.add_done_callback(finished)
+                return task
+
             while True:
                 try:
                     message = await websocket.receive_json()
@@ -354,7 +389,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                         await websocket.send_json({"type": "knowledge.image.error", "request_id": request_id, "code": "duplicate_request",
                             "message": "ได้รับคำขอนี้แล้ว กรุณาค้นหาใหม่", "retryable": False})
                         continue
-                    image_search_task = asyncio.create_task(connection.search_knowledge_image(request, generation))
+                    image_search_task = start_image_search(request, generation)
                 elif message.get("type") == "a2ui.capabilities":
                     from app.a2ui_discovery import CATALOG_ID, enabled_for_team
                     capabilities = message.get("a2uiClientCapabilities", {})
@@ -376,7 +411,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                         generation = connection.image_search_session.begin(action_request.request_id)
                         if action.name == "discovery.refine":
                             request = original.model_copy(update={"request_id": action_request.request_id, "refinement": action.context})
-                            image_search_task = asyncio.create_task(connection.search_knowledge_image(request, generation, action.surfaceId))
+                            image_search_task = start_image_search(request, generation, action.surfaceId)
                             continue
                         inquiry = KnowledgeInquiryRequest(type="knowledge.product.inquire",
                             message_id=action.surfaceId, card_id=action.context.card_id)
@@ -462,12 +497,14 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                         continue
                     async for new_output_tokens in workflow.run(user_input):
                         await connection.stream_response(new_output_tokens, is_text=True)
-                    if request.speak:
+                    live = session_manager.sessions.get(session_id)
+                    if request.speak and (not live or live.mode != "MANUAL"):
                         from app.chat_media import speech
                         import io, wave
                         spoken = await speech(str(connection.history[-1].get('content', '')))
-                        with wave.open(io.BytesIO(spoken)) as wav:
-                            await connection.send_audio_chunk(VoiceStreamEventAudio(data=np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)))
+                        if not live or live.mode != "MANUAL":
+                            with wave.open(io.BytesIO(spoken)) as wav:
+                                await connection.send_audio_chunk(VoiceStreamEventAudio(data=np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)))
                 elif is_new_text_message(message):
                     try:
                         user_input = process_inputs(message, connection)
@@ -502,17 +539,24 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                     audio_input = concat_audio_chunks(audio_buffer)
                     
                     # Check manual mode for audio too
-                    if session_manager.sessions.get(session_id) and session_manager.sessions[session_id].mode == "MANUAL":
+                    live = session_manager.sessions.get(session_id)
+                    if live and live.mode == "MANUAL":
                          # Just ignore audio in manual mode for now, or maybe transcribe it but don't respond
                          audio_buffer = []
                          continue
 
-                    output = await create_voice_pipeline(
-                        workflow, transform_data=transform_data
-                    ).run(audio_input)
-                    async for event in output.stream():
-                        await connection.send_audio_chunk(event)
-                    await connection.send_audio_done()
+                    if live:
+                        live.background_responses += 1
+                    try:
+                        output = await create_voice_pipeline(
+                            workflow, transform_data=transform_data
+                        ).run(audio_input)
+                        async for event in output.stream():
+                            await connection.send_audio_chunk(event)
+                        await connection.send_audio_done()
+                    finally:
+                        if live:
+                            live.background_responses -= 1
                     audio_buffer = []  # reset the audio buffer
     finally:
         # End analytics tracking
@@ -819,19 +863,28 @@ async def admin_monitor_endpoint(
 
     from app import database as _db
 
+    from app.convohub_registry import workspace_account
+    if token_payload.get("is_workspace_only") is True or await run_in_threadpool(workspace_account, current_user):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    if session_id and (session_id not in session_manager.sessions
+                       or not await run_in_threadpool(_db.has_any_team_role, current_user, "admin")):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     # Team enforcement: verify session team context
     session_team_id = None
     allowed_team_ids = None
     if session_id and session_id in session_manager.sessions:
         session_team_id = session_manager.sessions[session_id].team_agent_id
         if session_team_id is None:
-            allowed_team_ids = _db.get_accessible_team_ids(current_user, "operator")
+            allowed_team_ids = _db.get_accessible_team_ids(current_user, "admin")
             if allowed_team_ids is not None:
                 await websocket.accept()
                 await websocket.send_json({"type": "error", "message": "You do not have access to this session"})
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
-        elif not _db.has_team_access(current_user, session_team_id, "operator"):
+        elif not _db.has_team_access(current_user, session_team_id, "admin"):
             await websocket.accept()
             await websocket.send_json({"type": "error", "message": "You do not have access to this session"})
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -866,6 +919,8 @@ async def admin_monitor_endpoint(
     try:
         while True:
             data = await websocket.receive_json()
+            if not session_id or data.get("session_id") != session_id:
+                continue
             # Handle admin actions
             if data.get("type") == "set_mode":
                 target_session_id = data.get("session_id")
@@ -875,11 +930,15 @@ async def admin_monitor_endpoint(
                     target_team_id = target_session.team_agent_id if target_session else None
                     if target_session is None:
                         continue
-                    if target_team_id is None and _db.get_accessible_team_ids(current_user, "operator") is not None:
+                    if target_team_id is None and _db.get_accessible_team_ids(current_user, "admin") is not None:
                         continue
-                    if target_team_id is not None and not _db.has_team_access(current_user, target_team_id, "operator"):
+                    if target_team_id is not None and not _db.has_team_access(current_user, target_team_id, "admin"):
                         continue
-                    session_manager.set_mode(target_session_id, mode)
+                    if target_session.operator_username not in (None, current_user):
+                        continue
+                    if target_session.reply_busy:
+                        continue
+                    session_manager.set_mode(target_session_id, mode, operator=current_user if mode == "MANUAL" else None)
 
             elif data.get("type") == "admin_message":
                 target_session_id = data.get("session_id")
@@ -889,11 +948,23 @@ async def admin_monitor_endpoint(
                     target_team_id = target_session.team_agent_id if target_session else None
                     if target_session is None:
                         continue
-                    if target_team_id is None and _db.get_accessible_team_ids(current_user, "operator") is not None:
+                    if target_team_id is None and _db.get_accessible_team_ids(current_user, "admin") is not None:
                         continue
-                    if target_team_id is not None and not _db.has_team_access(current_user, target_team_id, "operator"):
+                    if target_team_id is not None and not _db.has_team_access(current_user, target_team_id, "admin"):
                         continue
-                    await session_manager.send_to_user(target_session_id, content)
+                    if (target_session.mode != "MANUAL" or target_session.operator_username not in (None, current_user)
+                            or target_session.reply_busy):
+                        continue
+                    decision = web_send_check(target_session, "operator")
+                    if not decision.allowed:
+                        await websocket.send_json({"type": "admin_message.refused", "session_id": target_session_id,
+                                                   "content": content, **refusal(decision)})
+                        continue
+                    target_session.operator_reply_in_progress = True
+                    try:
+                        await session_manager.send_to_user(target_session_id, content)
+                    finally:
+                        target_session.operator_reply_in_progress = False
 
     except WebSocketDisconnect:
         session_manager.disconnect_admin(websocket, session_id)
@@ -905,12 +976,14 @@ async def get_active_sessions(
     current_user: str = Depends(get_current_user),
 ):
     from app import database as _db
+    if not _db.has_any_team_role(current_user, "admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Live Sessions requires an administrator")
     if team_agent_id is not None:
-        if not _db.has_team_access(current_user, team_agent_id, "operator"):
+        if not _db.has_team_access(current_user, team_agent_id, "admin"):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this Team Agent")
         return session_manager.get_all_sessions(team_agent_id=team_agent_id)
 
-    accessible_team_ids = _db.get_accessible_team_ids(current_user, "operator")
+    accessible_team_ids = _db.get_accessible_team_ids(current_user, "admin")
     sessions = session_manager.get_all_sessions(team_agent_id=None)
     if accessible_team_ids is None:
         return sessions

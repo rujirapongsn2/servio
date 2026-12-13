@@ -158,7 +158,8 @@ class TwilioHelper(WebsocketHelper):
         # For phone, we ignore visual updates but still preserve audit history.
         if hasattr(event, "new_agent"):
             previous_agent_name = getattr(self.latest_agent, "name", None)
-            self.latest_agent = event.new_agent
+            from app.agent_execution import resumable
+            self.latest_agent = resumable(event.new_agent)
             self.analytics.track_handoff(previous_agent_name, getattr(self.latest_agent, "name", None))
         elif hasattr(event, "item"):
             item = event.item.to_input_item()
@@ -177,7 +178,8 @@ class TwilioHelper(WebsocketHelper):
 
     async def text_output_complete(self, output, is_done=False):
         if is_done:
-            self.latest_agent = output.last_agent
+            from app.agent_execution import resumable
+            self.latest_agent = resumable(output.last_agent)
             self.history = output.to_input_list()
             
             # Broadcast final Agent response to Session Manager

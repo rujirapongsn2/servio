@@ -23,6 +23,7 @@ function loadLayout() {
   vm.runInThisContext(`(function(require,exports){${source}\n})`)(name => {
     if (name === '@/lib/admin-locale') return adminLocale;
     if (name === '@/lib/team-context') return { TeamProvider: ({ children }) => children };
+    if (name === '@/lib/admin-session') return { installSessionGuard() {}, clearAdminSession() {}, tokenExpired: () => false, loginPathAfterExpiry: () => '/admin/login', useSessionExpiry() {} };
     if (name === '@/components/TeamSwitcher') return { default: () => null };
     if (name === '@/components/ui/Button') return { Button: props => React.createElement('button', props) };
     if (name === 'next/navigation') return { useRouter: () => ({ push() {} }), usePathname: () => '/admin/teams' };

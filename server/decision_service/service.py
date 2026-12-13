@@ -13,17 +13,30 @@ import threading
 from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, StringConstraints, ValidationError, model_validator
+from typing import Annotated
 
 from app.intent_contract import (
+    CONVERSATION_TOPICS, TOPIC_DECISION_INSTRUCTIONS, TOPIC_DECISION_PROFILE,
     DECISION_CRITERIA, DECISION_INSTRUCTIONS, DECISION_MAX_CONTEXT_BYTES,
-    DECISION_MODEL_SHA256, DECISION_PROFILE, valid_decision_result,
+    DECISION_MODEL_SHA256, DECISION_PROFILE, WorkflowChoiceSettings, valid_decision_result, workflow_question,
 )
 
 class IntentRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     schema_version: StrictInt = Field(ge=1, le=1)
     context: StrictStr = Field(min_length=1, max_length=DECISION_MAX_CONTEXT_BYTES)
+
+
+class WorkflowRequest(IntentRequest):
+    rule: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] | None
+    choice: WorkflowChoiceSettings | None = None
+
+    @model_validator(mode="after")
+    def one_question(self):
+        if self.rule is not None and self.choice is not None:
+            raise ValueError("Choose either a rule or Choice settings")
+        return self
 
 
 class MetalEngine:
@@ -43,6 +56,7 @@ class MetalEngine:
         options = decision.DecisionMakerOptions(base_options=BaseOptions(
             model_asset_path=str(model), delegate=BaseOptions.Delegate.GPU,
         ), max_num_tokens=4096)
+        self.choice_type = decision.ChoiceQuestion
         self.maker = decision.DecisionMaker.create_from_options(options)
         try:
             self.question = decision.ChoiceQuestion(
@@ -51,18 +65,42 @@ class MetalEngine:
             )
             self.maker.prewarm_choice(self.question)
             self.evaluate('user: ทดสอบการจำแนกสถานะบทสนทนา')
+            self.topic_question = decision.ChoiceQuestion(
+                criteria=CONVERSATION_TOPICS, instructions=TOPIC_DECISION_INSTRUCTIONS,
+                normalize_prior=True,
+            )
+            self.maker.prewarm_choice(self.topic_question)
+            self.evaluate_topic('user: มีส่วนลดไหมครับ')
+            criteria, instructions, _ = workflow_question(None)
+            self.workflow_choice = self.choice_type(criteria=criteria, instructions=instructions, normalize_prior=True)
+            self.maker.prewarm_choice(self.workflow_choice)
+            self.evaluate_workflow('user: ใช้เครื่องนี้อย่างไรครับ', None)
         except BaseException:
             self.maker.close()
             raise
 
     def evaluate(self, context):
-        result = self.maker.evaluate_choice(context, self.question)
+        return self._evaluate(context, self.question, topic=False)
+
+    def evaluate_topic(self, context):
+        return self._evaluate(context, self.topic_question, topic=True)
+
+    def evaluate_workflow(self, context, rule, *, choice=None):
+        spec = workflow_question(rule, choice)
+        criteria, instructions, _ = spec
+        question = self.workflow_choice if rule is None and choice is None else self.choice_type(
+            criteria=criteria, instructions=instructions, normalize_prior=True,
+        )
+        return self._evaluate(context, question, topic=False, workflow=spec)
+
+    def _evaluate(self, context, question, *, topic, workflow=None):
+        result = self.maker.evaluate_choice(context, question)
         payload = {
-            'schema_version': 1, 'profile': DECISION_PROFILE,
+            'schema_version': 1, 'profile': workflow[2] if workflow is not None else (TOPIC_DECISION_PROFILE if topic else DECISION_PROFILE),
             'selected_key': result.selected_key, 'confidence': result.confidence,
             'probabilities': dict(result.probabilities),
         }
-        if not valid_decision_result(payload):
+        if not valid_decision_result(payload, topic=topic, workflow=workflow):
             raise RuntimeError('Decision model produced invalid scores')
         return payload
 
@@ -111,8 +149,7 @@ def create_app(engine=None, *, api_key=None):
             'max_context_bytes': DECISION_MAX_CONTEXT_BYTES,
         }, status_code=200 if ready else 503)
 
-    @application.post('/v1/intent')
-    async def classify(request: Request):
+    async def classify(request: Request, *, topic: bool = False, workflow: bool = False):
         authorize(request)
         if not getattr(application.state, 'ready', False):
             raise HTTPException(503, 'Decision service unavailable')
@@ -120,11 +157,11 @@ def create_app(engine=None, *, api_key=None):
             raise HTTPException(400, 'Use application/json')
         body = bytearray()
         async for chunk in request.stream():
-            if len(body) + len(chunk) > 8192:
+            if len(body) + len(chunk) > (16384 if workflow else 8192):
                 raise HTTPException(413, 'Intent request too large')
             body.extend(chunk)
         try:
-            payload = IntentRequest.model_validate_json(body)
+            payload = (WorkflowRequest if workflow else IntentRequest).model_validate_json(body)
         except ValidationError:
             raise HTTPException(400, 'Invalid intent request') from None
         if not payload.context.strip() or len(payload.context.encode('utf-8')) > DECISION_MAX_CONTEXT_BYTES:
@@ -134,10 +171,17 @@ def create_app(engine=None, *, api_key=None):
 
         def infer():
             try:
-                result = application.state.engine.evaluate(payload.context)
+                engine = application.state.engine
+                if isinstance(payload, WorkflowRequest):
+                    kwargs = {"choice": payload.choice} if payload.choice is not None else {}
+                    result = engine.evaluate_workflow(payload.context, payload.rule, **kwargs)
+                else:
+                    evaluate = engine.evaluate_topic if topic else engine.evaluate
+                    result = evaluate(payload.context)
                 return JSONResponse(result)
             except Exception:
-                application.state.ready = False
+                if not workflow:
+                    application.state.ready = False
                 raise
             finally:
                 lane.release()
@@ -153,6 +197,18 @@ def create_app(engine=None, *, api_key=None):
             return await asyncio.shield(future)
         except Exception:
             raise HTTPException(503, 'Decision inference failed') from None
+
+    @application.post('/v1/intent')
+    async def classify_status(request: Request):
+        return await classify(request, topic=False)
+
+    @application.post('/v1/conversation-topic')
+    async def classify_topic(request: Request):
+        return await classify(request, topic=True)
+
+    @application.post('/v1/workflow-logic')
+    async def classify_workflow(request: Request):
+        return await classify(request, workflow=True)
 
     return application
 

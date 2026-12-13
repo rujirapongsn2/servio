@@ -9,7 +9,7 @@ from functools import partial
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from openai import AsyncOpenAI
-from agents import Agent, WebSearchTool, function_tool, OpenAIChatCompletionsModel
+from agents import Agent, WebSearchTool, function_tool, handoff, OpenAIChatCompletionsModel
 from agents.tool import UserLocation
 from app.softnix_api import query_softnix_genai, SoftnixAPIError
 from app import model_settings
@@ -900,11 +900,77 @@ def load_agents_from_db():
     return all_agents[agents_data[0]["id"]] if all_agents else starting_agent
 
 
+def scope_preview(instructions, limit):
+    text = (instructions or "").strip()
+    return text[:limit] + ("..." if len(text) > limit else "") or "No specific instructions provided."
+
+
+TEAM_ROUTER_TOOL = "transfer_to_servio_team_router"
+
+
+def runtime_copy(agent, **changes):
+    copy = agent.clone(**changes)
+    copy.__dict__.update({key: value for key, value in vars(agent).items() if key.startswith("_servio_")})
+    copy._servio_resume = agent
+    return copy
+
+
+def apply_team_response_policy(members, fallback, coordinator, routing_guide):
+    """Later turns start from whichever member answered last, so every member needs a way to reach the rest
+    of the team. That way is a router whose members cannot transfer again, so the edges this function adds
+    never form a cycle and the router is used at most once per turn. Member-to-member handoffs configured by
+    an admin are left as they are and can still form a cycle that only max_turns stops. Only agents that can
+    see the team's coverage may say the team cannot help."""
+    coverage = (
+        "Team members and what they cover:\n"
+        f"{routing_guide}\n"
+        "If no team member covers the request, say plainly that the team cannot help with that topic "
+        "and briefly say what the team does cover."
+    )
+    finals = [
+        runtime_copy(member, handoffs=[], instructions=(
+            (member.instructions or "")
+            + "\n\nThis request has already been routed to you, and you have no transfer tools for it. "
+            "Answer the user yourself in this turn. " + coverage
+        ))
+        for member in members
+    ]
+    router = runtime_copy(coordinator, handoffs=finals, instructions=(
+        coordinator.instructions
+        + "\n\nA member transferred this request back because it is outside that member's scope. "
+        "Route it to a different member that covers it, or to the fallback if none does."
+    ))
+    reroute = handoff(router, tool_name_override=TEAM_ROUTER_TOOL,
+                      tool_description_override="Send a request outside your scope to the team router.")
+    reroute._servio_agent = router
+    for member in members:
+        knowledge = (
+            "For questions about products or other information covered by your Knowledge tools, "
+            "call the relevant Knowledge tool before answering unless this turn already has the needed results. "
+            "If your Knowledge has no answer, say what information you could not find without guessing. "
+            if any(getattr(tool, "_servio_knowledge_bundle_id", None) is not None for tool in member.tools) else ""
+        )
+        policy = (
+            "\n\nTeam response policy: When you receive a handoff, you own the user's latest request. "
+            "For requests in your scope, answer the user yourself in this turn. "
+            f"{knowledge}"
+            "An inquiry about options, prices, or specifications is not an order. "
+            "When a request is outside your scope, silently call the actual transfer tool: "
+            "transfer directly to a colleague whose transfer tool you have and who covers it, "
+            f"otherwise call {TEAM_ROUTER_TOOL}. "
+            "Never end a turn with a promise or announcement of a transfer. "
+        )
+        policy += coverage if member is fallback else "Never tell the user that the team cannot help."
+        member.instructions = (member.instructions or "") + policy
+        member.handoffs = [*member.handoffs, reroute]
+
+
 def get_runtime_starting_agent(
     team_agent_id: Optional[int] = None,
     *,
     captured_team: Optional[Dict[str, Any]] = None,
     captured_agents: Optional[List[Dict[str, Any]]] = None,
+    team_policy: bool = True,
 ) -> Agent:
     """Resolve the runtime starting agent.
 
@@ -954,6 +1020,7 @@ def get_runtime_starting_agent(
             raise ValueError(f"Agent {a.get('id')} could not be prepared") from None
 
     # Second pass: resolve sub-agent to sub-agent handoffs and inject handoff instructions
+    instructions_by_id = {row["id"]: row.get("instructions") for row in db_agents_data}
     for a in db_agents_data:
         agent = all_agents.get(a["id"])
         if not agent:
@@ -970,10 +1037,9 @@ def get_runtime_starting_agent(
             print(f"[Handoff] Agent '{agent.name}' -> {[h.name for h in handoffs]}")
             # Inject handoff awareness into agent instructions so the LLM knows
             # it should use the transfer tool instead of answering out-of-scope questions itself
-            handoff_names = ", ".join(h.name for h in handoffs)
             handoff_details = "\n".join(
-                f"  - {h.name}: {(h.instructions[:120] + '...') if isinstance(h.instructions, str) and len(h.instructions) > 120 else h.instructions}"
-                for h in handoffs
+                f"  - {all_agents[target['id']].name}: {scope_preview(instructions_by_id.get(target['id']), 120)}"
+                for target in a.get("handoffs", []) if target["id"] in all_agents
             )
             agent.instructions = (
                 (agent.instructions or "")
@@ -1023,11 +1089,10 @@ def get_runtime_starting_agent(
             member_agent = all_agents.get(agent_data["id"])
             if not member_agent:
                 continue
-            raw_instructions = (agent_data.get("instructions") or "").strip()
-            instruction_preview = raw_instructions[:300] + ("..." if len(raw_instructions) > 300 else "")
+            instruction_preview = scope_preview(agent_data.get("instructions"), 300)
             default_label = " (default fallback)" if member_agent is default_member_agent else ""
             routing_lines.append(
-                f"- {member_agent.name}{default_label}: {instruction_preview or 'No specific instructions provided.'}"
+                f"- {member_agent.name}{default_label}: {instruction_preview}"
             )
 
         routing_guide = "\n".join(routing_lines)
@@ -1039,7 +1104,9 @@ def get_runtime_starting_agent(
             f"If the best match is unclear, transfer to {default_member_agent.name}.\n\n"
             "Team members:\n"
             f"{routing_guide}\n\n"
-            "After transferring, let the selected agent answer the user."
+            "Call the transfer tool without preamble or a customer-facing routing announcement. "
+            "The receiving member answers the user in the same turn. "
+            "For an unsupported category, route to the fallback so it can explain the team's coverage."
         )
         routing_model = default_member_agent.model
         override = model_settings.setting("COORDINATOR_MODEL")
@@ -1059,6 +1126,8 @@ def get_runtime_starting_agent(
             coordinator._servio_check = lambda: validate_runtime_access(runtime_team_agent_id, db_agents_data)
             for member in db_agents:
                 member._servio_check = coordinator._servio_check
+            if team_policy:
+                apply_team_response_policy(db_agents, default_member_agent, coordinator, routing_guide)
         return coordinator
 
     # Enrich instructions with dynamic agent list and routing hints

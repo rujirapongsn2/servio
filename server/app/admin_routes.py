@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Request, UploadFile, File, Response, Form
 import json
@@ -8,11 +9,22 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
 from app import database, model_settings, widget_theme, default_chat_models
 from app.auth import get_current_user, verify_password, create_access_token
+from app.convoflow import can_view_workspace_flows, router as convoflow_router
+from app.convohub_inbox import router as convohub_inbox_router
+from app.convohub_line import pilot_enabled, receive_webhook, router as convohub_line_router
+from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as convohub_line_setup_router
+from app.convohub_registry import router as convohub_registry_router
+from app.convohub_registry_line import public_router as convohub_registry_line_public, router as convohub_registry_line_router
+from app.convohub_whatsapp import public_router as convohub_whatsapp_public, router as convohub_whatsapp_router
+from app.convohub_whatsapp_media import router as convohub_whatsapp_media_router
+from app.convohub_whatsapp_send import router as convohub_whatsapp_send_router
+from app.omnichannel_consent import router as omnichannel_consent_router
 from app.db_config import get_db
 from app.models import (
     LoginRequest,
@@ -83,7 +95,27 @@ from app.orm_models import OKFImportJob, OKFBundle
 from app import knowledge_image_policy
 from app.okf_service import _bundle_available_to_team
 
+from app.workspace_teams import router as workspace_teams_router
+from app.convosight import can_view_convosight, router as convosight_router
+from app.convosight_sources import router as convosight_sources_router
+from app.workspace_access import public_router as workspace_invite_router, router as workspace_access_router
+from app.convohub_registry import workspace_account
+
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+router.include_router(convohub_inbox_router)
+router.include_router(convoflow_router)
+router.include_router(convohub_line_router)
+router.include_router(convohub_line_setup_router)
+router.include_router(convohub_registry_router)
+router.include_router(convohub_registry_line_router)
+router.include_router(convohub_whatsapp_router)
+router.include_router(convohub_whatsapp_media_router)
+router.include_router(convohub_whatsapp_send_router)
+router.include_router(omnichannel_consent_router)
+router.include_router(workspace_access_router)
+router.include_router(workspace_teams_router)
+router.include_router(convosight_router)
+router.include_router(convosight_sources_router)
 
 MAX_FILE_STORE_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
@@ -109,6 +141,36 @@ def require_team_access(current_user: str, team_agent_id: Optional[int], min_rol
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this Team Agent",
         )
+
+
+@dataclass(frozen=True)
+class TeamScope:
+    """Which conversations a legacy analytics read may cover."""
+    teams: List[int]
+    # Conversations recorded before teams existed have no team; like other legacy reads, they belong to the default team.
+    unassigned: bool
+
+    @property
+    def empty(self) -> bool:
+        return not self.teams and not self.unassigned
+
+    def sql(self, column: str) -> str:
+        return f"({column} = ANY(%s) OR (%s AND {column} IS NULL))"
+
+    def params(self) -> tuple:
+        return (self.teams, self.unassigned)
+
+
+def analytics_teams(current_user: str, team_agent_id: Optional[int]) -> Optional[TeamScope]:
+    """The requested team, else every team the user can view; None means every conversation."""
+    if team_agent_id is not None:
+        require_team_access(current_user, team_agent_id, "viewer")
+        return TeamScope([team_agent_id], False)
+    teams = database.get_accessible_team_ids(current_user, "viewer")
+    if teams is None:
+        return None
+    default = database.get_default_team_id()
+    return TeamScope(teams, default is not None and default in teams)
 
 
 def _require_resolved_team_access(current_user: str, team_agent_id: Optional[int], min_role: str = "viewer") -> int:
@@ -271,13 +333,16 @@ async def login(request: LoginRequest):
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    is_workspace_only = workspace_account(request.username)
     access_token = create_access_token(data={
         "sub": request.username,
+        "is_workspace_only": is_workspace_only,
         "is_super_admin": admin.get("is_super_admin", False),
     })
     return LoginResponse(
         access_token=access_token,
         username=request.username,
+        is_workspace_only=is_workspace_only,
         is_super_admin=admin.get("is_super_admin", False),
         is_operator_only=database.is_operator_only_user(request.username),
         is_viewer_only=database.is_viewer_only_user(request.username),
@@ -289,11 +354,16 @@ async def login(request: LoginRequest):
 async def get_current_user_info(current_user: str = Depends(get_current_user)):
     """Return current user info from JWT"""
     admin = database.get_admin_by_username(current_user)
+    workspace_only = workspace_account(current_user)
     return {
         "username": current_user,
+        "is_workspace_only": workspace_only,
+        "can_view_workspace_flows": bool(admin and can_view_workspace_flows(current_user)),
+        "can_view_convosight": bool(admin and can_view_convosight(current_user)),
         "is_super_admin": admin.get("is_super_admin", False) if admin else False,
         "is_operator_only": database.is_operator_only_user(current_user),
         "is_viewer_only": database.is_viewer_only_user(current_user),
+        "can_view_live_sessions": not workspace_only and database.has_any_team_role(current_user, "admin"),
         "can_manage_users": database.can_manage_users(current_user),
     }
 
@@ -414,8 +484,8 @@ async def get_intent_statistics(
     from app.session_manager import session_manager
     from app.intent_service import STANDARD_INTENT_GROUPS
 
-    require_team_access(current_user, team_agent_id, "viewer")
-    stats = session_manager.get_intent_statistics(team_agent_id=team_agent_id)
+    scope = analytics_teams(current_user, team_agent_id)
+    stats = session_manager.get_intent_statistics(team_ids=scope and scope.teams, include_unassigned=bool(scope and scope.unassigned))
 
     # Enrich with intent group metadata (color)
     intent_groups = []
@@ -765,6 +835,8 @@ async def delete_user(
     require_user_management_access(current_user)
     try:
         success = database.delete_admin(user_id)
+    except IntegrityError:
+        raise HTTPException(409, "Transfer resource ownership before removing this account") from None
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -2942,10 +3014,11 @@ async def update_channel_config(
             detail="Unsupported channel type"
         )
 
+    config = {key: value for key, value in request.config.items() if key not in LINE_OBSERVATIONS} if channel_type == "line" else request.config
     return database.upsert_channel_config(
         channel_type=channel_type,
         name=request.name,
-        config=request.config,
+        config=config,
         is_active=request.is_active,
         team_agent_id=team_agent_id,
     )
@@ -3112,9 +3185,12 @@ async def get_analytics_summary(
         period: 'today', 'week', 'month', or 'all'
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
-        summary = database.get_analytics_summary(period, team_agent_id=team_agent_id)
+        scope = analytics_teams(current_user, team_agent_id)
+        summary = database.get_analytics_summary(period, team_ids=scope and scope.teams,
+                                                 include_unassigned=bool(scope and scope.unassigned))
         return summary
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -3143,7 +3219,9 @@ async def get_conversations(
         topic: Filter by primary topic
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
+        teams = analytics_teams(current_user, team_agent_id)
+        if teams is not None and teams.empty:
+            return {"conversations": [], "total": 0, "limit": limit, "offset": offset}
         conn = database.get_db_connection()
         cursor = conn.cursor()
 
@@ -3188,9 +3266,9 @@ async def get_conversations(
             query += " AND ca.primary_topic = %s"
             params.append(topic)
 
-        if team_agent_id is not None:
-            query += " AND c.team_agent_id = %s"
-            params.append(team_agent_id)
+        if teams is not None:
+            query += " AND " + teams.sql("c.team_agent_id")
+            params.extend(teams.params())
 
         query += " ORDER BY c.started_at DESC LIMIT %s OFFSET %s"
         params.extend([limit, offset])
@@ -3222,9 +3300,9 @@ async def get_conversations(
         if topic:
             count_query += " AND ca.primary_topic = %s"
             count_params.append(topic)
-        if team_agent_id is not None:
-            count_query += " AND c.team_agent_id = %s"
-            count_params.append(team_agent_id)
+        if teams is not None:
+            count_query += " AND " + teams.sql("c.team_agent_id")
+            count_params.extend(teams.params())
 
         cursor.execute(count_query, count_params)
         total = cursor.fetchone()["count"]
@@ -3238,6 +3316,8 @@ async def get_conversations(
             "offset": offset
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         error_trace = traceback.format_exc()
@@ -3258,15 +3338,15 @@ async def get_conversation_detail(
     Get detailed conversation information including messages and analytics
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
+        teams = analytics_teams(current_user, team_agent_id)
         conn = database.get_db_connection()
         cursor = conn.cursor()
 
         # Get conversation metadata (PostgreSQL syntax)
-        if team_agent_id is not None:
+        if teams is not None:
             cursor.execute(
-                "SELECT * FROM conversations WHERE id = %s AND team_agent_id = %s",
-                (conversation_id, team_agent_id)
+                "SELECT * FROM conversations WHERE id = %s AND " + teams.sql("team_agent_id"),
+                (conversation_id, *teams.params())
             )
         else:
             cursor.execute(
@@ -3351,15 +3431,15 @@ async def get_analytics_trends(
         period: 'week' or 'month'
     """
     try:
-        require_team_access(current_user, team_agent_id, "viewer")
+        teams = analytics_teams(current_user, team_agent_id)
         conn = database.get_db_connection()
         cursor = conn.cursor()
 
         # Determine number of days
         days = 7 if period == "week" else 30
 
-        team_filter = " AND team_agent_id = %s" if team_agent_id is not None else ""
-        team_join_filter = " AND c.team_agent_id = %s" if team_agent_id is not None else ""
+        team_filter = " AND " + teams.sql("team_agent_id") if teams is not None else ""
+        team_join_filter = " AND " + teams.sql("c.team_agent_id") if teams is not None else ""
 
         # Daily conversation volume (PostgreSQL syntax)
         cursor.execute(
@@ -3372,7 +3452,7 @@ async def get_analytics_trends(
             GROUP BY DATE(started_at)
             ORDER BY date ASC
             """,
-            (team_agent_id,) if team_agent_id is not None else None
+            teams.params() if teams is not None else None
         )
         volume_rows = cursor.fetchall()
         daily_volume = [{"date": str(row["date"]) if row["date"] else None, "count": row["count"]} for row in volume_rows]
@@ -3390,7 +3470,7 @@ async def get_analytics_trends(
             GROUP BY DATE(c.started_at)
             ORDER BY date ASC
             """,
-            (team_agent_id,) if team_agent_id is not None else None
+            teams.params() if teams is not None else None
         )
         sentiment_rows = cursor.fetchall()
         daily_sentiment = [{"date": str(row["date"]) if row["date"] else None, "sentiment": round(row["avg_sentiment"], 2) if row["avg_sentiment"] else 0} for row in sentiment_rows]
@@ -3416,7 +3496,7 @@ async def get_analytics_trends(
             ORDER BY total_conversations DESC
             LIMIT 10
             """,
-            (team_agent_id,) if team_agent_id is not None else None
+            teams.params() if teams is not None else None
         )
         agent_rows = cursor.fetchall()
         agent_performance = []
@@ -3443,6 +3523,8 @@ async def get_analytics_trends(
             "agent_performance": agent_performance
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         error_trace = traceback.format_exc()
@@ -3577,6 +3659,8 @@ async def get_sessions_by_team(
 @router.delete("/conversations", response_model=MessageResponse)
 async def delete_conversations(current_user: str = Depends(get_current_user)):
     """Delete all conversation history (messages, analytics, summaries)."""
+    # It wipes every team's history, so only an administrator of the whole system may do it.
+    require_super_admin(current_user)
     try:
         result = database.delete_all_conversations()
         return MessageResponse(
@@ -3846,6 +3930,9 @@ async def get_provider_models(
 # ============================================================================
 
 public_router = APIRouter(prefix="/api/public", tags=["public"])
+public_router.include_router(convohub_registry_line_public)
+public_router.include_router(convohub_whatsapp_public)
+public_router.include_router(workspace_invite_router)
 
 
 @public_router.post("/channels/line/webhook")
@@ -3949,7 +4036,7 @@ async def facebook_messaging_webhook(request: Request):
 
 # Team-scoped channel webhooks
 @public_router.post("/teams/{team_slug}/channels/line/webhook")
-async def team_line_webhook(team_slug: str, request: Request):
+async def team_line_webhook(team_slug: str, request: Request, background: BackgroundTasks):
     """LINE webhook scoped to a specific Team Agent"""
     from app.messaging import get_line_client_from_db, handle_message as run_agent
 
@@ -3957,6 +4044,11 @@ async def team_line_webhook(team_slug: str, request: Request):
     team = database.get_team_agent_by_slug(team_slug)
     if not team:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
+
+    if pilot_enabled(team["id"]):
+        if team.get("status") != "active":
+            raise HTTPException(404, "Team not available")
+        return await receive_webhook(team["id"], request, background)
 
     body = await request.body()
     body_str = body.decode("utf-8")

@@ -11,7 +11,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from agents import Runner
-from app.agent_execution import execution_scope, run_agent
+from app.agent_execution import execution_scope, resumable, run_agent
 from app.agent_config import get_runtime_starting_agent
 from app.utils import is_text_output
 
@@ -75,7 +75,7 @@ async def handle_message(
     try:
         with execution_scope(agent):
             output = await run_agent(agent, conversation)
-        _conversations[key]["agent"] = output.last_agent
+        _conversations[key]["agent"] = resumable(output.last_agent)
         # Retain tool calls, outputs and handoffs as well as assistant prose.
         from app.tool_execution import redact
         from app.agent_execution import runtime_secrets

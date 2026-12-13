@@ -15,8 +15,8 @@ function ProductImage({ product }: { product: CarouselProduct }) {
 
 export function ProductCarousel({ presentation, onInquire, disabled, selection }: {
   presentation: ProductCarouselPresentation | KnowledgeProductCarouselPresentation;
-  onInquire: (productId: string) => void;
-  disabled: boolean;
+  onInquire?: (productId: string) => void;
+  disabled?: boolean;
   selection?: { ids: string[]; onToggle: (id: string) => void };
 }) {
   const rail = useRef<HTMLDivElement>(null);
@@ -58,7 +58,7 @@ export function ProductCarousel({ presentation, onInquire, disabled, selection }
     </div>
     <div id={railId} ref={rail} tabIndex={0} role="region" aria-label="เลื่อนดูสินค้า" className="flex gap-3 overflow-x-auto overscroll-x-contain snap-x snap-mandatory pb-3 focus-visible:outline-blue-500">
       {presentation.products.map((product) => <article key={product.id} className="w-[260px] max-w-[85%] shrink-0 snap-start flex flex-col rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 overflow-hidden">
-        <ProductImage product={product} />
+        <ProductImage key={product.image_url} product={product} />
         <div className="p-3 flex flex-col gap-2 flex-1 min-w-0">
           {selection && <label className="flex min-h-10 items-center gap-2 text-sm"><input type="checkbox" checked={selection.ids.includes(product.id)} disabled={!selection.ids.includes(product.id) && selection.ids.length >= 3} onChange={() => selection.onToggle(product.id)} aria-label={`เลือกเปรียบเทียบ ${product.title}`} />เปรียบเทียบ</label>}
           <h3 className="text-sm font-semibold break-words line-clamp-2">{product.title}</h3>
@@ -67,7 +67,7 @@ export function ProductCarousel({ presentation, onInquire, disabled, selection }
           {product.price_text && <div className="text-sm font-semibold break-words">{product.price_text}</div>}
           <div className="mt-auto pt-2 flex flex-col gap-2">
             <button type="button" className="rounded-lg border px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-blue-500" onClick={(event) => { returnFocus.current = event.currentTarget; setSelected(product); }} aria-label={`ดูรายละเอียด ${product.title}`}>ดูรายละเอียด</button>
-            <button type="button" className="rounded-lg bg-blue-600 text-white px-3 py-2 text-sm disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-blue-500" disabled={disabled} onClick={() => onInquire(product.id)} aria-label={`สอบถามสินค้านี้ ${product.title}`}>สอบถามสินค้านี้</button>
+            {onInquire && <button type="button" className="rounded-lg bg-blue-600 text-white px-3 py-2 text-sm disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-blue-500" disabled={disabled} onClick={() => onInquire(product.id)} aria-label={`สอบถามสินค้านี้ ${product.title}`}>สอบถามสินค้านี้</button>}
           </div>
         </div>
       </article>)}
@@ -80,7 +80,7 @@ export function ProductCarousel({ presentation, onInquire, disabled, selection }
         <dl className="mt-4 text-sm space-y-2">{selected.part_number && <div><dt className="text-gray-500">{"asset_id" in selected ? "รหัสสินค้า / สี" : "รหัสสินค้า"}</dt><dd className="break-all">{selected.part_number}</dd></div>}{selected.brand && <div><dt className="text-gray-500">ยี่ห้อ</dt><dd>{selected.brand}</dd></div>}{selected.price_text && <div><dt className="text-gray-500">ราคา</dt><dd>{selected.price_text}</dd></div>}</dl>
         {selected.description && <p className="mt-4 text-sm whitespace-pre-wrap break-words">{selected.description}</p>}
         {selected.detail_url && <a href={selected.detail_url} target="_blank" rel="noopener noreferrer" className="block mt-4 text-blue-600 underline text-sm">เปิดหน้าสินค้า</a>}
-        <button type="button" disabled={disabled} className="mt-4 w-full rounded-lg bg-blue-600 text-white px-3 py-2 text-sm disabled:opacity-50" onClick={() => { onInquire(selected.id); closeDetails(); }}>สอบถามสินค้านี้</button>
+        {onInquire && <button type="button" disabled={disabled} className="mt-4 w-full rounded-lg bg-blue-600 text-white px-3 py-2 text-sm disabled:opacity-50" onClick={() => { onInquire(selected.id); closeDetails(); }}>สอบถามสินค้านี้</button>}
       </div>}
     </dialog>
   </section>;

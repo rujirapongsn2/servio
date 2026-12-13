@@ -352,7 +352,7 @@ def socket_runtime(monkeypatch):
     node.decorator_list = []
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), node], type_ignores=[])
     globals_ = {"Query": lambda *_: None, "asyncio": asyncio, "session_manager": manager, "uuid": __import__('uuid'),
-        "trace": lambda *_: nullcontext(), "get_runtime_starting_agent": lambda *_: RuntimeAgent(name="Test"),
+        "trace": lambda *_, **__: nullcontext(), "get_runtime_starting_agent": lambda *_: RuntimeAgent(name="Test"),
         "WebsocketHelper": utils.WebsocketHelper, "Workflow": Workflow, "WebSocketDisconnect": WebSocketDisconnect,
         "is_sync_message": utils.is_sync_message, "is_new_text_message": utils.is_new_text_message,
         "process_inputs": utils.process_inputs}
@@ -499,7 +499,13 @@ def test_manual_mode_records_input_without_automated_cards(socket_runtime, monke
     monkeypatch.setattr(rt.utils, "search_image", slow_search)
 
     async def set_manual(_):
-        rt.manager.sessions[rt.connections[0].session_id] = SimpleNamespace(mode="AI" if inflight else "MANUAL")
+        from app.session_manager import SessionInfo
+
+        session_id = rt.connections[0].session_id
+        rt.manager.sessions[session_id] = SessionInfo(
+            session_id=session_id, start_time=0, last_message_time=0,
+            mode="AI" if inflight else "MANUAL",
+        )
         return caption_request(caption).model_dump()
 
     async def finish(socket):
@@ -727,7 +733,11 @@ def test_caption_is_one_user_turn_in_history_analytics_and_monitoring(socket_run
         users = [item["content"] for item in history if item["role"] == "user"]
         assert len(users) == 1 and "blue shelves" in users[0]
         assert received == ["blue shelves"] and rt.workflows == []
-        assert [call.kwargs["content"] for call in tracked.call_args_list if call.kwargs["role"] == "user"] == users
+        user_calls = [call.kwargs for call in tracked.call_args_list if call.kwargs["role"] == "user"]
+        assert [call["content"] for call in user_calls] == users
+        from app.convohub_media import preview_bytes
+        assert preview_bytes(user_calls[0]["image_preview"]).startswith(b"\xff\xd8")
+        assert "convohub_image" not in str(socket.sent)
         assert rt.manager.update_session.await_args_list[0].args[1]["content"] == users[0]
         assert rt.manager.update_session.await_count == 2
         return {"type": "history.update", "inputs": []}

@@ -3,6 +3,7 @@ import React from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { normalizeMarkdownForChat } from "@/lib/markdown";
+import { findServioSticker, ServioSticker } from "@/components/messages/ServioSticker";
 
 type CustomLinkProps = {
   href?: string;
@@ -23,9 +24,16 @@ type TextMessageProps = {
   text: string;
   isUser: boolean;
   collapsed?: boolean;
+  locale?: "th" | "en";
 };
 
-export function TextMessage({ text, isUser, collapsed = false }: TextMessageProps) {
+export function TextMessage({ text, isUser, collapsed = false, locale = "th" }: TextMessageProps) {
+  const sticker = findServioSticker(text);
+  if (sticker) {
+    return <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+      <ServioSticker sticker={sticker} thai={locale === "th"} />
+    </div>;
+  }
   const displayText = isUser ? text : normalizeMarkdownForChat(text);
 
   return (

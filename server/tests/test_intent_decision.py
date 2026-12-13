@@ -5,8 +5,8 @@ import json
 import httpx
 import pytest
 
-from app.intent_contract import DECISION_PROFILE, INTENT_COLORS
-from app.intent_decision import classify_intent
+from app.intent_contract import DECISION_PROFILE, INTENT_COLORS, WorkflowChoiceSettings, workflow_question
+from app.intent_decision import DecisionUnavailable, classify_intent, classify_workflow_context
 
 
 GROUP = "Smooth Resolution"
@@ -59,6 +59,38 @@ def test_accepted_result_sends_dedicated_auth_and_versioned_context():
     assert json.loads(request.content) == {
         "schema_version": 1, "context": "user: ใช้งานได้แล้วครับ",
     }
+
+
+@pytest.mark.parametrize("threshold,result", [(.6, "shipping"), (.9, None)])
+def test_custom_choice_overrides_server_threshold_and_verifies_profile(threshold, result):
+    settings = WorkflowChoiceSettings.model_validate({
+        "options": [{"key": "shipping", "label": "การจัดส่ง", "criterion": "ถามค่าจัดส่ง"},
+                    {"key": "returns", "label": "คืนสินค้า"}],
+        "instructions": "จำแนกคำขอหลัก", "min_probability": threshold,
+    })
+    criteria, _, profile = workflow_question(None, settings)
+    assert criteria["shipping"] == "ถามค่าจัดส่ง"
+
+    def handler(request):
+        assert request.url.path == "/v1/workflow-logic"
+        sent = json.loads(request.content)
+        assert sent["rule"] is None
+        assert sent["choice"]["instructions"] == settings.instructions
+        assert sent["choice"]["options"][0]["key"] == "shipping"
+        assert "min_probability" not in sent["choice"]
+        return httpx.Response(200, json={
+            "schema_version": 1, "profile": profile, "selected_key": "shipping", "confidence": .9,
+            "probabilities": {"shipping": .8, "returns": .15, "uncertain": .05},
+        })
+
+    assert asyncio.run(classify_workflow_context(
+        "user: ขอทราบค่าจัดส่ง", choice=settings, transport=httpx.MockTransport(handler),
+    )) == result
+    with pytest.raises(DecisionUnavailable):
+        asyncio.run(classify_workflow_context(
+            "user: ขอทราบค่าจัดส่ง", choice=settings,
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response())),
+        ))
 
 
 @pytest.mark.parametrize("name,value", [

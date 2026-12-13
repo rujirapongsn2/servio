@@ -1,0 +1,214 @@
+"""Civil-time schedules and durable queue records for ConvoFlow."""
+from datetime import datetime, time, timedelta, timezone
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from sqlalchemy import ForeignKey, JSON, String, UniqueConstraint, false, func, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.orm_models import Base
+
+
+class ScheduleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    frequency: Literal["daily", "weekly"] = "daily"
+    local_time: Annotated[str, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] = "09:00"
+    timezone: Annotated[str, StringConstraints(max_length=64)] = "Asia/Bangkok"
+    weekday: Annotated[int, Field(ge=0, le=6)] = 0
+    missed_policy: Literal["backfill", "run_once", "coalesce", "skip"] = "backfill"
+    deliver: bool = False
+    revision: Annotated[int, Field(gt=0)]
+    generation: str | None = Field(None, max_length=32)
+
+    @field_validator("timezone")
+    @classmethod
+    def known_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("Use an IANA timezone.") from None
+        return value
+
+
+class Schedule(Base):
+    __tablename__ = "convoflow_schedules"
+
+    workflow_id: Mapped[int] = mapped_column(ForeignKey("convoflow_workflows.id", ondelete="CASCADE"), primary_key=True)
+    run_as_id: Mapped[int | None] = mapped_column(ForeignKey("admins.id", ondelete="SET NULL"))
+    revision: Mapped[int]
+    generation: Mapped[str] = mapped_column(String(32))
+    enabled: Mapped[bool]
+    paused_by_edit: Mapped[bool] = mapped_column(default=False, server_default=false())
+    frequency: Mapped[str] = mapped_column(String(8))
+    local_time: Mapped[str] = mapped_column(String(5))
+    timezone: Mapped[str] = mapped_column(String(64))
+    weekday: Mapped[int]
+    deliver: Mapped[bool]
+    missed_policy: Mapped[str] = mapped_column(String(16), server_default="skip")
+    next_at: Mapped[datetime | None] = mapped_column(index=True)
+
+
+LEASE = timedelta(minutes=5)
+STALL_AFTER = timedelta(minutes=10)
+MAX_EXECUTION = timedelta(minutes=30)
+RETRY_DELAYS = (timedelta(seconds=30), timedelta(minutes=2))
+REVIEW_STATES = ("failed", "partial", "blocked", "delivery_failed", "dead_letter", "unconfirmed", "delivery_issue", "interrupted")
+
+
+class Job(Base):
+    __tablename__ = "convoflow_jobs"
+    __table_args__ = (UniqueConstraint("workflow_id", "due_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workflow_id: Mapped[int] = mapped_column(ForeignKey("convoflow_workflows.id", ondelete="CASCADE"), index=True)
+    revision: Mapped[int]
+    generation: Mapped[str] = mapped_column(String(32))
+    actor_id: Mapped[int | None]
+    due_at: Mapped[datetime]
+    slot_reason: Mapped[str | None] = mapped_column(String(32))
+    merged_into_at: Mapped[datetime | None]
+    deliver: Mapped[bool]
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    started_at: Mapped[datetime | None]
+    claim_token: Mapped[str | None] = mapped_column(String(32))
+    heartbeat_at: Mapped[datetime | None]
+    last_progress_at: Mapped[datetime | None]
+    current_node: Mapped[str | None] = mapped_column(String(64))
+    input_count: Mapped[int | None]
+    next_page: Mapped[int] = mapped_column(default=0, server_default="0")
+    processed_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    reviewed_at: Mapped[datetime | None]
+    reviewed_by: Mapped[int | None]
+    retry_at: Mapped[datetime | None]
+    failures: Mapped[int] = mapped_column(default=0, server_default="0")
+    failure_reason: Mapped[str | None] = mapped_column(String(48))
+    model_started: Mapped[bool] = mapped_column(default=False, server_default=false())
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="SET NULL"))
+
+
+def stalled(job, now):
+    progress = job.last_progress_at or job.started_at
+    return job.status == "running" and bool(
+        (progress and progress <= now - STALL_AFTER)
+        or (job.started_at and job.started_at <= now - MAX_EXECUTION))
+
+
+def stalled_filter(now):
+    return (Job.status == "running") & (
+        (func.coalesce(Job.last_progress_at, Job.started_at) <= now - STALL_AFTER) | (Job.started_at <= now - MAX_EXECUTION))
+
+
+class WorkerPulse(Base):
+    """Latest successful check-in across workers sharing this queue."""
+
+    __tablename__ = "convoflow_worker_pulse"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    seen_at: Mapped[datetime]
+
+
+class AuditEvent(Base):
+    """Append-only execution metadata. Never persist payloads, credentials or exception text."""
+
+    __tablename__ = "convoflow_audit_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workflow_id: Mapped[int] = mapped_column(ForeignKey("convoflow_workflows.id", ondelete="CASCADE"), index=True)
+    revision: Mapped[int]
+    actor_id: Mapped[int | None]
+    job_id: Mapped[int | None] = mapped_column(index=True)
+    run_id: Mapped[int | None] = mapped_column(index=True)
+    at: Mapped[datetime]
+    due_at: Mapped[datetime | None]
+    stage: Mapped[str] = mapped_column(String(24))
+    node_id: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32))
+    reason: Mapped[str | None] = mapped_column(String(48))
+
+
+def audit_job(db, job, at, stage):
+    db.add(AuditEvent(workflow_id=job.workflow_id, revision=job.revision, actor_id=job.actor_id,
+                      job_id=job.id, run_id=job.run_id, at=at, due_at=job.due_at, stage=stage,
+                      status=job.status, reason=job.slot_reason if stage == "schedule" else job.failure_reason))
+
+
+class JobPage(Base):
+    """Frozen membership and committed per-message projections, never chat text."""
+
+    __tablename__ = "convoflow_job_pages"
+
+    job_id: Mapped[int] = mapped_column(ForeignKey("convoflow_jobs.id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(primary_key=True)
+    message_ids: Mapped[list[int]] = mapped_column(JSON)
+    results: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+
+
+class Delivery(Base):
+    __tablename__ = "convoflow_deliveries"
+
+    run_id: Mapped[int] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="CASCADE"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(24))
+    key: Mapped[str] = mapped_column(String(48))
+    started_at: Mapped[datetime]
+
+
+def next_occurrence(schedule: Schedule | ScheduleInput, after: datetime) -> datetime:
+    """Return the first eligible wall-clock time strictly after a naive UTC instant."""
+    zone = ZoneInfo(schedule.timezone)
+    local_day = after.replace(tzinfo=timezone.utc).astimezone(zone).date()
+    for offset in range(15):
+        day = local_day + timedelta(days=offset)
+        if schedule.frequency == "weekly" and day.weekday() != schedule.weekday:
+            continue
+        wall_time = datetime.combine(day, time.fromisoformat(schedule.local_time))
+        # Skip nonexistent DST times and use the first occurrence of repeated times.
+        utc = wall_time.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+        if utc.astimezone(zone).replace(tzinfo=None) == wall_time and utc.replace(tzinfo=None) > after:
+            return utc.replace(tzinfo=None)
+    raise ValueError("No scheduled occurrence found.")
+
+
+LATE_AFTER = timedelta(minutes=5)
+ACTIVE = ("queued", "running", "retrying")
+
+
+def record_slots(db, schedule: Schedule, now: datetime, *, owner_id, retiring=False):
+    """Advance the locked schedule and record each civil-time slot in the same transaction."""
+    if not schedule.enabled or schedule.next_at is None or schedule.next_at > now:
+        return
+    slots = []
+    while schedule.next_at <= now:
+        slots.append(schedule.next_at)
+        schedule.next_at = next_occurrence(schedule, schedule.next_at)
+    existing = set(db.scalars(select(Job.due_at).where(
+        Job.workflow_id == schedule.workflow_id, Job.due_at.between(slots[0], slots[-1]))))
+    slots = [slot for slot in slots if slot not in existing]
+    if not slots:
+        return
+    busy = db.scalar(select(Job.id).where(
+        Job.workflow_id == schedule.workflow_id, Job.status.in_(ACTIVE)).limit(1)) is not None
+    policy = schedule.missed_policy
+    latest = slots[-1]
+    jobs = []
+    for slot in slots:
+        late = slot <= now - LATE_AFTER
+        status, reason, target = "queued", "wait_previous" if busy else None, None
+        if retiring:
+            status, reason = "skipped", "schedule_changed"
+        elif policy == "skip" and late:
+            status, reason = "skipped", "late_skip"
+        elif policy == "run_once" and slot != latest:
+            status, reason = "skipped", "newer_slot"
+        elif policy == "coalesce" and slot != latest:
+            status, reason, target = "merged", "merged_into", latest
+        elif late or (len(slots) > 1 and policy != "skip"):
+            reason = policy
+        jobs.append(Job(actor_id=schedule.run_as_id or owner_id, workflow_id=schedule.workflow_id,
+                        revision=schedule.revision, generation=schedule.generation, due_at=slot,
+                        deliver=schedule.deliver, status=status, slot_reason=reason, merged_into_at=target))
+    db.add_all(jobs)
+    db.flush()
+    for job in jobs:
+        audit_job(db, job, now, "schedule")

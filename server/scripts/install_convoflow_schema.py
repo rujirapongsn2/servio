@@ -1,0 +1,85 @@
+"""Print ConvoFlow DDL, or install it in the selected PostgreSQL database with --apply."""
+import argparse
+import os
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex, CreateTable
+
+from app.convoflow import Run, StepRun, Workflow, WorkspaceWorkflow
+from app.convoflow_action import WorkspaceDestination
+from app.convoflow_artifacts import ArtifactFile
+from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Schedule, WorkerPulse
+
+TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, StepRun.__table__, Schedule.__table__, Job.__table__,
+          JobPage.__table__, Delivery.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__,
+          AuditEvent.__table__, WorkerPulse.__table__]
+SCHEDULE_ACTOR_UPGRADE = (
+    "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS run_as_id INTEGER REFERENCES admins(id) ON DELETE SET NULL"
+)
+
+
+QUEUE_UPGRADES = [
+    "ALTER TABLE convoflow_audit_events ADD COLUMN IF NOT EXISTS node_id VARCHAR(64)",
+    "ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
+    "ALTER TABLE convoflow_step_runs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
+    "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
+    "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS missed_policy VARCHAR(16) NOT NULL DEFAULT 'skip'",
+] + [
+    "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS " + column for column in (
+        "claim_token VARCHAR(32)", "heartbeat_at TIMESTAMP", "retry_at TIMESTAMP",
+        "failures INTEGER NOT NULL DEFAULT 0", "failure_reason VARCHAR(48)",
+        "model_started BOOLEAN NOT NULL DEFAULT false",
+        "slot_reason VARCHAR(32)", "merged_into_at TIMESTAMP",
+        "last_progress_at TIMESTAMP", "current_node VARCHAR(64)", "processed_count INTEGER NOT NULL DEFAULT 0",
+        "reviewed_at TIMESTAMP", "reviewed_by INTEGER", "input_count INTEGER", "next_page INTEGER NOT NULL DEFAULT 0",
+    )
+]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    schedule_status_upgrade = (
+        "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS paused_by_edit BOOLEAN NOT NULL DEFAULT false"
+    )
+    if not args.apply:
+        for table in TABLES:
+            print(CreateTable(table, if_not_exists=True).compile(dialect=postgresql.dialect()))
+            for index in sorted(table.indexes, key=lambda item: item.name):
+                print(CreateIndex(index, if_not_exists=True).compile(dialect=postgresql.dialect()))
+        print("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]';")
+        print(schedule_status_upgrade + ";")
+        print(SCHEDULE_ACTOR_UPGRADE + ";")
+        for statement in QUEUE_UPGRADES:
+            print(statement + ";")
+        return
+
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise SystemExit("Set DATABASE_URL to the verified Dev database before using --apply.")
+    engine = create_engine(database_url, hide_parameters=True)
+    try:
+        if engine.dialect.name != "postgresql":
+            raise SystemExit("ConvoFlow requires PostgreSQL.")
+        with engine.begin() as connection:
+            connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+            connection.execute(text("SELECT pg_advisory_xact_lock(2348418742)"))
+            Workflow.metadata.create_all(connection, tables=TABLES)
+            # create_all skips tables that already exist, so indexes added later are created here.
+            for table in TABLES:
+                for index in table.indexes:
+                    index.create(connection, checkfirst=True)
+            connection.execute(text("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]'"))
+            connection.execute(text(schedule_status_upgrade))
+            connection.execute(text(SCHEDULE_ACTOR_UPGRADE))
+            for statement in QUEUE_UPGRADES:
+                connection.execute(text(statement))
+    finally:
+        engine.dispose()
+    print("ConvoFlow schema is ready.")
+
+
+if __name__ == "__main__":
+    main()

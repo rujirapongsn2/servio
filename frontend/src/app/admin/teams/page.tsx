@@ -1,6 +1,7 @@
 "use client";
 
 import { useAdminLocale } from "@/lib/admin-locale";
+import { useLiveSessionAccess } from "@/lib/use-live-session-access";
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -61,6 +62,7 @@ interface ToolOption {
 
 export default function TeamsPage() {
   const { copy, locale } = useAdminLocale();
+  const canViewLiveSessions = useLiveSessionAccess();
   const router = useRouter();
   const { teams, loading: teamsLoading, refreshTeams, setSelectedTeamId } = useTeam();
   const [showCreate, setShowCreate] = useState(false);
@@ -277,8 +279,8 @@ export default function TeamsPage() {
         ]}
         actions={[
           { label: copy.channels, href: "/admin/tools/channels", variant: "outline" },
-          { label: copy.onlineAgents, href: "/admin/monitor", variant: "outline" },
-          { label: copy.analytics, href: "/admin/analytics", variant: "outline" },
+          ...(canViewLiveSessions ? [{ label: copy.liveSessions, href: "/admin/monitor", variant: "outline" as const }] : []),
+          { label: copy.analytics, href: "/admin/analytics/legacy", variant: "outline" },
         ]}
       />
 

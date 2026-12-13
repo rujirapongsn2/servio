@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -8,8 +8,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.intent_contract import (
-    DECISION_MAX_CONTEXT_BYTES,
-    valid_decision_result,
+    DECISION_MAX_CONTEXT_BYTES, WorkflowChoiceSettings,
+    valid_decision_result, workflow_question,
 )
 
 
@@ -23,7 +23,11 @@ class _Config:
     margin: float
 
 
-def _config() -> _Config | None:
+class DecisionUnavailable(Exception):
+    """Decision Maker could not provide a valid inference response."""
+
+
+def _config(path: str = "/v1/intent") -> _Config | None:
     if os.getenv("INTENT_DECISION_ENABLED", "").lower() not in {"true", "1"}:
         return None
     base = os.getenv("INTENT_DECISION_BASE_URL", "")
@@ -52,7 +56,7 @@ def _config() -> _Config | None:
             if not math.isfinite(value) or not minimum <= value <= maximum:
                 return None
             values.append(value)
-        return _Config(base.rstrip("/") + "/v1/intent", key, *values)
+        return _Config(base.rstrip("/") + path, key, *values)
     except (ValueError, httpx.InvalidURL):
         return None
 
@@ -90,10 +94,10 @@ def _unique_fields(pairs: list) -> dict:
     return result
 
 
-def _accepted(body: bytes, config: _Config) -> str | None:
+def _accepted(body: bytes, config: _Config, *, workflow: tuple | None = None) -> str | None:
     data = json.loads(body, object_pairs_hook=_unique_fields)
-    if not valid_decision_result(data):
-        return None
+    if not valid_decision_result(data, workflow=workflow):
+        raise DecisionUnavailable("Invalid Decision Maker response")
     probabilities = data["probabilities"]
     ordered = sorted(probabilities.values(), reverse=True)
     top, runner_up = ordered[:2]
@@ -106,13 +110,16 @@ def _accepted(body: bytes, config: _Config) -> str | None:
     return data["selected_key"]
 
 
-async def classify_intent(
-    history: list, *, transport: httpx.AsyncBaseTransport | None = None,
+async def _classify(
+    context: str, config: _Config, *,
+    transport: httpx.AsyncBaseTransport | None,
+    workflow: tuple | None = None, rule: str | None = None, choice: WorkflowChoiceSettings | None = None,
 ) -> str | None:
-    config = _config()
-    context = _context(history)
-    if config is None or context is None:
-        return None
+    payload = {"schema_version": 1, "context": context}
+    if workflow is not None:
+        payload["rule"] = rule
+    if choice is not None:
+        payload["choice"] = choice.model_dump(exclude_none=True, exclude={"min_confidence", "min_probability", "min_margin"})
     try:
         async with asyncio.timeout(config.timeout):
             async with httpx.AsyncClient(
@@ -122,15 +129,48 @@ async def classify_intent(
                 async with client.stream(
                     "POST", config.url,
                     headers={"Authorization": f"Bearer {config.key}"},
-                    json={"schema_version": 1, "context": context},
+                    json=payload,
                 ) as response:
                     if response.status_code != 200:
-                        return None
+                        raise DecisionUnavailable("Decision Maker request failed")
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(body) + len(chunk) > 8192:
-                            return None
+                            raise DecisionUnavailable("Decision Maker response too large")
                         body.extend(chunk)
-                    return _accepted(bytes(body), config)
+                    return _accepted(bytes(body), config, workflow=workflow)
     except (httpx.HTTPError, TimeoutError, ValueError, UnicodeError, OverflowError, RecursionError):
+        raise DecisionUnavailable("Decision Maker request failed") from None
+
+
+async def classify_intent(
+    history: list, *, transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    config = _config()
+    context = _context(history)
+    if config is None or context is None:
         return None
+    try:
+        return await _classify(context, config, transport=transport)
+    except DecisionUnavailable:
+        return None
+
+
+async def classify_workflow_context(
+    context: str, rule: str | None = None, *, choice: WorkflowChoiceSettings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    config = _config("/v1/workflow-logic")
+    if config is None:
+        raise DecisionUnavailable("Decision Maker configuration unavailable")
+    if choice is not None:
+        if rule is not None:
+            raise DecisionUnavailable("A workflow decision uses either a rule or choices")
+        config = replace(
+            config,
+            confidence=config.confidence if choice.min_confidence is None else choice.min_confidence,
+            probability=config.probability if choice.min_probability is None else choice.min_probability,
+            margin=config.margin if choice.min_margin is None else choice.min_margin,
+        )
+    return await _classify(context, config, transport=transport,
+                           workflow=workflow_question(rule, choice), rule=rule, choice=choice)

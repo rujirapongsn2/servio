@@ -1,0 +1,682 @@
+import { isRow } from "@/lib/convohub-inbox";
+
+export type StepKind = "manual" | "source" | "window" | "keyword" | "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts";
+type StepBase = { id: string; x: number; y: number };
+export type ChoiceOption = { key: string; label: string; criterion: string };
+export type ChoiceDecision = {
+  options: ChoiceOption[];
+  instructions: string;
+  min_confidence: number | null;
+  min_probability: number | null;
+  min_margin: number | null;
+};
+export const maxMessageThreshold = 2_147_483_647;
+export type ConditionRule =
+  | { kind: "count"; minimum: number }
+  | { kind: "keyword"; term: string; match: "contains" | "not_contains" }
+  | { kind: "branch"; node_id: string | null; branch: string | null };
+export type ConditionGroup = { operator: "all" | "any"; rules: ConditionRule[] };
+export type Step = StepBase & (
+  | { kind: "manual" }
+  | { kind: "source"; channel_id: number | null; thread_id: number | null }
+  | { kind: "window"; days: 1 | 7 }
+  | { kind: "keyword"; words: string[]; match: "any" | "all" }
+  | { kind: "semantic"; rule: string }
+  | { kind: "choice"; decision: ChoiceDecision | null }
+  | { kind: "condition"; minimum: number; conditions: ConditionGroup | null }
+  | { kind: "summary"; language: "th" | "en"; focus: string }
+  | { kind: "action"; integration_id: number | null; integration_version: string }
+  | { kind: "artifacts"; formats: ArtifactFormat[] }
+);
+export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
+export type WorkflowScope = { workspaceId: number; channelId: number };
+export type WorkflowActivity = {
+  reviewCount: number;
+  schedule: { enabled: boolean; pausedByEdit: boolean; nextAt: string | null } | null;
+  lastRunAt: string | null;
+  lastJob: { status: string; at: string } | null;
+};
+export type Workflow = { id: number; name: string; revision: number; definition: Definition; scope?: WorkflowScope; activity?: WorkflowActivity };
+
+export const missedPolicies = ["backfill", "run_once", "coalesce", "skip"] as const;
+export type MissedPolicy = typeof missedPolicies[number];
+
+export function missedPolicy(value: unknown): MissedPolicy {
+  return missedPolicies.find(policy => policy === value) ?? "skip";
+}
+
+export function scheduleRows(value: unknown) {
+  return Array.isArray(value) ? value.flatMap(item =>
+    isRow(item) && id(item.id) && typeof item.status === "string" && typeof item.at === "string"
+      ? [{ id: item.id, status: jobStatus(item.status, item.lease_expired, item.stalled), at: item.at,
+        runId: id(item.run_id) ? item.run_id : null,
+        mergedInto: typeof item.merged_into_at === "string" ? item.merged_into_at : null,
+        failures: typeof item.failures === "number" ? item.failures : 0,
+        reason: typeof item.reason === "string" ? item.reason : null }] : []) : [];
+}
+
+export function jobStatus(status: string, expired: unknown, stalled?: unknown) {
+  if (status === "running" && expired !== true && stalled === true) return "stalled";
+  return status === "running" && expired === true ? "lease_expired" : status;
+}
+
+function parseActivity(value: unknown): WorkflowActivity | undefined {
+  if (!isRow(value)) return undefined;
+  const schedule = isRow(value.schedule) && typeof value.schedule.enabled === "boolean" ? {
+    enabled: value.schedule.enabled, pausedByEdit: value.schedule.paused_by_edit === true,
+    nextAt: typeof value.schedule.next_at === "string" ? value.schedule.next_at : null,
+  } : null;
+  const lastJob = isRow(value.last_job) && typeof value.last_job.status === "string" && typeof value.last_job.at === "string"
+    ? { status: jobStatus(value.last_job.status, value.last_job.lease_expired, value.last_job.stalled), at: value.last_job.at } : null;
+  return { schedule, lastJob, reviewCount: id(value.review_count) ? value.review_count : 0, lastRunAt: typeof value.last_run_at === "string" ? value.last_run_at : null };
+}
+export type RunNodeStatus = "running" | "succeeded" | "skipped" | "failed" | "partial" | "preview";
+export type RunNodeProgress = { id: string; status: RunNodeStatus; branches: string[] };
+
+export function parseNodeProgress(value: unknown): RunNodeProgress {
+  if (!isRow(value) || typeof value.node_id !== "string" || !Array.isArray(value.branches)
+    || !value.branches.every((branch: unknown): branch is string => typeof branch === "string")) {
+    throw new Error("Invalid execution status");
+  }
+  const status = value.status;
+  if (status !== "running" && status !== "succeeded" && status !== "skipped"
+    && status !== "failed" && status !== "partial" && status !== "preview") throw new Error("Invalid execution status");
+  return { id: value.node_id, status, branches: value.branches };
+}
+
+export const artifactFormats = ["md", "docx", "pdf", "html", "xlsx"] as const;
+export type ArtifactFormat = typeof artifactFormats[number];
+
+function isArtifactFormat(value: unknown): value is ArtifactFormat {
+  return artifactFormats.some(format => format === value);
+}
+
+function parseArtifactFiles(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid artifact files");
+  return value.map((file: unknown) => {
+    if (!isRow(file) || !isArtifactFormat(file.format) || !id(file.size)) throw new Error("Invalid artifact file");
+    return { format: file.format, size: file.size };
+  });
+}
+
+export function parseArtifactHistory(value: unknown) {
+  if (!isRow(value) || !Array.isArray(value.items) || !(value.next_before === null || id(value.next_before))) {
+    throw new Error("Invalid artifact history");
+  }
+  const items = value.items.map((item: unknown) => {
+    if (!isRow(item) || !id(item.run_id) || typeof item.at !== "string") throw new Error("Invalid artifact run");
+    return { runId: item.run_id, at: item.at, files: parseArtifactFiles(item.files) };
+  });
+  return { items, next: value.next_before };
+}
+
+function parseArtifacts(value: unknown) {
+  if (!isRow(value) || typeof value.status !== "string" || !Array.isArray(value.failed)
+    || !value.failed.every(isArtifactFormat)) throw new Error("Invalid artifacts");
+  return { status: value.status, files: parseArtifactFiles(value.files), failed: value.failed };
+}
+
+export function id(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function parseThreshold(value: unknown) {
+  if (value == null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) throw new Error("Invalid Choice threshold");
+  return value;
+}
+
+function parseChoiceDecision(value: unknown): ChoiceDecision | null {
+  if (value == null) return null;
+  if (!isRow(value) || !Array.isArray(value.options) || typeof value.instructions !== "string") {
+    throw new Error("Invalid Choice settings");
+  }
+  const options = value.options.map((option: unknown) => {
+    if (!isRow(option) || typeof option.key !== "string" || typeof option.label !== "string" || typeof option.criterion !== "string") {
+      throw new Error("Invalid Choice option");
+    }
+    return { key: option.key, label: option.label, criterion: option.criterion };
+  });
+  return {
+    options, instructions: value.instructions,
+    min_confidence: parseThreshold(value.min_confidence),
+    min_probability: parseThreshold(value.min_probability), min_margin: parseThreshold(value.min_margin),
+  };
+}
+
+function parseConditionRule(value: unknown): ConditionRule {
+  if (isRow(value)) {
+    if (value.kind === "count" && id(value.minimum) && value.minimum <= maxMessageThreshold) return { kind: "count", minimum: value.minimum };
+    if (value.kind === "keyword" && typeof value.term === "string" && (value.match === "contains" || value.match === "not_contains")) {
+      return { kind: "keyword", term: value.term, match: value.match };
+    }
+    if (value.kind === "branch" && (value.node_id === null || typeof value.node_id === "string") &&
+        (value.branch === null || typeof value.branch === "string")) {
+      return { kind: "branch", node_id: value.node_id, branch: value.branch };
+    }
+  }
+  throw new Error("Invalid If/Else condition");
+}
+
+function parseConditionGroup(value: unknown): ConditionGroup | null {
+  if (value == null) return null;
+  if (!isRow(value) || (value.operator !== "all" && value.operator !== "any") ||
+      !Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > 8) {
+    throw new Error("Invalid If/Else conditions");
+  }
+  return { operator: value.operator, rules: value.rules.map(parseConditionRule) };
+}
+export function parseChoiceDefaults(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid Choice defaults");
+  return value.map((option: unknown) => {
+    if (!isRow(option) || typeof option.key !== "string" || typeof option.criterion !== "string") throw new Error("Invalid Choice default");
+    return { key: option.key, criterion: option.criterion };
+  });
+}
+
+function parseStep(value: unknown): Step {
+  if (!isRow(value) || typeof value.id !== "string" || typeof value.x !== "number" || typeof value.y !== "number") {
+    throw new Error("Invalid workflow node");
+  }
+  const { id: key, x, y, kind } = value;
+  const base = { id: key, x, y };
+  switch (kind) {
+    case "manual": return { ...base, kind };
+    case "choice": return { ...base, kind, decision: parseChoiceDecision(value.decision) };
+    case "semantic":
+      if (typeof value.rule === "string") return { ...base, kind, rule: value.rule };
+      break;
+    case "artifacts":
+      if (Array.isArray(value.formats) && value.formats.every(isArtifactFormat)) return { ...base, kind, formats: value.formats };
+      break;
+    case "action":
+      if ((value.integration_id === null || id(value.integration_id)) && typeof value.integration_version === "string") {
+        return { ...base, kind, integration_id: value.integration_id, integration_version: value.integration_version };
+      }
+      break;
+    case "summary":
+      if ((value.language === "th" || value.language === "en") && typeof value.focus === "string") {
+        return { ...base, kind, language: value.language, focus: value.focus };
+      }
+      break;
+    case "condition":
+      if (id(value.minimum)) return { ...base, kind, minimum: value.minimum, conditions: parseConditionGroup(value.conditions) };
+      break;
+    case "source":
+      if ((value.channel_id === null || id(value.channel_id)) && (value.thread_id === null || id(value.thread_id))) {
+        return { ...base, kind, channel_id: value.channel_id, thread_id: value.thread_id };
+      }
+      break;
+    case "window":
+      if (value.days === 1 || value.days === 7) return { ...base, kind, days: value.days };
+      break;
+    case "keyword":
+      if (Array.isArray(value.words) && value.words.every((word: unknown): word is string => typeof word === "string")
+        && (value.match === "any" || value.match === "all")) return { ...base, kind, words: value.words, match: value.match };
+  }
+  throw new Error("Invalid node settings");
+}
+
+export function parseWorkflow(value: unknown): Workflow {
+  if (!isRow(value) || !id(value.id) || !id(value.revision) || typeof value.name !== "string"
+    || !isRow(value.definition) || value.definition.version !== 1 || !Array.isArray(value.definition.nodes)
+    || !Array.isArray(value.definition.edges)) throw new Error("Invalid workflow");
+  const edges = value.definition.edges.map((edge: unknown) => {
+    if (!isRow(edge) || typeof edge.source !== "string" || typeof edge.target !== "string") throw new Error("Invalid connection");
+    return { source: edge.source, target: edge.target, branch: typeof edge.branch === "string" ? edge.branch : null };
+  });
+  const scoped = value.workspace_id !== undefined || value.channel_id !== undefined;
+  if (scoped && (!id(value.workspace_id) || !id(value.channel_id))) throw new Error("Invalid workflow scope");
+  const scope = id(value.workspace_id) && id(value.channel_id)
+    ? { workspaceId: value.workspace_id, channelId: value.channel_id } : undefined;
+  return { id: value.id, name: value.name, revision: value.revision,
+    definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges }, ...(scope && { scope }),
+    ...(value.activity !== undefined && { activity: parseActivity(value.activity) }) };
+}
+
+export function parseChannels(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid sources");
+  return value.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.name !== "string") throw new Error("Invalid source");
+    return { id: row.id, name: row.name };
+  });
+}
+
+export function parseScopes(value: unknown) {
+  if (!isRow(value) || typeof value.personal !== "boolean" || !Array.isArray(value.workspaces)) {
+    throw new Error("Invalid workflow scopes");
+  }
+  const workspaces = value.workspaces.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.name !== "string") throw new Error("Invalid workspace");
+    return { id: row.id, name: row.name, canManageDestinations: row.can_manage_destinations === true };
+  });
+  return { personal: value.personal, workspaces };
+}
+
+export function parseRecentRuns(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid run list");
+  return value.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || !id(row.revision) || typeof row.at !== "string") throw new Error("Invalid run");
+    return { id: row.id, revision: row.revision, at: row.at };
+  });
+}
+
+export function parseRooms(value: unknown) {
+  if (!isRow(value) || !Array.isArray(value.items) || !(value.next_after === null || id(value.next_after))) {
+    throw new Error("Invalid rooms");
+  }
+  const items = value.items.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || !(row.name === null || typeof row.name === "string")
+      || !(row.kind === "group" || row.kind === "user")) throw new Error("Invalid room");
+    return { id: row.id, name: row.name, kind: row.kind };
+  });
+  return { items, next: value.next_after };
+}
+
+function parseMessages(rows: unknown[]) {
+  return rows.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.text !== "string" || typeof row.at !== "string"
+      || !(row.room === null || typeof row.room === "string") || !(row.kind === "group" || row.kind === "user")
+      || typeof row.href !== "string" || !/^\/admin\/convohub\?line_channel_id=\d+&thread_id=\d+&message_id=\d+$/.test(row.href)) {
+      throw new Error("Invalid message reference");
+    }
+    return { id: row.id, text: row.text, at: row.at, room: row.room, kind: row.kind, href: row.href };
+  });
+}
+
+export function runLabel(status: string, tr: (th: string, en: string) => string) {
+  switch (status) {
+    case "stalled": return tr("งานค้าง", "Stalled");
+    case "enabled": return tr("เปิด", "Enabled");
+    case "disabled": return tr("ปิด", "Disabled");
+    case "acknowledged": return tr("ตรวจแล้ว", "Reviewed");
+    case "lease_expired": return tr("Worker ขาดการติดต่อ", "Worker heartbeat lost");
+    case "retrying": return tr("รอลองใหม่", "Retry scheduled");
+    case "dead_letter": return tr("รอตรวจสอบ", "Needs review");
+    case "started": return tr("เริ่มแล้ว", "Started");
+    case "preview": return tr("ตัวอย่าง", "Preview");
+    case "sending": return tr("กำลังส่ง", "Sending");
+    case "sent": return tr("ส่งแล้ว", "Sent");
+    case "rejected": return tr("ปลายทางปฏิเสธ", "Rejected");
+    case "queued": return tr("รอรัน", "Queued");
+    case "running": return tr("กำลังรัน", "Running");
+    case "succeeded": return tr("สำเร็จ", "Completed");
+    case "failed": return tr("ล้มเหลว", "Failed");
+    case "blocked": return tr("ถูกระงับ", "Blocked");
+    case "skipped": return tr("ข้าม", "Skipped");
+    case "merged": return tr("รวมรอบ", "Merged");
+    case "interrupted": return tr("หยุดระหว่างรัน", "Interrupted");
+    case "delivery_issue": return tr("ตรวจสอบการส่ง", "Check delivery");
+    case "delivery_failed": return tr("ส่งไม่สำเร็จ", "Delivery failed");
+    case "unconfirmed": return tr("ยังยืนยันการส่งไม่ได้", "Delivery unconfirmed");
+    case "partial": return tr("ผลไม่ครบ", "Partial");
+    case "no_data": return tr("ไม่พบข้อความ", "No data");
+    case "no_match": return tr("ไม่ตรงเงื่อนไข", "No match");
+    default: return tr("ไม่ทราบสถานะ", "Unknown status");
+  }
+}
+
+export function runTone(status: string) {
+  switch (status) {
+    case "stalled": case "lease_expired": case "dead_letter":
+    case "rejected": case "failed": case "blocked": case "interrupted": case "delivery_failed":
+      return "text-danger";
+    case "retrying": case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
+      return "text-amber-800 dark:text-amber-300";
+    case "sent": case "succeeded": return "text-success";
+    default: return "text-fg-2";
+  }
+}
+
+export function parseRun(value: unknown) {
+  if (!isRow(value) || !id(value.id) || !id(value.revision) || typeof value.matched_count !== "number"
+    || typeof value.at !== "string" || typeof value.start_at !== "string" || typeof value.channel !== "string"
+    || !Array.isArray(value.messages)) throw new Error("Invalid run");
+  const messages = parseMessages(value.messages);
+  const logic = Array.isArray(value.logic) ? value.logic.map(parseLogic) : [];
+  const progress = Array.isArray(value.node_progress) ? value.node_progress.map(parseNodeProgress) : [];
+  return { logic, progress, status: typeof value.status === "string" ? value.status : "unknown", id: value.id, revision: value.revision, count: value.matched_count,
+    at: value.at, startAt: value.start_at, channel: value.channel, messages };
+}
+
+type SummaryStatus = "ready" | "no_evidence" | "unavailable" | "invalid_response" | "source_unavailable";
+
+function parseSummary(value: unknown) {
+  if (!isRow(value) || typeof value.limited !== "boolean" || !Array.isArray(value.points)) {
+    throw new Error("Invalid summary");
+  }
+  const status = value.status;
+  if (status !== "ready" && status !== "no_evidence" && status !== "unavailable"
+    && status !== "invalid_response" && status !== "source_unavailable") {
+    throw new Error("Invalid summary status");
+  }
+  const points = value.points.map((point: unknown) => {
+    if (!isRow(point) || typeof point.text !== "string"
+      || !Array.isArray(point.message_ids) || !point.message_ids.every(id)) throw new Error("Invalid summary point");
+    return { text: point.text, ids: point.message_ids };
+  });
+  const verifiedStatus: SummaryStatus = status;
+  return { status: verifiedStatus, points, limited: value.limited };
+}
+
+export function parseIntegrations(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid integrations");
+  return value.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.name !== "string" || typeof row.version !== "string") {
+      throw new Error("Invalid integration");
+    }
+    return { id: row.id, name: row.name, version: row.version };
+  });
+}
+
+export function parseDelivery(value: unknown): string {
+  if (!isRow(value) || typeof value.status !== "string") throw new Error("Invalid delivery");
+  return value.status;
+}
+
+function parseAction(value: unknown) {
+  const status = parseDelivery(value);
+  if (!isRow(value) || !isRow(value.arguments)) return { status, fields: null };
+  const fields = value.arguments;
+  if (typeof fields.report !== "string" || typeof fields.workflow_name !== "string"
+    || !id(fields.message_count)) throw new Error("Invalid report preview");
+  return { status, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
+}
+
+function parseCoverage(value: unknown) {
+  if (value == null) return null;
+  if (!isRow(value) || !id(value.total) || !id(value.incomplete) || value.incomplete > value.total
+    || !isRow(value.reasons)) throw new Error("Invalid message coverage");
+  const reasons = Object.entries(value.reasons).map(([reason, count]) => {
+    if (!id(count)) throw new Error("Invalid coverage count");
+    return { reason, count };
+  });
+  if (reasons.reduce((sum, item) => sum + item.count, 0) !== value.incomplete) throw new Error("Incomplete breakdown");
+  return { total: value.total, incomplete: value.incomplete, reasons };
+}
+
+function parseLogic(value: unknown) {
+  if (!isRow(value) || typeof value.node_id !== "string" || typeof value.skipped !== "boolean"
+    || (value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
+    || !Array.isArray(value.branches)) throw new Error("Invalid logic result");
+  const branches = value.branches.map((branch: unknown) => {
+    if (!isRow(branch) || typeof branch.key !== "string" || typeof branch.selected !== "boolean"
+      || typeof branch.room_count !== "number" || !Array.isArray(branch.message_ids)
+      || !branch.message_ids.every(id)) throw new Error("Invalid branch result");
+    return { key: branch.key, label: typeof branch.label === "string" ? branch.label : null,
+      count: typeof branch.message_count === "number" ? branch.message_count : branch.message_ids.length,
+      selected: branch.selected, rooms: branch.room_count, ids: branch.message_ids };
+  });
+  const kind: Extract<StepKind, "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
+  return { id: value.node_id, kind, skipped: value.skipped, branches, conditionGroup: value.condition_group === true,
+    coverage: parseCoverage(value.coverage),
+    inputCount: typeof value.input_count === "number" ? value.input_count : null,
+    summary: value.summary == null ? null : parseSummary(value.summary),
+    action: value.action == null ? null : parseAction(value.action),
+    artifacts: value.artifacts == null ? null : parseArtifacts(value.artifacts) };
+}
+
+export type StepResult = {
+  progress: RunNodeProgress;
+  skippedBy: string | null;
+  messages: ReturnType<typeof parseMessages>;
+  output: { kind: "chain"; matched: number; rooms: number } | { kind: "logic"; logic: ReturnType<typeof parseLogic> };
+};
+
+export function parseStepRun(value: unknown): StepResult {
+  if (!isRow(value) || !isRow(value.entry)) throw new Error("Invalid step result");
+  const { entry } = value;
+  const progress = parseNodeProgress(value.progress);
+  const skippedBy = typeof value.skipped_by === "string" ? value.skipped_by : null;
+  const messages = Array.isArray(value.messages) ? parseMessages(value.messages) : [];
+  if (entry.kind === "manual" || entry.kind === "source" || entry.kind === "window" || entry.kind === "keyword") {
+    if (typeof entry.input_count !== "number" || typeof entry.room_count !== "number") throw new Error("Invalid step result");
+    return { progress, skippedBy, messages, output: { kind: "chain", matched: entry.input_count, rooms: entry.room_count } };
+  }
+  return { progress, skippedBy, messages, output: { kind: "logic", logic: parseLogic(entry) } };
+}
+
+export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "summary", "action", "artifacts"];
+export const maxWorkflowNodes = 30;
+const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "summary"]);
+
+export function canAddStep(nodes: Step[], kind: StepKind) {
+  return nodes.length < maxWorkflowNodes && (repeatableKinds.has(kind) || !nodes.some(node => node.kind === kind));
+}
+
+export function stepNumber({ id, kind }: Pick<Step, "id" | "kind">) {
+  const prefix = `${kind}-`;
+  if (!id.startsWith(prefix)) return 1;
+  const suffix = id.slice(prefix.length);
+  const number = Number(suffix);
+  return /^\d{1,9}$/.test(suffix) && number >= 2 ? number : 1;
+}
+
+const outputs: Partial<Record<StepKind, string[]>> = {
+  semantic: ["match", "no_match", "uncertain", "error"],
+  choice: ["complaint", "product_info", "product_usage", "other", "uncertain", "error"],
+  condition: ["true", "false"],
+  summary: ["success", "artifacts"],
+  artifacts: [],
+  action: [],
+};
+
+type Translate = (thai: string, english: string) => string;
+
+export function nodeOutputs(step: Step) {
+  if (step.kind === "choice" && step.decision) {
+    return [...step.decision.options.map(option => option.key), "uncertain", "error"];
+  }
+  return outputs[step.kind];
+}
+
+const decisionKinds: StepKind[] = ["semantic", "choice", "condition", "summary"];
+
+export type ConnectionBlocker =
+  | { code: "self" | "manual_input" | "target_has_input" | "branch_used" | "action_input" | "artifacts_input"
+      | "summary_output" | "terminal" | "cycle" | "keyword_first" }
+  | { code: "order"; expected: StepKind[] };
+
+export function connectionBlocker(graph: Definition, sourceId: string, targetId: string, branch: string | null): ConnectionBlocker | null {
+  const source = graph.nodes.find(item => item.id === sourceId);
+  const target = graph.nodes.find(item => item.id === targetId);
+  if (!source || !target || source.id === target.id) return { code: "self" };
+  if (target.kind === "manual") return { code: "manual_input" };
+  if (source.kind === "action" || source.kind === "artifacts") return { code: "terminal" };
+  if (graph.edges.some(edge => edge.target === target.id)) return { code: "target_has_input" };
+  if (graph.edges.some(edge => edge.source === source.id && edge.branch === branch)) return { code: "branch_used" };
+  if (target.kind === "action") return source.kind === "summary" && branch === "success" ? null : { code: "action_input" };
+  if (target.kind === "artifacts") return source.kind === "summary" && branch === "artifacts" ? null : { code: "artifacts_input" };
+  if (source.kind === "summary") return { code: "summary_output" };
+  const branches = nodeOutputs(source);
+  if (branches) {
+    if (!nodeOutputs(target) || !branch || !branches.includes(branch)) return { code: "order", expected: decisionKinds };
+    const reachable = new Set([target.id]);
+    for (let i = 0; i < graph.nodes.length; i++) {
+      for (const edge of graph.edges) if (reachable.has(edge.source)) reachable.add(edge.target);
+    }
+    return reachable.has(source.id) ? { code: "cycle" } : null;
+  }
+  switch (source.kind) {
+    case "manual": return target.kind === "source" ? null : { code: "order", expected: ["source"] };
+    case "source": return target.kind === "window" ? null : { code: "order", expected: ["window"] };
+    case "window":
+      if (target.kind === "keyword") return null;
+      if (graph.nodes.some(node => node.kind === "keyword")) return { code: "keyword_first" };
+      return nodeOutputs(target) ? null : { code: "order", expected: ["keyword", ...decisionKinds] };
+    case "keyword": return nodeOutputs(target) ? null : { code: "order", expected: decisionKinds };
+  }
+  return { code: "order", expected: [] };
+}
+
+export const acceptedInputs: Record<StepKind, StepKind[]> = {
+  manual: [], source: ["manual"], window: ["source"], keyword: ["window"],
+  semantic: ["window", "keyword", "semantic", "choice", "condition"],
+  choice: ["window", "keyword", "semantic", "choice", "condition"],
+  condition: ["window", "keyword", "semantic", "choice", "condition"],
+  summary: ["window", "keyword", "semantic", "choice", "condition"],
+  action: ["summary"], artifacts: ["summary"],
+};
+
+export function nodeBranchName(step: Step, key: string, tr: Translate) {
+  if (step.kind === "condition" && conditionMinimum(step) === null) return conditionOutcomeName(key, tr);
+  return (step.kind === "choice" && step.decision?.options.find(option => option.key === key)?.label) || branchName(key, tr);
+}
+
+export function conditionMinimum(step: Extract<Step, { kind: "condition" }>) {
+  if (!step.conditions) return step.minimum;
+  const { rules } = step.conditions;
+  return rules.length === 1 && rules[0].kind === "count" ? rules[0].minimum : null;
+}
+
+export function conditionOutcomeName(key: string, tr: Translate) {
+  return key === "true" ? tr("ผ่านเงื่อนไข", "Conditions met") : tr("ไม่ผ่านเงื่อนไข", "Conditions not met");
+}
+
+export function upstreamBranchNodes(definition: Definition, nodeId: string) {
+  const byId = new Map(definition.nodes.map(node => [node.id, node]));
+  const incoming = new Map(definition.edges.map(edge => [edge.target, edge.source]));
+  const seen = new Set([nodeId]);
+  const sources: Step[] = [];
+  let id = incoming.get(nodeId);
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const node = byId.get(id);
+    if (node?.kind === "choice" || node?.kind === "semantic" || node?.kind === "condition") sources.push(node);
+    id = incoming.get(id);
+  }
+  return sources;
+}
+
+export function branchName(key: string, tr: Translate) {
+  switch (key) {
+    case "artifacts": return tr("เก็บไฟล์", "Save files");
+    case "success": return tr("ส่งรายงาน", "Send report");
+    case "match": return tr("ตรงเงื่อนไข", "Match");
+    case "no_match": return tr("ไม่ตรงเงื่อนไข", "No match");
+    case "uncertain": return tr("ยังตัดสินไม่ได้", "Uncertain");
+    case "error": return tr("AI ตอบไม่ได้ (ระบบขัดข้อง)", "Decision error");
+    case "complaint": return tr("ร้องเรียน", "Complaint");
+    case "product_info": return tr("ขอข้อมูลสินค้า", "Product information");
+    case "product_usage": return tr("ถามวิธีใช้สินค้า", "Product usage");
+    case "other": return tr("เรื่องอื่น", "Other");
+    case "true": return tr("ถึงจำนวนขั้นต่ำ", "Meets minimum");
+    case "false": return tr("ต่ำกว่าจำนวนขั้นต่ำ", "Below minimum");
+    default: return key;
+  }
+}
+
+export function newStep(kind: StepKind, nodes: Step[] = [], heights: Partial<Record<string, number>> = {}): Step {
+  const peers = nodes.filter(node => node.kind === kind);
+  const number = peers.length ? Math.max(...peers.map(stepNumber)) + 1 : 1;
+  const ids = new Set(nodes.map(node => node.id));
+  let next = number;
+  while (ids.has(next === 1 ? kind : `${kind}-${next}`)) next++;
+  // One column after the furthest earlier stage, so missing stages leave no empty columns.
+  const earlier = nodes.filter(node => order.indexOf(node.kind) < order.indexOf(kind));
+  const x = earlier.length ? Math.max(...earlier.map(node => node.x)) + 205 : 0;
+  // Below anything in this column, using measured heights so tall branch cards are cleared too.
+  const gap = 40, newHeight = 120;
+  let y = 50;
+  for (let hit = nodes.find(overlaps); hit; hit = nodes.find(overlaps)) y = hit.y + (heights[hit.id] ?? newHeight) + gap;
+  function overlaps(node: Step) {
+    return Math.abs(node.x - x) < 190 && y < node.y + (heights[node.id] ?? newHeight) + gap && node.y < y + newHeight + gap;
+  }
+  const base = { id: next === 1 ? kind : `${kind}-${next}`, x, y };
+  switch (kind) {
+    case "manual": return { ...base, kind };
+    case "source": return { ...base, kind, channel_id: null, thread_id: null };
+    case "window": return { ...base, kind, days: 1 };
+    case "keyword": return { ...base, kind, words: [], match: "any" };
+    case "semantic": return { ...base, kind, rule: "" };
+    case "choice": return { ...base, kind, decision: null };
+    case "condition": return { ...base, kind, minimum: 1, conditions: null };
+    case "summary": return { ...base, kind, language: "th", focus: "" };
+    case "action": return { ...base, kind, integration_id: null, integration_version: "" };
+    case "artifacts": return { ...base, kind, formats: ["md"] };
+  }
+}
+
+export function initialDefinition(): Definition {
+  return {
+    version: 1,
+    nodes: order.slice(0, 3).reduce<Step[]>((nodes, kind) => [...nodes, newStep(kind, nodes)], []),
+    edges: [{ source: "manual", target: "source", branch: null }, { source: "source", target: "window", branch: null }],
+  };
+}
+
+const COLUMN = 205;
+const ROW_GAP = 48;
+const LANE = 200;
+
+/**
+ * Lays each input tree out by depth; a node shares its first child's lane so the main path stays straight.
+ * "right" grows left to right (desktop); "down" grows top to bottom for narrow screens.
+ */
+export function arrangeSteps(graph: Definition, heights: Partial<Record<string, number>> = {}, direction: "right" | "down" = "right"): Definition {
+  const children = new Map<string, string[]>();
+  const branchOrder = (source: Step | undefined, branch: string | null) => {
+    const outputs = source ? nodeOutputs(source) : undefined;
+    return branch && outputs ? outputs.indexOf(branch) : 0;
+  };
+  const byId = new Map(graph.nodes.map(node => [node.id, node]));
+  for (const edge of [...graph.edges].sort((a, b) => branchOrder(byId.get(a.source), a.branch) - branchOrder(byId.get(b.source), b.branch))) {
+    children.set(edge.source, [...children.get(edge.source) ?? [], edge.target]);
+  }
+  const targets = new Set(graph.edges.map(edge => edge.target));
+  const roots = graph.nodes.filter(node => !targets.has(node.id))
+    .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.y - b.y);
+  const height = (id: string) => heights[id] ?? 96;
+  const laneSize = (id: string) => direction === "right" ? height(id) + ROW_GAP : LANE;
+  const placed = new Map<string, { depth: number; lane: number }>();
+  let cursor = direction === "right" ? 50 : 0;
+  function place(id: string, depth: number): number {
+    const kids = (children.get(id) ?? []).filter(kid => !placed.has(kid));
+    placed.set(id, { depth, lane: cursor });
+    const lanes = kids.map(kid => place(kid, depth + 1));
+    const lane = lanes.length ? lanes[0] : cursor;
+    placed.set(id, { depth, lane });
+    cursor = Math.max(cursor, lane + laneSize(id));
+    return lane;
+  }
+  for (const root of roots) place(root.id, 0);
+  for (const node of graph.nodes) if (!placed.has(node.id)) place(node.id, 0);
+  // Top-to-bottom rows are as tall as their tallest card.
+  const rowTop: number[] = [];
+  if (direction === "down") {
+    const tallest: number[] = [];
+    placed.forEach(({ depth }, id) => { tallest[depth] = Math.max(tallest[depth] ?? 0, height(id)); });
+    tallest.forEach((size, depth) => { rowTop[depth + 1] = (rowTop[depth] ?? 0) + (size ?? 0) + ROW_GAP; });
+    rowTop[0] = 0;
+  }
+  return { ...graph, nodes: graph.nodes.map(node => {
+    const { depth, lane } = placed.get(node.id)!;
+    return direction === "right" ? { ...node, x: depth * COLUMN, y: lane } : { ...node, x: lane, y: rowTop[depth] ?? 0 };
+  }) };
+}
+
+export function parseHealth(value: unknown) {
+  if (!isRow(value) || typeof value.required !== "boolean" || typeof value.status !== "string"
+    || !["missing", "stale", "healthy", "expired", "stalled", "overdue"].includes(value.status)) throw new Error("Invalid health");
+  const timestamp = (raw: unknown) => {
+    if (raw === null) return null;
+    if (typeof raw !== "string" || !Number.isFinite(Date.parse(raw))) throw new Error("Invalid time");
+    return raw;
+  };
+  const seen = timestamp(value.last_seen_at);
+  if (!seen && value.status === "healthy") throw new Error("Missing heartbeat");
+  return { status: value.status, required: value.required, seen, oldest: timestamp(value.oldest_at) };
+}
+
+export function parseAudit(value: unknown) {
+  if (!isRow(value) || !Array.isArray(value.events) || typeof value.more !== "boolean") throw new Error("Invalid history");
+  return { more: value.more, events: value.events.map(row => {
+    if (!isRow(row) || !id(row.id) || !id(row.revision) || typeof row.stage !== "string"
+      || typeof row.status !== "string" || typeof row.at !== "string") throw new Error("Invalid event");
+    return { id: row.id, revision: row.revision, stage: row.stage, status: row.status, at: row.at,
+      node: typeof row.node_id === "string" ? row.node_id : null,
+      due: typeof row.due_at === "string" ? row.due_at : null, reason: typeof row.reason === "string" ? row.reason : null,
+      actor: id(row.actor_id) ? row.actor_id : null, job: id(row.job_id) ? row.job_id : null,
+      run: id(row.run_id) ? row.run_id : null };
+  }) };
+}

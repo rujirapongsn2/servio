@@ -1697,7 +1697,10 @@ def get_conversation_messages(conversation_id: int) -> List[Dict[str, Any]]:
                 "agent_name": message.agent_name,
                 "content": message.content,
                 "timestamp": message.timestamp.isoformat() if message.timestamp else None,
-                "tool_calls": json.dumps(message.tool_calls) if message.tool_calls else None
+                "tool_calls": json.dumps(message.tool_calls) if message.tool_calls and not (
+                    isinstance(message.tool_calls, dict)
+                    and ("convohub_image" in message.tool_calls or "convohub_carousel" in message.tool_calls)
+                ) else None
             }
             for message in messages
         ]
@@ -1752,8 +1755,9 @@ def delete_all_conversations() -> Dict[str, int]:
         }
 
 
-def get_analytics_summary(period: str = 'today', team_agent_id: Optional[int] = None) -> Dict[str, Any]:
-    """Get analytics summary for dashboard"""
+def get_analytics_summary(period: str = 'today', team_agent_id: Optional[int] = None,
+                          team_ids: Optional[List[int]] = None, include_unassigned: bool = False) -> Dict[str, Any]:
+    """Get analytics summary for dashboard; team_ids, when given, limits it to those teams."""
     with get_db() as db:
         # Determine date filter based on period
         now = datetime.utcnow()
@@ -1773,6 +1777,9 @@ def get_analytics_summary(period: str = 'today', team_agent_id: Optional[int] = 
             ]
             if team_agent_id is not None:
                 filters.append(Conversation.team_agent_id == team_agent_id)
+            if team_ids is not None:
+                in_teams = Conversation.team_agent_id.in_(team_ids)
+                filters.append(or_(in_teams, Conversation.team_agent_id.is_(None)) if include_unassigned else in_teams)
             filters.extend(extra)
             return and_(*filters)
 
