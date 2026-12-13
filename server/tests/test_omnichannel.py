@@ -229,7 +229,7 @@ def test_reconcile_matches_convosight_and_reports_drift(session):
     assert before["match"] is False
     assert {channel["channel_id"]: channel["missing"] for channel in before["channels"]} == {
         ids["line_a"]: 7, ids["line_b"]: 1, ids["web"]: 3}
-    assert before["unscoped"] == {"registry_line_messages": 0, "web_chat_messages": 3}
+    assert before["unscoped"] == {"registry_line_messages": 0, "web_chat_messages": 3, "whatsapp_messages": 0}
 
     with session() as db:
         ledger.sync(db)
@@ -251,7 +251,8 @@ def test_reconcile_matches_convosight_and_reports_drift(session):
 def test_capabilities_cover_every_channel_without_unverified_policy():
     assert set(CAPABILITIES) == set(CHANNEL_TYPES)
     whatsapp = CAPABILITIES["whatsapp"]
-    assert (whatsapp.verified, whatsapp.session_window) == (False, None)
+    assert whatsapp.verified is False, "documented values stay unverified until a live test account confirms them"
+    assert not whatsapp.idempotent_send, "Meta documents no idempotency key, so a resend may duplicate"
     assert CAPABILITIES["line"].idempotent_send and not CAPABILITIES["web_chat"].idempotent_send
 
 

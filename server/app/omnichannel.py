@@ -78,9 +78,10 @@ CAPABILITIES: dict[ChannelType, Capabilities] = {
         channel_type="whatsapp",
         inbound=frozenset({"text", "image", "file", "audio", "video", "sticker", "location"}),
         outbound=frozenset({"text", "template"}),
-        receipts="read", requires_open_session=True, session_window=None,
+        receipts="read", requires_open_session=True, session_window=timedelta(hours=24),
         idempotent_send=False, templates=True, inbound_unsend=False, verified=False,
-        notes="Fixture only until P2.2. Confirm the service window, template rules and pricing in Meta docs first.",
+        notes="From Meta docs checked 2026-12-13 (Graph v27.0, docs/whatsapp-cloud-api.md). Outside the window only "
+              "approved templates may be sent. Not yet confirmed with a live test account.",
     ),
 }
 

@@ -12,6 +12,17 @@ UPGRADES = (
     "ALTER TABLE convohub_registry_line_messages ADD COLUMN IF NOT EXISTS sender_provider_id VARCHAR(33)",
     "ALTER TABLE convohub_channels ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP WITHOUT TIME ZONE",
     "ALTER TABLE convohub_registry_line_accounts ALTER COLUMN bot_id DROP NOT NULL",
+    # P2.2: replace the unnamed kind check (named by PostgreSQL) with a named one that allows WhatsApp.
+    """DO $$ DECLARE name text; BEGIN
+      FOR name IN SELECT conname FROM pg_constraint WHERE conrelid = 'convohub_channels'::regclass AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%facebook%' AND conname <> 'ck_convohub_channels_kind' LOOP
+        EXECUTE format('ALTER TABLE convohub_channels DROP CONSTRAINT %I', name);
+      END LOOP;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_convohub_channels_kind') THEN
+        ALTER TABLE convohub_channels ADD CONSTRAINT ck_convohub_channels_kind
+          CHECK (kind IN ('team_agent', 'line', 'facebook', 'whatsapp'));
+      END IF;
+    END $$""",
 )
 
 

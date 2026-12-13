@@ -27,7 +27,7 @@ class RegistryBase(DeclarativeBase):
 class HubChannel(RegistryBase):
     __tablename__ = "convohub_channels"
     __table_args__ = (
-        CheckConstraint("kind IN ('team_agent', 'line', 'facebook')"),
+        CheckConstraint("kind IN ('team_agent', 'line', 'facebook', 'whatsapp')", name="ck_convohub_channels_kind"),
         CheckConstraint("kind = 'team_agent' OR source_id IS NULL"),
         UniqueConstraint("source_id", name="uq_convohub_team_source"),
         UniqueConstraint("owner_id", "kind", "external_id", name="uq_convohub_owner_external"),
@@ -205,7 +205,8 @@ def require_source(username, source):
 def manage_channel(db, channel_id: int, username: str, *, owner_only=False):
     actor = principal(db, username)
     row = db.scalar(select(HubChannel).where(HubChannel.id == channel_id, HubChannel.deleted_at.is_(None)).with_for_update())
-    role = channel_role(db, row, actor, operator_only=workspace_only_request.get()) if row and not db.get(WorkspaceWebSource, row.id) else None
+    managed_here = row and row.kind != "whatsapp" and not db.get(WorkspaceWebSource, row.id)
+    role = channel_role(db, row, actor, operator_only=workspace_only_request.get()) if managed_here else None
     if role != "owner" and (owner_only or role != "manager"):
         raise HTTPException(404, "Channel not found")
     source = source_info(db, row.source_id)
@@ -220,6 +221,7 @@ def list_channels(username: str = Depends(get_current_user)):
         actor = principal(db, username)
         query = select(HubChannel, HubLineAccount.enabled, HubLineAccount.last_webhook_at).outerjoin(HubLineAccount).where(
             HubChannel.deleted_at.is_(None), HubChannel.id.not_in(select(WorkspaceWebSource.channel_id)),
+            HubChannel.kind != "whatsapp",
         )
         operator_only = workspace_only_request.get()
         workspace_channels = select(WorkspaceChannel.channel_id).join(Workspace).outerjoin(

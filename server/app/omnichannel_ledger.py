@@ -5,7 +5,7 @@ deletion there is never outlived by a copy. Reading paths still use the legacy t
 """
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 from sqlalchemy import JSON, Index, Integer, String, and_, delete, func, inspect, literal, or_, select, true
 from sqlalchemy.dialects import postgresql, sqlite
@@ -14,6 +14,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.convohub_line_attachments import LineAttachment
 from app.convohub_registry import HubChannel, RegistryBase, WorkspaceChannel, WorkspaceWebSource
 from app.convohub_registry_line import HubLineMessage, HubLineThread, WorkspaceLineReplyTeam
+from app.convohub_whatsapp import WhatsAppMessage, WhatsAppNumber, WhatsAppThread
 from app.convosight import COUNT_KEYS, report_ledger, utc_now, web_clock
 from app.omnichannel import ChannelType, ConversationEvent, MessageType
 from app.orm_models import Admin, Conversation, ConversationMessage
@@ -60,17 +61,19 @@ class ScopedChannel(NamedTuple):
 
 
 def scoped_channels(db: Session, workspace_id: int | None = None) -> list[ScopedChannel]:
-    """Workspace-owned LINE accounts and Web Chat sources. Other channels have no Workspace and stay out."""
+    """Workspace-owned LINE accounts, WhatsApp numbers and Web Chat sources. Other channels stay out."""
     query = (select(WorkspaceChannel.workspace_id, HubChannel.id, HubChannel.kind,
                     WorkspaceWebSource.api_key_id, WorkspaceWebSource.team_id)
              .join(HubChannel, HubChannel.id == WorkspaceChannel.channel_id)
              .outerjoin(WorkspaceWebSource, WorkspaceWebSource.channel_id == HubChannel.id)
+             .outerjoin(WhatsAppNumber, WhatsAppNumber.channel_id == HubChannel.id)
              .where(HubChannel.deleted_at.is_(None),
-                    or_(HubChannel.kind == "line", WorkspaceWebSource.enabled.is_(True))))
+                    or_(HubChannel.kind == "line", WorkspaceWebSource.enabled.is_(True),
+                        and_(HubChannel.kind == "whatsapp", WhatsAppNumber.phone_number_id.is_not(None)))))
     if workspace_id is not None:
         query = query.where(WorkspaceChannel.workspace_id == workspace_id)
-    return [ScopedChannel(row.workspace_id, row.id, "line" if row.kind == "line" else "web_chat",
-                          row.api_key_id, row.team_id)
+    kinds = {"line": "line", "whatsapp": "whatsapp", "team_agent": "web_chat"}
+    return [ScopedChannel(row.workspace_id, row.id, kinds[row.kind], row.api_key_id, row.team_id)
             for row in db.execute(query.order_by(HubChannel.id))]
 
 
@@ -144,14 +147,59 @@ def web_event(scope: ScopedChannel, row, zone) -> ConversationEvent:
     )
 
 
+# WhatsApp adapter -----------------------------------------------------------------------------------------
+
+def whatsapp_rows(scope: ScopedChannel):
+    return (select(WhatsAppMessage, WhatsAppThread.wa_id)
+            .join(WhatsAppThread, WhatsAppThread.id == WhatsAppMessage.thread_id)
+            .where(WhatsAppMessage.channel_id == scope.channel_id))
+
+
+def whatsapp_event(scope: ScopedChannel, row) -> ConversationEvent:
+    message: WhatsAppMessage = row.WhatsAppMessage
+    inbound = message.role == "user"
+    return ConversationEvent(
+        workspace_id=scope.workspace_id, channel_type="whatsapp", channel_id=scope.channel_id,
+        conversation_id=str(message.thread_id), event_key=f"whatsapp:{message.id}",
+        source_table=WhatsAppMessage.__tablename__, source_id=message.id,
+        provider_event_id=message.wamid, message_id=message.wamid, customer_ref=row.wa_id,
+        sender_type="customer" if inbound else "ai", operator_id=None, agent_ref=None,
+        message_type=message.message_type, occurred_at=message.occurred_at,
+        received_at=message.received_at if inbound else None, reply_to=None, delivery_status=message.status,
+        metadata={"media": message.media} if message.media else {},
+    )
+
+
+def web_mapper(scope: ScopedChannel):
+    zone = web_clock()
+    return lambda row: web_event(scope, row, zone)
+
+
 # Sync -----------------------------------------------------------------------------------------------------
 
+class Adapter(NamedTuple):
+    table: type
+    rows: Callable[[ScopedChannel], Any]
+    # Returns the row mapper for one channel, so per-run context such as the Web Chat clock is read once.
+    mapper: Callable[[ScopedChannel], Callable[[Any], ConversationEvent]]
+    in_convosight: bool
+
+
+ADAPTERS: dict[ChannelType, Adapter] = {
+    "line": Adapter(HubLineMessage, lambda scope: line_rows(scope.channel_id),
+                    lambda scope: lambda row: line_event(scope, row), True),
+    "web_chat": Adapter(ConversationMessage, web_rows, web_mapper, True),
+    # ConvoSight reads WhatsApp from P2.5; until then only source and ledger rows are compared.
+    "whatsapp": Adapter(WhatsAppMessage, whatsapp_rows, lambda scope: lambda row: whatsapp_event(scope, row), False),
+}
+
+
 def source_table(scope: ScopedChannel):
-    return HubLineMessage if scope.channel_type == "line" else ConversationMessage
+    return ADAPTERS[scope.channel_type].table
 
 
 def source_query(scope: ScopedChannel):
-    return line_rows(scope.channel_id) if scope.channel_type == "line" else web_rows(scope)
+    return ADAPTERS[scope.channel_type].rows(scope)
 
 
 def upsert(db: Session, events: Iterable[ConversationEvent], synced_at: datetime) -> int:
@@ -170,14 +218,14 @@ def sync_channel(db: Session, scope: ScopedChannel, *, batch: int = BATCH) -> di
     table = source_table(scope)
     query = source_query(scope)
     frozen = db.scalar(select(func.max(query.subquery().c.id)))
-    zone = web_clock() if scope.channel_type == "web_chat" else None
+    to_event = ADAPTERS[scope.channel_type].mapper(scope)
     synced_at = utc_now()
     cursor, written = 0, 0
     while frozen is not None:
         rows = db.execute(query.where(table.id > cursor, table.id <= frozen).order_by(table.id).limit(batch)).all()
         if not rows:
             break
-        events = [line_event(scope, row) if zone is None else web_event(scope, row, zone) for row in rows]
+        events = [to_event(row) for row in rows]
         written += upsert(db, events, synced_at)
         cursor = events[-1].source_id
     live_ids = select(query.subquery().c.id)
@@ -227,14 +275,14 @@ def reconcile(db: Session, workspace_id: int | None = None, *, end: datetime | N
         ledger_rows = db.scalar(select(func.count()).where(mine))
         missing = db.scalar(select(func.count(ids)).where(ids.not_in(select(record.source_id).where(mine))))
         stale = db.scalar(select(func.count()).where(mine, record.source_id.not_in(select(ids))))
-        expected = convosight_counts(db, scope, end)
+        expected = convosight_counts(db, scope, end) if ADAPTERS[scope.channel_type].in_convosight else None
         actual = db.execute(select(*(func.count().filter(test).label(key) for key, test in speakers.items()))
                             .where(mine, counted, record.withdrawn.is_(None), record.occurred_at < end)).one()
         actual = {key: getattr(actual, key) for key in COUNT_KEYS}
         channels.append({"workspace_id": scope.workspace_id, "channel_id": scope.channel_id,
                          "channel_type": scope.channel_type, "source_rows": source_rows, "ledger_rows": ledger_rows,
                          "missing": missing, "stale": stale, "convosight": expected, "ledger": actual,
-                         "match": missing == 0 and stale == 0 and expected == actual})
+                         "match": missing == 0 and stale == 0 and expected in (None, actual)})
     # Rows left behind by a deleted, unlinked, paused or moved channel would leak into a switched reader.
     everything = select(func.count()).select_from(record)
     if workspace_id is not None:
@@ -267,7 +315,10 @@ def unscoped_counts(db: Session, scopes: list[ScopedChannel], workspace_id: int 
     web = db.scalar(select(func.count()).select_from(ConversationMessage).join(Conversation).where(
         Conversation.channel_type == "web_widget", ConversationMessage.role.in_(("user", "assistant")),
         ~func.coalesce(or_(*web_scope), False) if web_scope else true()))
-    result = {"registry_line_messages": line, "web_chat_messages": web}
+    whatsapp_channels = [scope.channel_id for scope in scopes if scope.channel_type == "whatsapp"]
+    whatsapp = db.scalar(select(func.count()).select_from(WhatsAppMessage).where(
+        WhatsAppMessage.channel_id.not_in(whatsapp_channels)))
+    result = {"registry_line_messages": line, "web_chat_messages": web, "whatsapp_messages": whatsapp}
     if inspect(db.connection()).has_table("convohub_line_entries"):
         from app.convohub_line_models import LineEntry
         result["legacy_line_entries"] = db.scalar(select(func.count()).select_from(LineEntry))

@@ -21,6 +21,7 @@ from app.convohub_line import pilot_enabled, receive_webhook, router as convohub
 from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as convohub_line_setup_router
 from app.convohub_registry import router as convohub_registry_router
 from app.convohub_registry_line import public_router as convohub_registry_line_public, router as convohub_registry_line_router
+from app.convohub_whatsapp import public_router as convohub_whatsapp_public, router as convohub_whatsapp_router
 from app.db_config import get_db
 from app.models import (
     LoginRequest,
@@ -104,6 +105,7 @@ router.include_router(convohub_line_router)
 router.include_router(convohub_line_setup_router)
 router.include_router(convohub_registry_router)
 router.include_router(convohub_registry_line_router)
+router.include_router(convohub_whatsapp_router)
 router.include_router(workspace_access_router)
 router.include_router(workspace_teams_router)
 router.include_router(convosight_router)
@@ -3923,6 +3925,7 @@ async def get_provider_models(
 
 public_router = APIRouter(prefix="/api/public", tags=["public"])
 public_router.include_router(convohub_registry_line_public)
+public_router.include_router(convohub_whatsapp_public)
 public_router.include_router(workspace_invite_router)
 
 

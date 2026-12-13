@@ -163,6 +163,8 @@ def access_overview(workspace_id: int, user: str = Depends(get_current_user)):
             item = {"id": channel.id, "name": channel.name, "role": role}
             if db.get(WorkspaceWebSource, channel.id):
                 item["kind"] = "web_chat"
+            elif channel.kind == "whatsapp":
+                item["kind"] = "whatsapp"
             channels.append(item)
             if role in ("operator", "viewer"):
                 people.append({"username": actor.username, "role": role, "channel_id": channel.id})
