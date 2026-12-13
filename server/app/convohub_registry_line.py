@@ -37,6 +37,8 @@ from app.convohub_registry import (
 )
 from app.database import get_accessible_team_ids, has_team_access
 from app.db_config import get_db
+from app.omnichannel_consent import channel_consent, provider_consent
+from app.omnichannel_policy import Outbound, SendFacts, check, refusal
 from app.orm_models import Admin, TeamAgent, TeamUserMembership
 from app.workspace_teams import TeamDraft, WorkspaceLineAgent, WorkspaceTeam, bindable_teams, reply_workspace_team
 
@@ -421,6 +423,12 @@ def ingest_event(db, channel_id: int, event: object, binding: ActiveLineAgent | 
     event_id = event.get("webhookEventId")
     if not valid_id(event_id):
         return None
+    if event.get("type") in ("follow", "unfollow"):
+        # An unfollow (block) means the customer no longer wants this account's messages; follow is not an opt-in.
+        if kind == "user":
+            provider_consent(db, channel_id, recipient, "opted_out" if event["type"] == "unfollow" else "unknown",
+                             f"line_{event['type']}", event_time(event))
+        return None
     unsend = event.get("type") == "unsend"
     message = event.get("unsend" if unsend else "message")
     if not isinstance(message, dict) or event.get("type") not in ("unsend", "message"):
@@ -571,7 +579,7 @@ async def reply_with_agent(channel_id, thread_id, inbound, binding_generation, m
     with get_db() as db:
         enabled_account(db, channel_id)
         binding = reply_state(db, channel_id, thread_id, inbound, binding_generation, mode_generation)
-        if not binding:
+        if not binding or not line_send_check(db, channel_id, require_thread(db, channel_id, thread_id), "ai", "text").allowed:
             return
         rows = list(db.scalars(select(HubLineMessage).where(
             HubLineMessage.thread_id == thread_id, HubLineMessage.id <= inbound,
@@ -590,6 +598,9 @@ async def reply_with_agent(channel_id, thread_id, inbound, binding_generation, m
         db.scalar(select(HubChannel.id).where(HubChannel.id == channel_id).with_for_update())
         account = enabled_account(db, channel_id)
         if not reply_state(db, channel_id, thread_id, inbound, binding_generation, mode_generation, lock_team=True):
+            return
+        if not line_send_check(db, channel_id, require_thread(db, channel_id, thread_id), "ai",
+                               "text" if answer.text else "template").allowed:
             return
         require_idle_delivery(db, thread_id)
         _, token = credentials(account)
@@ -956,6 +967,10 @@ async def reply(channel_id: int, thread_id: int, action: LineReply, user: str = 
             if previous.sender != user or previous.text != action.text:
                 raise HTTPException(409, "Reply identifier already in use")
             return {"status": message_status(previous)}
+        role = channel_role(db, db.get(HubChannel, channel_id), actor, operator_only=workspace_only_request.get())
+        decision = line_send_check(db, channel_id, thread, role, "text")
+        if not decision.allowed:
+            raise HTTPException(422, refusal(decision))
         if thread.operator_id != actor.id:
             raise HTTPException(409, "Take over this conversation before replying")
         require_idle_delivery(db, thread.id)
@@ -968,6 +983,11 @@ async def reply(channel_id: int, thread_id: int, action: LineReply, user: str = 
     status = await deliver(token, action.text, recipient=recipient, request_id=request_id)
     finish_reply(message_id, status)
     return {"status": status}
+
+
+def line_send_check(db, channel_id: int, thread, sender, kind):
+    consent = channel_consent(db, channel_id, thread.recipient)
+    return check("line", Outbound(kind), SendFacts(sender=sender, consent=consent, now=now()))
 
 
 def finish_reply(message_id: int, status: str) -> None:

@@ -83,6 +83,7 @@ function LiveSessions() {
     const [messages, setMessages] = useState<any[]>([]);
     const [mode, setMode] = useState<"AI" | "MANUAL">("AI");
     const [inputMessage, setInputMessage] = useState("");
+    const [refused, setRefused] = useState<string | null>(null);
     const [isConnected, setIsConnected] = useState(false);
     const apiBaseUrl = getApiBaseUrl();
     const websocketBase = getWebsocketBaseUrl();
@@ -153,6 +154,7 @@ function LiveSessions() {
         if (selectedTeamId) params.set("team_agent_id", String(selectedTeamId));
         const wsUrl = `${websocketBase}/admin/monitor?${params}`;
         const ws = new WebSocket(wsUrl);
+        setRefused(null);
 
         ws.onopen = () => {
             setIsConnected(true);
@@ -168,6 +170,11 @@ function LiveSessions() {
                 if (session) setMode(session.mode);
             } else if (data.type === "new_message") {
                 setMessages(prev => [...prev, data.message]);
+            } else if (data.type === "admin_message.refused" && data.session_id === selectedSessionId) {
+                setRefused(data.reasons?.includes("opted_out")
+                    ? "Not sent: this visitor opted out of messages."
+                    : "Not sent: this message is not allowed for this conversation.");
+                setInputMessage(current => current || data.content);
             } else if (data.type === "mode_update") {
                 setMode(data.mode);
                 // Update session list too
@@ -193,6 +200,7 @@ function LiveSessions() {
 
     const handleSendMessage = () => {
         if (!inputMessage.trim() || !wsRef.current || mode !== "MANUAL") return;
+        setRefused(null);
 
         wsRef.current.send(JSON.stringify({
             type: "admin_message",
@@ -348,6 +356,7 @@ function LiveSessions() {
 
                         {/* Input Area */}
                         <div className="p-4 border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
+                            {refused && <p role="alert" className="mb-2 text-sm text-red-600 dark:text-red-400">{refused}</p>}
                             {mode === "MANUAL" ? (
                                 <form
                                     onSubmit={(e) => {

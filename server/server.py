@@ -54,6 +54,8 @@ app = FastAPI()
 
 # Import and include admin and public routes
 from app.admin_routes import router as admin_router, public_router
+from app.convohub_inbox import web_send_check
+from app.omnichannel_policy import refusal
 app.include_router(admin_router)
 app.include_router(public_router)
 from app.widget_theme_routes import admin_router as widget_theme_admin_router, public_router as widget_theme_public_router
@@ -952,6 +954,11 @@ async def admin_monitor_endpoint(
                         continue
                     if (target_session.mode != "MANUAL" or target_session.operator_username not in (None, current_user)
                             or target_session.reply_busy):
+                        continue
+                    decision = web_send_check(target_session, "operator")
+                    if not decision.allowed:
+                        await websocket.send_json({"type": "admin_message.refused", "session_id": target_session_id,
+                                                   "content": content, **refusal(decision)})
                         continue
                     target_session.operator_reply_in_progress = True
                     try:

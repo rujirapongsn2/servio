@@ -26,7 +26,7 @@ from app.convohub_s3 import MAX_FILE_BYTES
 from app.db_config import get_db
 from app.omnichannel import MessageType, merge_status
 from app.omnichannel_consent import consent_state
-from app.omnichannel_policy import Outbound, SendFacts, TemplateSpec, check
+from app.omnichannel_policy import Outbound, SendFacts, TemplateSpec, check, refusal
 
 
 # Upload plus send must finish inside SEND_WINDOW, or a send still in progress would read as unconfirmed and stop
@@ -240,7 +240,7 @@ def reserve(workspace_id: int, thread_id: int, draft: Draft, username: str) -> R
         )
         decision = check("whatsapp", draft.outbound, facts)
         if not decision.allowed:
-            raise HTTPException(422, {"reasons": list(decision.reasons), "alternatives": list(decision.alternatives)})
+            raise HTTPException(422, refusal(decision))
         token = unseal(account)["access_token"]
         row = WhatsAppMessage(
             channel_id=thread.channel_id, thread_id=thread.id, wamid=None, request_id=draft.request_id,

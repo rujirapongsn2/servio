@@ -57,6 +57,10 @@ class Decision:
         return not self.reasons
 
 
+def refusal(decision: Decision) -> dict:
+    return {"reasons": list(decision.reasons), "alternatives": list(decision.alternatives)}
+
+
 def check(channel: ChannelType, message: Outbound, facts: SendFacts) -> Decision:
     caps = CAPABILITIES[channel]
     reasons: list[Reason] = []

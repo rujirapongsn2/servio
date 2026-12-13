@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, inspect, select
 from sqlalchemy.orm import aliased
 
 from app.auth import get_current_user
@@ -13,10 +13,13 @@ from app.channel_overview import FIELDS as MESSAGING_FIELDS
 from app.carousel_marker import MARKER
 from app.convohub_media import preview_bytes
 from app.convohub_products import restore_carousel
+from app.convohub_registry import WorkspaceWebSource
 from app.database import has_team_access
 from app.db_config import get_db
+from app.omnichannel_consent import channel_consent
+from app.omnichannel_policy import Decision, Outbound, SendFacts, check, refusal
 from app.orm_models import ApiKey, ChannelConfig, Conversation, ConversationMessage
-from app.session_manager import session_manager
+from app.session_manager import SessionInfo, session_manager
 
 router = APIRouter(prefix="/team-agents/{team_id}/convohub", tags=["convohub"])
 CHAT_CHANNEL = "web_widget"
@@ -41,6 +44,19 @@ def live_chat(conversation: Conversation):
     ):
         return live
     return None
+
+
+def web_send_check(live: SessionInfo, sender: str) -> Decision:
+    """The pre-send policy for a live Web Chat session; consent applies when the widget belongs to a Workspace."""
+    with get_db() as db:
+        # The Workspace registry is installed separately; a deployment without it keeps today's Web Chat replies.
+        registry = inspect(db.get_bind()).has_table(WorkspaceWebSource.__tablename__)
+        channel_id = db.scalar(select(WorkspaceWebSource.channel_id).where(
+            WorkspaceWebSource.api_key_id == live.api_key_id, WorkspaceWebSource.enabled.is_(True),
+        )) if live.api_key_id and registry else None
+        consent = channel_consent(db, channel_id, live.channel_user_id or live.session_id) if channel_id else "unknown"
+    return check("web_chat", Outbound("text"), SendFacts(
+        sender=sender, consent=consent, now=datetime.utcnow(), session_open=True))
 
 
 def conversation_summary(conversation: Conversation, preview: str | None, time: datetime | None, opening: str | None = None):
@@ -265,6 +281,9 @@ async def reply(team_id: int, channel_id: int, conversation_id: int,
     live = require_live(team_id, channel_id, conversation_id)
     if live.mode != "MANUAL" or live.operator_username != user or live.reply_busy:
         raise HTTPException(409, "Take over this conversation before replying")
+    decision = web_send_check(live, "operator")
+    if not decision.allowed:
+        raise HTTPException(422, refusal(decision))
     live.operator_reply_in_progress = True
     try:
         await session_manager.send_to_user(live.session_id, action.text)

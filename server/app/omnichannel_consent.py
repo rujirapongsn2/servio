@@ -8,12 +8,13 @@ Any staff member who can reply may record an opt-out, because that only makes Se
 opt-in or clearing a record needs the Workspace owner or a manager, and an opt-in needs a note of its evidence.
 """
 from datetime import datetime, timezone
+import logging
 import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import CheckConstraint, ForeignKey, Index, String, Text, select
+from sqlalchemy import CheckConstraint, ForeignKey, Index, String, Text, inspect, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.auth import get_current_user
@@ -22,6 +23,7 @@ from app.db_config import get_db
 from app.omnichannel import ChannelType
 from app.omnichannel_policy import Consent
 
+logger = logging.getLogger(__name__)
 CustomerRef = Annotated[str, Path(min_length=1, max_length=128)]
 CHANNEL_TYPES = {"line": "line", "whatsapp": "whatsapp", "team_agent": "web_chat"}
 # The identity each provider sends in webhooks; staff input is normalized to it before it is stored or looked up.
@@ -72,15 +74,59 @@ def consent_state(db, workspace_id: int, channel_type: ChannelType, customer_ref
 
 
 def record_consent(db, channel: HubChannel, workspace_id: int, customer_ref: str, state: Consent, source: str, *,
-                   actor_id: int | None = None, note: str | None = None) -> ContactConsent:
+                   actor_id: int | None = None, note: str | None = None, at: datetime | None = None) -> ContactConsent:
     channel_type = CHANNEL_TYPES[channel.kind]
     _, ref = contact(workspace_id, channel_type, customer_ref)
     row = ContactConsent(workspace_id=workspace_id, channel_type=channel_type, channel_id=channel.id, customer_ref=ref,
                          state=state, source=source, note=note, actor_id=actor_id,
-                         at=datetime.now(timezone.utc).replace(tzinfo=None))
+                         at=at or datetime.now(timezone.utc).replace(tzinfo=None))
     db.add(row)
     db.flush()
     return row
+
+
+installed = False
+
+
+def consent_installed(db) -> bool:
+    """Whether the consent table exists. Without it sends behave as before P2.3.4 instead of failing every reply."""
+    global installed
+    if not installed:
+        installed = inspect(db.get_bind()).has_table(ContactConsent.__tablename__)
+        if not installed:
+            logger.warning("servio_contact_consent is missing; run scripts/install_convohub_registry_schema.py")
+    return installed
+
+
+def channel_consent(db, channel_id: int, customer_ref: str) -> Consent:
+    """Consent for a send through one channel. Channels outside a Workspace and non-person recipients (a LINE group) have none."""
+    link = db.get(WorkspaceChannel, channel_id)
+    channel = db.get(HubChannel, channel_id)
+    if link is None or channel is None or not consent_installed(db):
+        return "unknown"
+    channel_type = CHANNEL_TYPES[channel.kind]
+    if contact_ref(channel_type, customer_ref) is None:
+        return "unknown"
+    return consent_state(db, link.workspace_id, channel_type, customer_ref)
+
+
+def provider_consent(db, channel_id: int, customer_ref: str, state: Consent, source: str, at: datetime) -> None:
+    """Records what the provider reported (a LINE unfollow or follow) at its event time, without overriding a staff decision.
+
+    An unfollow is recorded once. A later follow clears only an opt-out that came from an unfollow. An event older than
+    the latest record (a redelivered or late webhook) changes nothing.
+    """
+    link = db.get(WorkspaceChannel, channel_id)
+    channel = db.get(HubChannel, channel_id)
+    if link is None or channel is None or not consent_installed(db):
+        return
+    where, _ = contact(link.workspace_id, CHANNEL_TYPES[channel.kind], customer_ref)
+    latest = db.scalar(select(ContactConsent).where(*where).order_by(ContactConsent.id.desc()).limit(1))
+    if latest is not None and latest.at > at:
+        return
+    if (state == "opted_out" and (latest is None or latest.state != "opted_out")
+            or state == "unknown" and latest is not None and latest.source == "line_unfollow"):
+        record_consent(db, channel, link.workspace_id, customer_ref, state, source, at=at)
 
 
 RECORDERS: dict[Consent, frozenset[str]] = {
