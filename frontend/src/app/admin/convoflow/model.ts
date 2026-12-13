@@ -31,6 +31,7 @@ export type Step = StepBase & (
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
 export type WorkflowScope = { workspaceId: number; channelId: number };
 export type WorkflowActivity = {
+  reviewCount: number;
   schedule: { enabled: boolean; pausedByEdit: boolean; nextAt: string | null } | null;
   lastRunAt: string | null;
   lastJob: { status: string; at: string } | null;
@@ -47,14 +48,15 @@ export function missedPolicy(value: unknown): MissedPolicy {
 export function scheduleRows(value: unknown) {
   return Array.isArray(value) ? value.flatMap(item =>
     isRow(item) && id(item.id) && typeof item.status === "string" && typeof item.at === "string"
-      ? [{ id: item.id, status: jobStatus(item.status, item.lease_expired), at: item.at,
+      ? [{ id: item.id, status: jobStatus(item.status, item.lease_expired, item.stalled), at: item.at,
         runId: id(item.run_id) ? item.run_id : null,
         mergedInto: typeof item.merged_into_at === "string" ? item.merged_into_at : null,
         failures: typeof item.failures === "number" ? item.failures : 0,
         reason: typeof item.reason === "string" ? item.reason : null }] : []) : [];
 }
 
-export function jobStatus(status: string, expired: unknown) {
+export function jobStatus(status: string, expired: unknown, stalled?: unknown) {
+  if (status === "running" && expired !== true && stalled === true) return "stalled";
   return status === "running" && expired === true ? "lease_expired" : status;
 }
 
@@ -65,8 +67,8 @@ function parseActivity(value: unknown): WorkflowActivity | undefined {
     nextAt: typeof value.schedule.next_at === "string" ? value.schedule.next_at : null,
   } : null;
   const lastJob = isRow(value.last_job) && typeof value.last_job.status === "string" && typeof value.last_job.at === "string"
-    ? { status: jobStatus(value.last_job.status, value.last_job.lease_expired), at: value.last_job.at } : null;
-  return { schedule, lastJob, lastRunAt: typeof value.last_run_at === "string" ? value.last_run_at : null };
+    ? { status: jobStatus(value.last_job.status, value.last_job.lease_expired, value.last_job.stalled), at: value.last_job.at } : null;
+  return { schedule, lastJob, reviewCount: id(value.review_count) ? value.review_count : 0, lastRunAt: typeof value.last_run_at === "string" ? value.last_run_at : null };
 }
 export type RunNodeStatus = "running" | "succeeded" | "skipped" | "failed" | "partial" | "preview";
 export type RunNodeProgress = { id: string; status: RunNodeStatus; branches: string[] };
@@ -284,6 +286,10 @@ function parseMessages(rows: unknown[]) {
 
 export function runLabel(status: string, tr: (th: string, en: string) => string) {
   switch (status) {
+    case "stalled": return tr("งานค้าง", "Stalled");
+    case "enabled": return tr("เปิด", "Enabled");
+    case "disabled": return tr("ปิด", "Disabled");
+    case "acknowledged": return tr("ตรวจแล้ว", "Reviewed");
     case "lease_expired": return tr("Worker ขาดการติดต่อ", "Worker heartbeat lost");
     case "retrying": return tr("รอลองใหม่", "Retry scheduled");
     case "dead_letter": return tr("รอตรวจสอบ", "Needs review");
@@ -312,7 +318,7 @@ export function runLabel(status: string, tr: (th: string, en: string) => string)
 
 export function runTone(status: string) {
   switch (status) {
-    case "lease_expired": case "dead_letter":
+    case "stalled": case "lease_expired": case "dead_letter":
     case "rejected": case "failed": case "blocked": case "interrupted": case "delivery_failed":
       return "text-danger";
     case "retrying": case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
@@ -398,6 +404,7 @@ function parseLogic(value: unknown) {
       || typeof branch.room_count !== "number" || !Array.isArray(branch.message_ids)
       || !branch.message_ids.every(id)) throw new Error("Invalid branch result");
     return { key: branch.key, label: typeof branch.label === "string" ? branch.label : null,
+      count: typeof branch.message_count === "number" ? branch.message_count : branch.message_ids.length,
       selected: branch.selected, rooms: branch.room_count, ids: branch.message_ids };
   });
   const kind: Extract<StepKind, "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
@@ -650,7 +657,7 @@ export function arrangeSteps(graph: Definition, heights: Partial<Record<string, 
 
 export function parseHealth(value: unknown) {
   if (!isRow(value) || typeof value.required !== "boolean" || typeof value.status !== "string"
-    || !["missing", "stale", "healthy", "expired", "overdue"].includes(value.status)) throw new Error("Invalid health");
+    || !["missing", "stale", "healthy", "expired", "stalled", "overdue"].includes(value.status)) throw new Error("Invalid health");
   const timestamp = (raw: unknown) => {
     if (raw === null) return null;
     if (typeof raw !== "string" || !Number.isFinite(Date.parse(raw))) throw new Error("Invalid time");

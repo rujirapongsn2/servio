@@ -11,12 +11,12 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from app.convoflow import (
-    BatchClaim, BatchPaused, Run, Workflow, WorkspaceWorkflow, build_run, deliver_run, now_utc,
+    BatchClaim, BatchPaused, InputLimit, RevisionChanged, SourceChanged, Run, Workflow, WorkspaceWorkflow, build_run, deliver_run, now_utc,
     owned, require_editor, run_info,
 )
 from app.convoflow_monitor import pulse
 from app.convoflow_schedule_types import (
-    ACTIVE, LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, audit_job, record_slots,
+    ACTIVE, LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, audit_job, record_slots, stalled, stalled_filter,
 )
 from app.database import is_operator_only_user
 from app.db_config import get_db
@@ -67,14 +67,14 @@ def enqueue_due(now):
     with get_db() as db:
         last_seen = func.coalesce(Job.heartbeat_at, Job.started_at)
         expired = db.scalars(select(Job).where(
-            Job.status == "running", or_(last_seen.is_(None), last_seen <= now - LEASE),
+            Job.status == "running", or_(last_seen.is_(None), last_seen <= now - LEASE, stalled_filter(now)),
         ).order_by(Job.id).limit(50).with_for_update(skip_locked=True)).all()
         for job in expired:
             if not job.claim_token:
                 # Legacy jobs lack a trustworthy marker for an in-flight model request.
                 _release(db, job, "interrupted", "legacy_claim")
             else:
-                _recover(db, job, now, "lease_expired")
+                _recover(db, job, now, "stalled" if stalled(job, now) else "lease_expired")
         due = db.execute(select(Schedule, Workflow.owner_id, WorkspaceWorkflow.workflow_id)
                          .join(Workflow, Workflow.id == Schedule.workflow_id)
                          .outerjoin(WorkspaceWorkflow, Workflow.id == WorkspaceWorkflow.workflow_id)
@@ -100,6 +100,7 @@ def claim(now) -> BatchClaim | None:
             return None
         job.status, job.started_at, job.heartbeat_at = "running", now, now
         job.retry_at, job.failure_reason = None, None
+        job.last_progress_at, job.current_node = now, "resume" if job.run_id else "input"
         job.claim_token = uuid4().hex
         audit_job(db, job, now, "claim")
         return BatchClaim(job.id, job.claim_token)
@@ -107,7 +108,7 @@ def claim(now) -> BatchClaim | None:
 
 def _active(batch, now):
     return (Job.id == batch.job_id, Job.status == "running", Job.claim_token == batch.token,
-            Job.heartbeat_at > now - LEASE)
+            Job.heartbeat_at > now - LEASE, ~stalled_filter(now))
 
 
 def heartbeat(batch: BatchClaim, now) -> bool:
@@ -149,7 +150,7 @@ def _execute(batch):
         schedule = db.get(Schedule, job.workflow_id)
         if (not schedule or not schedule.enabled or schedule.revision != job.revision
                 or workflow.revision != job.revision or schedule.generation != job.generation):
-            raise HTTPException(409, "Queued schedule is no longer current.")
+            raise RevisionChanged(409, "Queued schedule is no longer current.")
         workflow_id, revision, due, delivery = job.workflow_id, job.revision, job.due_at, job.deliver
         generation = job.generation
         scoped = db.get(WorkspaceWorkflow, workflow_id) is not None
@@ -170,7 +171,7 @@ def _execute(batch):
             owned(db, user, workflow_id, write=True)
             saved = db.get(Run, job.run_id)
             if not saved or saved.workflow_id != workflow_id or saved.revision != revision:
-                raise HTTPException(409, "Saved run is no longer current.")
+                raise RevisionChanged(409, "Saved run is no longer current.")
             run = run_info(db, user, saved)
 
     options = dict(schedule_generation=generation, actor_id=actor_id if scoped else None, claim=batch)
@@ -185,7 +186,7 @@ def _execute(batch):
     if state == "preview":
         state = deliver_run(workflow_id, run["id"], user, **options)["status"]
     if state == "source_unavailable":
-        return "blocked"
+        raise SourceChanged()
     return DELIVERY_OUTCOME.get(state, "delivery_issue")
 
 
@@ -199,10 +200,10 @@ def _finish(batch, status, reason=None):
             _recover(db, job, now, reason, retry=status == "recover")
             return
         _release(db, job, status, reason)
-        if status == "blocked" and db.get(WorkspaceWorkflow, job.workflow_id) is not None:
+        if status == "blocked" and reason == "access_changed" and db.get(WorkspaceWorkflow, job.workflow_id) is not None:
             db.execute(update(Schedule).where(Schedule.workflow_id == job.workflow_id,
                                               Schedule.generation == job.generation)
-                       .values(enabled=False, next_at=None))
+                       .values(enabled=False, next_at=None, generation=uuid4().hex))
 
 
 def process(batch: BatchClaim):
@@ -211,9 +212,15 @@ def process(batch: BatchClaim):
             status = _execute(batch)
         except BatchPaused:
             _finish(batch, "queued")
+        except InputLimit:
+            _finish(batch, "blocked", "input_limit")
+        except RevisionChanged:
+            _finish(batch, "blocked", "revision_changed")
+        except SourceChanged:
+            _finish(batch, "blocked", "source_changed")
         except HTTPException as error:
             if error.status_code in {403, 404, 409}:
-                _finish(batch, "blocked", "access_or_revision")
+                _finish(batch, "blocked", "access_changed")
             elif error.status_code in {408, 429} or error.status_code >= 500:
                 _finish(batch, "recover", "service_error")
             else:

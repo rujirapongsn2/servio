@@ -661,7 +661,7 @@ def test_schedule_creates_one_run_at_due_time(client, monkeypatch):
     assert api.put(f"{WORKFLOWS}/{workflow_id}", json={**draft(), "revision": 1}).status_code == 200
     assert api.get(path).json()["config"]["enabled"] is False
     assert api.get(path).json()["config"]["paused_by_edit"] is True
-    assert api.put(path, json={"enabled": False, "local_time": "19:01", "revision": 2}).status_code == 200
+    assert api.put(path, json={"enabled": False, "local_time": "19:01", "revision": 2, "generation": status["config"]["generation"]}).status_code == 200
     assert api.get(path).json()["config"]["paused_by_edit"] is False
 
 
@@ -680,7 +680,7 @@ def test_resaving_schedule_blocks_already_queued_slot(client):
     due = CLOCK + timedelta(minutes=1)
     convoflow_worker.enqueue_due(due)
     job = convoflow_worker.claim(due)
-    assert api.put(path, json={**config, "local_time": "20:00"}).status_code == 200
+    assert api.put(path, json={**config, "local_time": "20:00", "generation": api.get(path).json()["config"]["generation"]}).status_code == 200
     convoflow_worker.process(job)
     assert api.get(path).json()["last"]["status"] == "blocked"
     assert api.get(f"{WORKFLOWS}/{workflow_id}/runs/latest").json() is None
@@ -706,7 +706,7 @@ def test_scheduled_delivery_only_when_explicitly_selected(client, monkeypatch):
     assert calls == []
     assert api.get(f"{WORKFLOWS}/{workflow_id}/runs/latest").json()["logic"][-1]["action"]["status"] == "preview"
 
-    assert api.put(path, json={**config, "local_time": "19:02", "deliver": True}).status_code == 200
+    assert api.put(path, json={**config, "local_time": "19:02", "deliver": True, "generation": api.get(path).json()["config"]["generation"]}).status_code == 200
     due = CLOCK + timedelta(minutes=2)
     convoflow_worker.enqueue_due(due)
     convoflow_worker.process(convoflow_worker.claim(due))
@@ -793,7 +793,7 @@ def test_artifacts_can_run_alongside_action_and_isolate_a_format_failure(client,
     response = api.post(f"{WORKFLOWS}/{saved['id']}/runs", json={"revision": 1})
     assert response.status_code == 201, response.text
     nodes = response.json()["logic"]
-    assert nodes[-1]["action"]["status"] == "preview"
+    assert nodes[-1]["action"]["status"] == "incomplete"
     result = nodes[-2]["artifacts"]
     assert result["status"] == "partial" and result["failed"] == ["pdf"]
     assert [item["format"] for item in result["files"]] == ["md"]
@@ -973,7 +973,20 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
         monkeypatch.setattr(convoflow_worker, "build_run", build_then_revoke)
     calls = []
 
+    if os.getenv("CONVOHUB_TEST_DATABASE_URL"):
+        freeze = convoflow.frozen_pages
+
+        def check_snapshot(*args):
+            with db_session() as other:
+                assert other.scalar(select(HubChannel.id).where(HubChannel.id == 1).with_for_update(nowait=True)) == 1
+            return freeze(*args)
+
+        monkeypatch.setattr(convoflow, "frozen_pages", check_snapshot)
+
     async def send(config, args, key):
+        if os.getenv("CONVOHUB_TEST_DATABASE_URL"):
+            with db_session() as other:
+                assert other.scalar(select(HubChannel.id).where(HubChannel.id == 1).with_for_update(nowait=True)) == 1
         calls.append(args["report"])
         return "sent"
 
@@ -1816,7 +1829,8 @@ def test_retry_does_not_switch_to_new_workflow_revision(client, monkeypatch):
     assert api.get(path + "/schedule").json()["last"]["status"] == "retrying"
     assert api.put(path, json={**draft(), "revision": 1}).status_code == 200
     convoflow_worker.process(convoflow_worker.claim(due + timedelta(seconds=30)))
-    assert api.get(path + "/schedule").json()["last"]["status"] == "blocked"
+    last = api.get(path + "/schedule").json()["last"]
+    assert last["status"] == "blocked" and last["reason"] == "revision_changed"
     assert api.get(path + "/runs/latest").json() is None
 
 
@@ -1842,7 +1856,7 @@ def test_schedule_edit_records_missed_slots_and_preserves_legacy_policy(client, 
     api, _, _ = client
     path, due = schedule_at_eight(client, "skip")
     monkeypatch.setattr(convoflow, "now_utc", lambda: due + timedelta(days=12))
-    state = api.put(path, json={"enabled": False, "revision": 1}).json()
+    state = api.put(path, json={"enabled": False, "revision": 1, "generation": api.get(path).json()["config"]["generation"]}).json()
     assert state["config"]["missed_policy"] == "skip"
     assert len(state["slots"]) == 10 and state["slots_more"]
     cursor = state["slots"][-1]["id"]
@@ -2024,8 +2038,208 @@ def test_audit_cursor_and_scope(client):
     first = api.get(url).json()
     assert len(first["events"]) == 30 and first["more"]
     last = api.get(url + f"?before={first['events'][-1]['id']}").json()
-    assert len(last["events"]) == 5 and not last["more"]
-    events = first["events"] + last["events"]
+    assert len(last["events"]) == 6 and not last["more"]
+    assert last["events"][-1]["stage"] == "settings"
+    events = first["events"] + last["events"][:-1]
     assert len({e["id"] for e in events}) == 35
     assert all(e["status"] == "skipped" and e["reason"] == "late_skip" for e in events)
     assert api.get(url + "?run_id=1&job_id=1").status_code == 422
+
+
+@pytest.mark.parametrize("limit", [10_000, 25])
+def test_withdrawal_blocks_only_affected_workspace_slot(client, monkeypatch, limit):
+    monkeypatch.setattr(convoflow, "TRACE_LIMIT", limit)
+    api, _, get_db = client
+    with get_db() as db:
+        db.add(Workspace(id=11, name="Shop", owner_id=1))
+        db.flush()
+        db.add(WorkspaceChannel(channel_id=1, workspace_id=11))
+    path, due = queue_fixture(client, {**volume_draft(get_db, 101), "workspace_id": 11})
+    # Message 150 falls in the committed first page but outside the 50-row preview.
+    monkeypatch.setattr(convoflow, "BATCH_SIZE", 75)
+    monkeypatch.setattr(convoflow, "BATCH_SLICE_SECONDS", 0)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    with get_db() as db:
+        db.get(HubLineMessage, 150).status = "removed"
+    convoflow_worker.process(convoflow_worker.claim(due))
+    state = api.get(path + "/schedule").json()
+    assert state["last"]["reason"] == "source_changed"
+    assert state["config"]["enabled"] and state["config"]["next_at"]
+    tomorrow = due + timedelta(days=1)
+    convoflow_worker.enqueue_due(tomorrow)
+    convoflow_worker.process(convoflow_worker.claim(tomorrow))
+    assert api.get(path + "/schedule").json()["last"]["status"] == "no_data"
+
+
+def test_schedule_compare_and_swap(client, monkeypatch):
+    api, _, db = client
+    path, _ = queue_fixture(client, action_draft(api, db, monkeypatch), deliver=True)
+    url = path + "/schedule"
+    old = api.get(url).json()["config"]["generation"]
+    params = {"revision": 1, "enabled": True, "generation": old, "missed_policy": "skip"}
+    assert api.put(url, json=params).status_code == 200
+    for token in (old, None):
+        stale = {**params, "generation": token, "deliver": True, "missed_policy": "backfill"}
+        assert api.put(url, json=stale).status_code == 409
+    saved = api.get(url).json()["config"]
+    assert not saved["deliver"] and saved["missed_policy"] == "skip" and saved["generation"] != old
+    assert any(e["stage"] == "settings" for e in api.get(path + "/audit").json()["events"])
+
+
+def test_incomplete_summary_blocks_manual_and_artifact_exports(client, monkeypatch):
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    graph = payload["definition"]
+    graph["nodes"].append({"kind": "artifacts", "id": "files", "formats": ["md"], "x": 0, "y": 0})
+    graph["edges"].append({"source": "summary", "target": "files", "branch": "artifacts"})
+    with get_db() as db:
+        db.add(message(99, 11, CLOCK - timedelta(minutes=12), "case 50%"))
+    monkeypatch.setattr(convoflow, "send_report", lambda *a: pytest.fail("incomplete delivery"))
+    path, due = queue_fixture(client, payload, deliver=True)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    run = api.get(path + "/runs/latest").json()
+    assert run["status"] == "partial" and run["logic"][-1]["action"]["status"] == "incomplete"
+    url = path + f"/runs/{run['id']}"
+    assert api.post(url + "/deliver").status_code == 409
+    assert api.get(url + "/artifacts/md").status_code == 404
+    assert not api.get(path + "/artifacts").json()["items"]
+    with get_db() as db:
+        assert db.scalar(select(ArtifactFile.run_id)) is None
+        assert db.scalar(select(Delivery.run_id)) is None
+
+
+def test_stalled_job_has_bounded_heartbeat(client, monkeypatch):
+    api, _, _ = client
+    path, due = queue_fixture(client)
+    batch = convoflow_worker.claim(due)
+    for i in range(1, 20):
+        assert convoflow_worker.heartbeat(batch, due + timedelta(seconds=30*i))
+    now = due + timedelta(minutes=10)
+    monkeypatch.setattr(convoflow, "now_utc", lambda: now)
+    assert api.get(URL + "/health").json()["status"] == "stalled"
+    assert api.get(WORKFLOWS).json()[0]["activity"]["last_job"]["stalled"]
+    assert api.get(path + "/schedule").json()["last"]["stalled"]
+    assert not convoflow_worker.heartbeat(batch, now)
+    convoflow_worker.enqueue_due(now)
+    assert api.get(path + "/schedule").json()["last"]["reason"] == "stalled"
+    assert not convoflow_worker.heartbeat(batch, now + timedelta(seconds=1))
+
+
+def test_claim_deadline_applies_even_when_nodes_keep_progressing(client):
+    api, _, get_db = client
+    path, due = queue_fixture(client)
+    batch = convoflow_worker.claim(due)
+    for minute in range(1, 31):
+        now = due + timedelta(minutes=minute)
+        with get_db() as db:
+            db.get(Job, batch.job_id).last_progress_at = now
+        assert convoflow_worker.heartbeat(batch, now) == (minute < 30)
+    convoflow_worker.enqueue_due(now)
+    assert api.get(path + "/schedule").json()["last"]["reason"] == "stalled"
+
+
+def test_review_survives_new_run_and_acknowledgement_is_audited(client):
+    api, actor, get_db = client
+    path, due = queue_fixture(client)
+    with get_db() as db:
+        job = db.scalar(select(Job))
+        key = job.id
+        job.status = "dead_letter"
+    tomorrow = due + timedelta(days=1)
+    convoflow_worker.enqueue_due(tomorrow)
+    convoflow_worker.process(convoflow_worker.claim(tomorrow))
+    assert api.get(WORKFLOWS).json()[0]["activity"]["review_count"] == 1
+    url = path + f"/jobs/{key}/acknowledge"
+    actor[0] = "other"
+    assert api.post(url).status_code == 404
+    actor[0] = "owner"
+    for _ in range(2):
+        assert api.post(url).status_code == 200
+    assert api.get(WORKFLOWS).json()[0]["activity"].get("review_count", 0) == 0
+    assert not api.get(path + "/schedule").json()["review"]
+    events = api.get(path + f"/audit?job_id={key}").json()["events"]
+    assert [e["actor_id"] for e in events if e["stage"] == "review"] == [1]
+    with get_db() as db:
+        assert db.get(Job, key).status == "dead_letter"
+
+
+def test_oversized_rule_job_uses_bounded_trace_and_resumes(client, monkeypatch):
+    api, _, get_db = client
+    payload = volume_draft(get_db, 123)
+    monkeypatch.setattr(convoflow, "TRACE_LIMIT", 100)
+    monkeypatch.setattr(convoflow, "BATCH_SIZE", 25)
+    monkeypatch.setattr(convoflow, "BATCH_SLICE_SECONDS", 0)
+    path, due = queue_fixture(client, payload)
+    assert api.post(path + "/runs", json={"revision": 1}).status_code == 413
+    for count in [25, 50, 75, 100, 123]:
+        convoflow_worker.process(convoflow_worker.claim(due))
+        assert api.get(path + "/schedule").json()["last"]["processed_count"] == count
+    run = api.get(path + "/runs/latest").json()
+    assert run["matched_count"] == 123 and run["status"] == "succeeded"
+    branch = run["logic"][0]["branches"][0]
+    assert branch["selected"] and branch["room_count"] == 2 and branch["message_count"] == 123
+    assert len(run["messages"]) == len(branch["message_ids"]) == 50
+
+
+def test_over_limit_model_job_fails_closed(client, monkeypatch):
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    with get_db() as db:
+        db.add(message(99, 11, CLOCK - timedelta(minutes=12), "case 50%"))
+    monkeypatch.setattr(convoflow, "TRACE_LIMIT", 1)
+    monkeypatch.setattr(convoflow, "summarize", lambda *args: pytest.fail("unexpected AI call"))
+    path, due = queue_fixture(client, payload, deliver=True)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    state = api.get(path + "/schedule").json()
+    assert state["config"]["enabled"] and state["last"]["reason"] == "input_limit"
+    assert state["last"]["input_count"] == 2 and state["last"]["run_id"] is None
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL") or os.getenv("CONVOFLOW_LOAD_TEST") != "1",
+                    reason="Opt-in PostgreSQL load test")
+@pytest.mark.parametrize("size", [100_000, 1_000_000])
+def test_large_dataset_two_flows_and_line_ingestion(client, size):
+    import resource
+    import sys
+    from time import monotonic, sleep
+
+    api, _, get_db = client
+    payload = volume_draft(get_db, 0)
+    payload["definition"]["nodes"][-1]["conditions"]["rules"][0]["minimum"] = size
+    with get_db() as db:
+        db.execute(text("""
+            INSERT INTO convohub_registry_line_messages (id, thread_id, role, status, at, text)
+            SELECT n+100, 11+n%2, 'user', 'received', :at,
+                   CASE WHEN n=1 THEN 'T02 oldest' WHEN n=:size THEN 'T02 newest' ELSE 'T02' END
+            FROM generate_series(1, :size) n
+        """), {"size": size, "at": CLOCK})
+    paths = [queue_fixture(client, payload)[0] for _ in range(2)]
+    due = CLOCK + timedelta(minutes=1)
+    started = monotonic()
+    probes = []
+
+    def consume():
+        while (batch := convoflow_worker.claim(due)) is not None:
+            convoflow_worker.process(batch)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(consume) for _ in paths]
+        while not all(task.done() for task in tasks):
+            t = monotonic()
+            with get_db() as db:
+                db.execute(text("SET LOCAL lock_timeout = '2s'"))
+                db.scalar(select(HubChannel.id).where(HubChannel.id == 1).with_for_update())
+                db.add(message(size + 200 + len(probes), 11, CLOCK, "unrelated inbound"))
+            probes.append(monotonic() - t)
+            sleep(.1)
+        for task in tasks:
+            task.result()
+    for path in paths:
+        run = api.get(path + "/runs/latest").json()
+        assert run and run["matched_count"] == size and run["status"] == "succeeded"
+        branch = run["logic"][0]["branches"][0]
+        assert branch["selected"] and branch["message_count"] == size and branch["room_count"] == 2
+        assert len(branch["message_ids"]) == 50
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024)
+    print(f"LOAD rows={size} flows=2 seconds={monotonic()-started:.2f} peak_rss_mib={peak:.1f} "
+          f"probes={len(probes)} max_insert_ms={max(probes)*1000:.1f}")

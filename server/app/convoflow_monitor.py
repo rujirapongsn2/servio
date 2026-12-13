@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from app.convoflow_schedule_types import ACTIVE, LATE_AFTER, LEASE, Job, Schedule, WorkerPulse
+from app.convoflow_schedule_types import ACTIVE, LATE_AFTER, LEASE, Job, Schedule, WorkerPulse, stalled_filter
 from app.db_config import get_db
 
 logger = logging.getLogger(__name__)
@@ -29,10 +29,10 @@ def health(db, now, workflows=None):
 
     seen = db.scalar(select(WorkerPulse.seen_at).where(WorkerPulse.id == 1))
     scheduled = db.scalar(scoped(select(func.min(Schedule.next_at)).where(Schedule.enabled.is_(True)), Schedule))
-    oldest, expired = db.execute(scoped(select(
-        func.min(Job.due_at),
-        func.count().filter(Job.status == "running", func.coalesce(
+    oldest, expired, stalled = db.execute(scoped(select(
+        func.min(Job.due_at), func.count().filter(Job.status == "running", func.coalesce(
             Job.heartbeat_at, Job.started_at, Job.due_at) <= now - LEASE),
+        func.count().filter(stalled_filter(now)),
     ).where(Job.status.in_(ACTIVE)), Job)).one()
     if scheduled and scheduled <= now:
         oldest = min(scheduled, oldest) if oldest else scheduled
@@ -42,6 +42,8 @@ def health(db, now, workflows=None):
         status = "stale"
     elif expired:
         status = "expired"
+    elif stalled:
+        status = "stalled"
     elif scheduled and scheduled <= now - LATE_AFTER:
         status = "overdue"
     else:

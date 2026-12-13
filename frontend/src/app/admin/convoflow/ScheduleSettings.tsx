@@ -38,16 +38,29 @@ type Translate = (thai: string, english: string) => string;
 export type ScheduleStatus = "loading" | "unavailable" | "off" | "active" | "paused" | "blocked";
 
 type Schedule = {
+  generation: string | null;
   enabled: boolean; frequency: "daily" | "weekly"; local_time: string;
   timezone: string; weekday: number; deliver: boolean; missed_policy: MissedPolicy;
 };
 const initial: Schedule = {
+  generation: null,
   enabled: false, frequency: "daily", local_time: "09:00", timezone: "Asia/Bangkok", weekday: 0, deliver: false, missed_policy: "backfill",
 };
 const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm";
 
-export function reasonLabel(reason: string | null, tr: Translate) {
+export function reasonLabel(reason: string | null, tr: Translate): string | null {
+  const settings = reason?.match(/^(preview|deliver)_(backfill|skip|run_once|coalesce)$/);
+  if (settings) {
+    const mode = settings[1] === "deliver" ? tr("ส่งรายงาน", "Deliver") : tr("ตัวอย่าง", "Preview");
+    const policy = settings[2] === "skip" ? tr("ข้ามรอบที่พลาด", "Skip missed slots") : reasonLabel(settings[2], tr);
+    return `${mode} · ${policy}`;
+  }
   switch (reason) {
+    case "stalled": return tr("งานค้างหรือเกินเวลา", "Stalled or timed out");
+    case "source_changed": return tr("ข้อความต้นทางเปลี่ยน ข้ามเฉพาะรอบนี้", "Source changed for this slot");
+    case "revision_changed": return tr("รุ่นตารางหรือ Workflow เปลี่ยน", "Schedule or workflow version changed");
+    case "access_changed": return tr("ตรวจสิทธิ์และปลายทาง", "Check access and destination");
+    case "input_limit": return tr("เกิน 10,000 ข้อความ ลดช่วงเวลาหรือเพิ่มตัวกรอง", "Over 10,000 messages. Narrow the window or filter.");
     case "backfill": return tr("ย้อนหลังตามเวลาเดิม", "Backfilled");
     case "run_once": return tr("เฉพาะรอบล่าสุด", "Latest slot only");
     case "coalesce": return tr("รวมช่วงที่พลาด", "Combined windows");
@@ -86,24 +99,28 @@ function parseSchedule(value: unknown) {
     slots: scheduleRows(value.slots), slotsMore: value.slots_more === true,
   };
   const last = isRow(value.last) && typeof value.last.status === "string" && typeof value.last.at === "string"
-    ? { status: jobStatus(value.last.status, value.last.lease_expired), at: value.last.at, progress,
+    ? { status: jobStatus(value.last.status, value.last.lease_expired, value.last.stalled), at: value.last.at, progress,
+      node: typeof value.last.current_node === "string" ? value.last.current_node : null,
+      updated: typeof value.last.last_progress_at === "string" ? value.last.last_progress_at : null,
+      processed: typeof value.last.processed_count === "number" ? value.last.processed_count : 0,
+      count: typeof value.last.input_count === "number" ? value.last.input_count : null,
       heartbeat: typeof value.last.heartbeat_at === "string" ? value.last.heartbeat_at : null,
       retry: typeof value.last.retry_at === "string" ? value.last.retry_at : null,
       failures: typeof value.last.failures === "number" ? value.last.failures : 0,
       reason: typeof value.last.reason === "string" ? value.last.reason : null, runId: id(value.last.run_id) ? value.last.run_id : null } : null;
   if (config === null) return { schedule: initial, paused: false, next: null, last, checkedAt, ...history };
-  if (!isRow(config) || typeof config.enabled !== "boolean" || typeof config.deliver !== "boolean"
+  if (!isRow(config) || typeof config.generation !== "string" || !config.generation || typeof config.enabled !== "boolean" || typeof config.deliver !== "boolean"
     || (config.frequency !== "daily" && config.frequency !== "weekly") || typeof config.local_time !== "string"
     || typeof config.timezone !== "string" || typeof config.weekday !== "number") throw new Error("Invalid schedule settings");
   const schedule: Schedule = {
-    missed_policy: missedPolicy(config.missed_policy), enabled: config.enabled, deliver: config.deliver, frequency: config.frequency,
+    generation: config.generation, missed_policy: missedPolicy(config.missed_policy), enabled: config.enabled, deliver: config.deliver, frequency: config.frequency,
     local_time: config.local_time, timezone: config.timezone, weekday: config.weekday,
   };
   return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last, checkedAt, ...history };
 }
 
-export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
-  workflowId: number; revision: number; scoped: boolean; disabled: boolean; hasAction: boolean; destination?: string;
+export function ScheduleSettings({ initialReviews, workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
+  initialReviews: boolean; workflowId: number; revision: number; scoped: boolean; disabled: boolean; hasAction: boolean; destination?: string;
   date: (value: string) => string; locale: string; tr: Translate; onRun: (id: number) => void; onStatus: (status: ScheduleStatus) => void;
 }) {
   const path = `/convoflow/workflows/${workflowId}/schedule`;
@@ -116,7 +133,9 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
   if (slotPages.length) params.set("slots_before", String(slotPages.at(-1)));
   const refreshPath = params.size ? `${path}?${params}` : path;
   const [stale, setStale] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(initialReviews);
+  const [conflict, setConflict] = useState(false);
+  const changed = conflict || (!!result && schedule.generation !== result.schedule.generation);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -135,22 +154,49 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
   useEffect(() => {
     if (!expanded || busy) return;
     const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
     const refresh = () => {
       workflowRequest(refreshPath, { signal: abort.signal }).then(parseSchedule).then(data => {
         if (!abort.signal.aborted) {
           setResult(data);
           setStale(false);
         }
-      }).catch(() => { if (!abort.signal.aborted) setStale(true); });
+      }).catch(() => { if (!abort.signal.aborted) setStale(true); })
+        .finally(() => { if (!abort.signal.aborted) timer = setTimeout(refresh, 5000); });
     };
     refresh();
-    const timer = setInterval(refresh, 5000);
-    return () => { abort.abort(); clearInterval(timer); };
+    return () => { abort.abort(); clearTimeout(timer); };
   }, [expanded, refreshPath, busy]);
   const status: ScheduleStatus = stale ? "unavailable" : result
     ? result.schedule.enabled ? "active" : result.paused ? "paused" : scoped && result.last?.status === "blocked" ? "blocked" : "off"
     : error ? "unavailable" : "loading";
   useEffect(() => { onStatus(status); }, [onStatus, status]);
+
+  async function reload(reviewId?: number) {
+    setBusy(true);
+    setMessage("");
+    setError("");
+    try {
+      if (reviewId) {
+        await workflowRequest(`/convoflow/workflows/${workflowId}/jobs/${reviewId}/acknowledge`, { method: "POST" });
+        setMessage(tr(`ตรวจงาน #${reviewId} แล้ว`, `Reviewed job #${reviewId}`));
+      }
+      const data = parseSchedule(await workflowRequest(path));
+      if (!reviewId) {
+        setSchedule(data.schedule);
+        setConflict(false);
+      }
+      setResult(data);
+      setPages([]);
+      setSlotPages([]);
+      setStale(false);
+    } catch {
+      setStale(true);
+      setError(tr("ตรวจสอบสถานะล่าสุดไม่ได้ กรุณาโหลดใหม่", "Could not verify status. Reload to check."));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function save() {
     setBusy(true);
@@ -166,6 +212,10 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
       setSlotPages([]);
       setMessage(tr("บันทึกตารางเวลาแล้ว", "Schedule saved"));
     } catch (error) {
+      if (error instanceof Error && error.message === "Schedule changed. Reload before saving.") {
+        setConflict(true);
+        return;
+      }
       setError(error instanceof Error && error.message === "Workspace report destination is unavailable or changed."
         ? tr("ตรวจสิทธิ์ปลายทาง แล้วเลือกปลายทางในขั้นตอนส่งรายงานอีกครั้ง", "Check destination access and select it again in Action.")
         : error instanceof Error ? error.message : tr("บันทึกไม่สำเร็จ", "Save failed."));
@@ -183,9 +233,9 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     }
   };
   function historyList(title: string, rows: ReturnType<typeof scheduleRows>, more: boolean,
-    cursors: number[], changePage: (next: number[]) => void) {
+    cursors: number[], changePage: (next: number[]) => void, review = false) {
     if (!rows.length && !cursors.length) return null;
-    return <details className="mt-3 text-sm">
+    return <details open={review && initialReviews} className="mt-3 text-sm">
       <summary className="cursor-pointer font-medium">{title}</summary>
       <ul className="divide-y divide-border">
         {rows.map(item => <li key={item.id} className="flex flex-wrap items-center gap-2 py-2">
@@ -195,6 +245,11 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
           {item.failures > 0 && <span>{tr(`ล้มเหลว ${item.failures} ครั้ง`, `${item.failures} failures`)}</span>}
           {item.runId && <Button variant="outline" size="sm" onClick={() => onRun(item.runId!)}>
             {tr("เปิดผล", "Open run")} #{item.runId}
+          </Button>}
+          {review && <Button size="sm" variant="outline" data-viewer-action-bypass={scoped}
+            disabled={busy} onClick={() => void reload(item.id)}
+            aria-label={tr(`ตรวจงาน #${item.id} แล้ว`, `Mark job #${item.id} reviewed`)}>
+            {tr("ตรวจแล้ว", "Mark reviewed")}
           </Button>}
         </li>)}
       </ul>
@@ -209,7 +264,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     blocked: tr("ถูกระงับ", "Blocked"),
     loading: tr("กำลังโหลด", "Loading"), unavailable: tr("ตรวจสอบไม่ได้", "Unavailable"),
   }[status];
-  return <details onToggle={event => setExpanded(event.currentTarget.open)} onKeyDown={event => {
+  return <details open={initialReviews} onToggle={event => setExpanded(event.currentTarget.open)} onKeyDown={event => {
     if (event.key !== "Escape" || !event.currentTarget.open) return;
     event.currentTarget.open = false;
     event.currentTarget.querySelector("summary")?.focus();
@@ -225,7 +280,10 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     {status === "paused" && <p className="text-sm text-fg-2">
       {tr("ตารางพักหลังแก้ Workflow เปิดตารางแล้วบันทึกเพื่อรันต่อ", "Paused after a workflow edit. Enable and save the schedule to resume.")}
     </p>}
-    <fieldset disabled={busy || disabled} className="mt-3 grid gap-3 text-sm">
+    {result && historyList(tr("คิวตรวจสอบ", "Review queue"), result.review, result.reviewMore, pages, setPages, true)}
+    {changed && <p role="alert" className="mt-2 text-sm text-danger">{tr("ตารางถูกแก้ไขแล้ว โหลดใหม่เพื่อแทนที่ฉบับร่าง", "Schedule changed. Reload to replace your draft.")}</p>}
+    {(changed || !result || stale) && !busy && <Button size="sm" variant="outline" onClick={() => void reload()}>{tr("โหลดตารางใหม่", "Reload schedule")}</Button>}
+    <fieldset disabled={busy || disabled || !result || changed} className="mt-3 grid gap-3 text-sm">
       <label className="flex w-fit items-center gap-2">
         <input type="checkbox" checked={schedule.enabled} onChange={event => setSchedule({ ...schedule, enabled: event.target.checked })} />
         {tr("เปิดตารางเวลา", "Enable schedule")}
@@ -279,15 +337,20 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     </fieldset>
     {disabled && <p className="mt-2 text-xs text-fg-2">{tr("บันทึกฉบับร่างก่อนแก้ตารางเวลา การแก้ Workflow จะพักตารางเดิม", "Save the draft first. Editing the workflow pauses its schedule.")}</p>}
     {result?.last && <p className="mt-2 text-sm text-fg-2">
-      {["queued", "running", "lease_expired", "retrying"].includes(result.last.status)
+      {["queued", "running", "stalled", "lease_expired", "retrying"].includes(result.last.status)
         ? tr("รอบในคิว", "Current slot") : tr("รอบล่าสุด", "Last run")} {scheduleDate(result.last.at)} ·{" "}
       <span className={runTone(result.last.status)}>{runLabel(result.last.status, tr)}{reason && ` · ${reason}`}</span>
     </p>}
     {result?.last?.retry && <p role="status" className="text-xs text-fg-2">
       {tr("ลองใหม่ครั้งที่", "Retry")} {result.last.failures} · {scheduleDate(result.last.retry, true)}
     </p>}
-    {result?.last?.heartbeat && ["running", "lease_expired"].includes(result.last.status) &&
+    {result?.last?.heartbeat && ["running", "stalled", "lease_expired"].includes(result.last.status) &&
       <p className="text-xs text-fg-2">{tr("Worker ติดต่อล่าสุด", "Last heartbeat")} {scheduleDate(result.last.heartbeat, true)}</p>}
+    {result?.last?.updated && ["running", "stalled", "lease_expired", "queued"].includes(result.last.status) &&
+      <p role="status" className="break-words text-xs text-fg-2">
+        {tr("คืบหน้าล่าสุด", "Last progress")} {scheduleDate(result.last.updated, true)} · {result.last.node}
+        {result.last.count !== null && ` · ${result.last.processed}/${result.last.count}`}
+      </p>}
     {result?.last?.progress && <p role="status" className="text-xs text-fg-2">
       {tr("เตรียมข้อมูลแล้ว", "Input batches saved")} {result.last.progress.done}/{result.last.progress.total}
     </p>}
@@ -295,7 +358,6 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     {result?.checkedAt && <p className="text-xs text-fg-2">{tr("ตรวจล่าสุด", "Last checked")} {scheduleDate(result.checkedAt)}</p>}
     {result?.last?.runId && <Button className="mt-2" variant="outline" size="sm"
       onClick={() => { if (result.last?.runId) onRun(result.last.runId); }}>{tr("เปิดผลรอบตามเวลา", "Open scheduled run")}</Button>}
-    {result && historyList(tr("คิวตรวจสอบ", "Review queue"), result.review, result.reviewMore, pages, setPages)}
     {result && historyList(tr("ประวัติรอบตามเวลา", "Slot history"), result.slots, result.slotsMore, slotPages, setSlotPages)}
     {message && <p role="status" className="mt-2 text-sm">{message}</p>}
     {error && <p role="alert" className="mt-2 text-sm text-red-600">{error}</p>}

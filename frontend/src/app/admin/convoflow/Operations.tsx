@@ -34,6 +34,7 @@ export function WorkerHealth({ scope, locale, tr }: { scope: string; locale: str
   const labels: Record<string, string> = {
     healthy: tr("พร้อม", "Healthy"), stale: tr("ขาดการติดต่อ", "Offline"),
     missing: tr("ยังไม่พบสัญญาณ", "No heartbeat yet"), overdue: tr("มีรอบตกค้าง", "Overdue schedule"),
+    stalled: tr("งานค้างแม้ Worker ยังเชื่อมต่อ", "Job stalled despite heartbeat"),
     expired: tr("มีงานหมดอายุการรับสิทธิ์", "Expired job lease"),
   };
   return <div role={warning ? "alert" : "status"} className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-fg-2">
@@ -80,6 +81,7 @@ export function AuditHistory({ workflowId, runId, tr, date }: {
   const stages: Record<string, string> = {
     manual: tr("สั่งรัน", "Manual"), schedule: tr("ตารางเวลา", "Schedule"), claim: tr("รับงาน", "Claim"),
     job: tr("งาน", "Job"), run: tr("ประมวลผล", "Run"), step: tr("ทดสอบขั้นตอน", "Step"),
+    settings: tr("แก้ตาราง", "Schedule settings"), review: tr("ตรวจงาน", "Review"),
     delivery: tr("ส่งรายงาน", "Delivery"),
   };
   return <details className="min-w-0 rounded-xl border border-border bg-surface p-3 text-sm"
@@ -110,7 +112,7 @@ export function AuditHistory({ workflowId, runId, tr, date }: {
               <span className={runTone(item.status)}>{runLabel(item.status, tr)}</span>
               {item.node && <span className="break-all text-xs text-fg-2">Node · {item.node}</span>}
               {item.reason && <span>{reasonLabel(item.reason, tr)}</span>}
-              {item.due && item.stage === "schedule" && <span>{tr("กำหนด", "Due")} {date(item.due)}</span>}
+              {item.due && ["schedule", "settings"].includes(item.stage) && <span>{tr("กำหนด", "Due")} {date(item.due)}</span>}
               {item.job && <span>Job #{item.job}</span>}{item.run && <span>Run #{item.run}</span>}
               <span className="text-xs text-fg-2">v{item.revision} · {tr("บัญชี", "Account")} {item.actor ? `#${item.actor}` : "—"}</span>
             </li>)}

@@ -31,6 +31,8 @@ QUEUE_UPGRADES = [
         "failures INTEGER NOT NULL DEFAULT 0", "failure_reason VARCHAR(48)",
         "model_started BOOLEAN NOT NULL DEFAULT false",
         "slot_reason VARCHAR(32)", "merged_into_at TIMESTAMP",
+        "last_progress_at TIMESTAMP", "current_node VARCHAR(64)", "processed_count INTEGER NOT NULL DEFAULT 0",
+        "reviewed_at TIMESTAMP", "reviewed_by INTEGER", "input_count INTEGER", "next_page INTEGER NOT NULL DEFAULT 0",
     )
 ]
 

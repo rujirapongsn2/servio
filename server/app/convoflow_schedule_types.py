@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import ForeignKey, JSON, String, UniqueConstraint, false, select
+from sqlalchemy import ForeignKey, JSON, String, UniqueConstraint, false, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.orm_models import Base
@@ -20,6 +20,7 @@ class ScheduleInput(BaseModel):
     missed_policy: Literal["backfill", "run_once", "coalesce", "skip"] = "backfill"
     deliver: bool = False
     revision: Annotated[int, Field(gt=0)]
+    generation: str | None = Field(None, max_length=32)
 
     @field_validator("timezone")
     @classmethod
@@ -50,8 +51,10 @@ class Schedule(Base):
 
 
 LEASE = timedelta(minutes=5)
+STALL_AFTER = timedelta(minutes=10)
+MAX_EXECUTION = timedelta(minutes=30)
 RETRY_DELAYS = (timedelta(seconds=30), timedelta(minutes=2))
-REVIEW_STATES = ("dead_letter", "unconfirmed", "delivery_issue", "interrupted")
+REVIEW_STATES = ("failed", "partial", "blocked", "delivery_failed", "dead_letter", "unconfirmed", "delivery_issue", "interrupted")
 
 
 class Job(Base):
@@ -71,11 +74,30 @@ class Job(Base):
     started_at: Mapped[datetime | None]
     claim_token: Mapped[str | None] = mapped_column(String(32))
     heartbeat_at: Mapped[datetime | None]
+    last_progress_at: Mapped[datetime | None]
+    current_node: Mapped[str | None] = mapped_column(String(64))
+    input_count: Mapped[int | None]
+    next_page: Mapped[int] = mapped_column(default=0, server_default="0")
+    processed_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    reviewed_at: Mapped[datetime | None]
+    reviewed_by: Mapped[int | None]
     retry_at: Mapped[datetime | None]
     failures: Mapped[int] = mapped_column(default=0, server_default="0")
     failure_reason: Mapped[str | None] = mapped_column(String(48))
     model_started: Mapped[bool] = mapped_column(default=False, server_default=false())
     run_id: Mapped[int | None] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="SET NULL"))
+
+
+def stalled(job, now):
+    progress = job.last_progress_at or job.started_at
+    return job.status == "running" and bool(
+        (progress and progress <= now - STALL_AFTER)
+        or (job.started_at and job.started_at <= now - MAX_EXECUTION))
+
+
+def stalled_filter(now):
+    return (Job.status == "running") & (
+        (func.coalesce(Job.last_progress_at, Job.started_at) <= now - STALL_AFTER) | (Job.started_at <= now - MAX_EXECUTION))
 
 
 class WorkerPulse(Base):

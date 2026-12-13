@@ -419,6 +419,7 @@ function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
     rejected: tr("ปลายทางปฏิเสธรายงาน", "The destination rejected the report."),
     unconfirmed: tr("ยังยืนยันผลการส่งไม่ได้ ตรวจที่ปลายทางก่อนส่งใหม่", "Delivery is unconfirmed. Check the destination before sending again."),
     blocked: tr("ระงับการส่งเพราะสิทธิ์หรือการตั้งค่าเปลี่ยน", "Delivery was blocked after access or settings changed."),
+    incomplete: tr("ผลไม่ครบ ระงับการส่ง", "Incomplete report. Delivery blocked."),
     source_unavailable: tr("ข้อความต้นทางเปิดไม่ได้แล้ว", "Source messages are no longer available."),
   };
   async function deliver() {
@@ -472,7 +473,7 @@ function StepResultView({ step, result, skippedBy, tr }: { step: Step; result: S
       {output.logic.branches.length > 0 && <ul className="grid gap-1">
         {output.logic.branches.map(branch => <li key={branch.key} className={`flex justify-between gap-2 text-xs ${branch.selected ? "" : "text-fg-2"}`}>
           <span className="min-w-0 truncate">{branch.label ?? nodeBranchName(step, branch.key, tr)}</span>
-          <span className="shrink-0">{rooms(branch.rooms)} · {messages(branch.ids.length)}</span>
+          <span className="shrink-0">{rooms(branch.rooms)} · {messages(branch.count)}</span>
         </li>)}
       </ul>}
       {output.logic.summary && <SummaryOutput hasCoverage={!!output.logic.coverage} result={output.logic.summary} messages={result.messages} tr={tr} />}
@@ -581,7 +582,7 @@ function relativeTime(value: string, locale: string) {
 function ActivitySummary({ activity, locale, tr }: { activity: WorkflowActivity; locale: string; tr: Translate }) {
   const { schedule, lastJob, lastRunAt } = activity;
   const when = (value: string) => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
-  return <span className="grid shrink-0 justify-items-end gap-0.5 text-end text-xs">
+  return <span className="grid min-w-0 gap-0.5 text-xs sm:justify-items-end sm:text-end">
     {schedule?.enabled ? <span className="text-fg">{tr("ตั้งเวลาแล้ว", "Scheduled")}{schedule.nextAt && ` · ${tr("รอบถัดไป", "next")} ${when(schedule.nextAt)}`}</span>
       : schedule?.pausedByEdit ? <span className="text-amber-800 dark:text-amber-300">{tr("ตารางเวลาพักอยู่หลังแก้ไข", "Schedule paused after an edit")}</span>
       : <span className="text-fg-2">{tr("ไม่ได้ตั้งเวลา", "Not scheduled")}</span>}
@@ -594,8 +595,8 @@ function ActivitySummary({ activity, locale, tr }: { activity: WorkflowActivity;
   </span>;
 }
 
-function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
-  initial: Workflow | null; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
+function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
+  initialReviews: boolean; initial: Workflow | null; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
   canManageDestinations: boolean;
   onBack: () => void; onSaved: (workflow: Workflow) => void; tr: Translate; locale: string;
 }) {
@@ -1110,7 +1111,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
         </span>
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
-        {saved && <ScheduleSettings key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
+        {saved && <ScheduleSettings initialReviews={initialReviews} key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
           scoped={!!scope} disabled={busy || dirty} hasAction={!!actionStep} destination={destination?.name}
           date={date} locale={locale} tr={tr} onStatus={setScheduleStatus}
           onRun={id => {
@@ -1450,8 +1451,11 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           <h3 className="text-sm font-semibold">{stepTitle(node, tr)} {node.skipped && <span className="text-fg-2">{tr("· ข้าม", "· Skipped")}</span>}</h3>
           <Coverage coverage={node.coverage} tr={tr} />
           {node.action && saved && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
-            allowed={!dirty && !!destination && saved.revision === lastRun.revision}
+            allowed={lastRun.status === "succeeded" && !dirty && !!destination && saved.revision === lastRun.revision}
             send={async () => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, { method: "POST" }))} />}
+          {node.artifacts?.status === "incomplete" && <p role="status" className="text-sm text-fg-2">
+            {tr("ผลไม่ครบ ระงับการดาวน์โหลด", "Incomplete report. Download blocked.")}
+          </p>}
           {node.artifacts?.status === "source_unavailable" && <p role="status" className="text-sm text-fg-2">
             {tr("ข้อความต้นทางเปิดไม่ได้แล้ว", "Source messages are no longer available.")}
           </p>}
@@ -1496,6 +1500,8 @@ export default function ConvoFlowPage() {
   const [createChannel, setCreateChannel] = useState("");
   const workspace = scopes?.workspaces.find(item => String(item.id) === selectedScope);
   const [channels, setChannels] = useState<ReturnType<typeof parseChannels>>([]);
+  const [initialReviews, setInitialReviews] = useState(false);
+  const [listStale, setListStale] = useState(false);
   const [active, setActive] = useState<Workflow | "new" | null>(null);
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -1528,6 +1534,7 @@ export default function ConvoFlowPage() {
       if (abort.signal.aborted) return;
       if (!Array.isArray(list)) throw new Error("Invalid workflow list");
       setWorkflows(list.map(parseWorkflow));
+      setListStale(false);
       const loaded = parseChannels(sources);
       setChannels(loaded);
       // With a single channel there is nothing to choose.
@@ -1536,6 +1543,27 @@ export default function ConvoFlowPage() {
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
   }, [selectedScope, listVersion]);
+
+  useEffect(() => {
+    if (!selectedScope || loading || failed || active || deleting !== null) return;
+    const abort = new AbortController();
+    const query = selectedScope === "personal" ? "" : `?workspace_id=${selectedScope}`;
+    let timer = setTimeout(refresh, 30000);
+    async function refresh() {
+      try {
+        const list = await workflowRequest(base + "/workflows" + query, { signal: abort.signal });
+        if (abort.signal.aborted) return;
+        if (!Array.isArray(list)) throw new Error("Invalid workflow list");
+        setWorkflows(list.map(parseWorkflow));
+        setListStale(false);
+      } catch {
+        if (!abort.signal.aborted) setListStale(true);
+      } finally {
+        if (!abort.signal.aborted) timer = setTimeout(refresh, 30000);
+      }
+    }
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [selectedScope, loading, failed, active, deleting]);
 
   async function removeWorkflow(workflow: Workflow) {
     if (deleting !== null || !window.confirm(tr(
@@ -1559,10 +1587,10 @@ export default function ConvoFlowPage() {
 
   const needsChannel = !!workspace && !createChannel && !loading && !failed;
 
-  if (active) return <Editor initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
+  if (active) return <Editor initialReviews={initialReviews} initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
     scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: Number(createChannel) } : undefined) : active.scope}
     workspaceName={workspace?.name} canManageDestinations={!!workspace?.canManageDestinations}
-    onBack={() => { setActive(null); setListVersion(version => version + 1); }}
+    onBack={() => { setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
     onSaved={workflow => setWorkflows(previous => [workflow, ...previous.filter(item => item.id !== workflow.id)])} />;
 
   return <section className="grid min-w-0 gap-4 p-4 sm:p-6 lg:p-8">
@@ -1599,6 +1627,7 @@ export default function ConvoFlowPage() {
           channelId={Number(createChannel)} tr={tr} />}
     </div>}
     {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
+    {listStale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตรายการไม่สำเร็จ ข้อมูลอาจล้าสมัย", "Refresh failed. Status may be outdated.")}</p>}
     {deleteError && <p role="alert" className="text-sm text-danger">{deleteError}</p>}
     {failed ? <p role="alert">{tr("เปิด ConvoFlow ไม่สำเร็จ", "Could not open ConvoFlow.")}</p>
       : loading ? <p role="status">{tr("กำลังโหลด", "Loading…")}</p>
@@ -1606,7 +1635,7 @@ export default function ConvoFlowPage() {
         {workflows.length === 0 && <li className="p-4 text-sm text-fg-2">{selectedScope ? tr("ยังไม่มี Workflow", "No workflows yet")
           : tr("คุณยังไม่มีพื้นที่หรือช่องทางที่มีสิทธิ์จัดการ Workflow", "You have no workspace or channel with workflow access.")}</li>}
         {workflows.map(workflow => <li key={workflow.id} className="flex items-center gap-2 pr-2">
-          <button disabled={deleting !== null} className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-start hover:bg-hover" onClick={() => setActive(workflow)}>
+          <button disabled={deleting !== null} className="flex min-w-0 flex-1 flex-col items-start justify-between gap-2 px-3 py-3 text-start sm:flex-row sm:items-center hover:bg-hover" onClick={() => setActive(workflow)}>
             <span className="min-w-0 break-words font-medium">{workflow.name}
               {workflow.scope && <span className="block text-xs font-normal text-fg-2">
                 {channels.find(channel => channel.id === workflow.scope?.channelId)?.name ?? tr("ช่องทาง LINE ที่บันทึกไว้", "Saved LINE channel")}
@@ -1614,6 +1643,12 @@ export default function ConvoFlowPage() {
             </span>
             {workflow.activity && <ActivitySummary activity={workflow.activity} locale={locale} tr={tr} />}
           </button>
+          {!!workflow.activity?.reviewCount && <button disabled={deleting !== null}
+            className="rounded-lg border border-current px-2 py-1 text-xs font-medium text-amber-800 dark:text-amber-300"
+            aria-label={tr(`ตรวจสอบ ${workflow.activity.reviewCount} งานของ ${workflow.name}`, `Review ${workflow.activity.reviewCount} jobs for ${workflow.name}`)}
+            onClick={() => { setInitialReviews(true); setActive(workflow); }}>
+            {tr("รอตรวจ", "Review")} {workflow.activity.reviewCount}
+          </button>}
           <details className="relative shrink-0" onKeyDown={event => {
             if (event.key !== "Escape" || !event.currentTarget.open) return;
             event.currentTarget.open = false;

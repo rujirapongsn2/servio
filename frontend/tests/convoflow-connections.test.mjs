@@ -160,3 +160,23 @@ test("audit preserves execution references and discards extra fields", () => {
   assert.equal(model.runLabel(row.status, th => th), "ส่งแล้ว");
   assert.equal(model.runTone("rejected"), "text-danger");
 });
+
+test("outstanding reviews survive newer successes and stalls differ from a lost worker", () => {
+  const at = "2026-12-13T01:00:00Z";
+  const workflow = model.parseWorkflow({ id: 2, revision: 1, name: "test", definition: graph([]),
+    activity: { last_job: { status: "succeeded", at }, review_count: 3 } });
+  assert.equal(workflow.activity.lastJob.status, "succeeded");
+  assert.equal(workflow.activity.reviewCount, 3);
+  assert.equal(model.jobStatus("running", false, true), "stalled");
+  assert.equal(model.jobStatus("running", true, true), "lease_expired");
+  assert.equal(model.parseHealth({ required: true, status: "stalled", oldest_at: at, last_seen_at: at }).status, "stalled");
+  assert.equal(model.runLabel("acknowledged", th => th), "ตรวจแล้ว");
+});
+
+test("large branches use exact counts independently of the evidence preview", () => {
+  const run = model.parseRun({ id: 1, revision: 1, matched_count: 1000000, messages: [], channel: "LINE",
+    at: "now", start_at: "then", logic: [{ node_id: "if", kind: "condition", skipped: false,
+      branches: [{ key: "true", selected: true, room_count: 2, message_count: 1000000, message_ids: [1, 2] }] }] });
+  assert.equal(run.logic[0].branches[0].count, 1000000);
+  assert.deepEqual(run.logic[0].branches[0].ids, [1, 2]);
+});
