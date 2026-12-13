@@ -90,3 +90,19 @@ test("each rejected connection names the rule that blocks it", () => {
   assert.equal(code(flow, "summary", "action", "success"), null);
   assert.equal(code(flow, "summary", "artifacts", "artifacts"), null);
 });
+
+test("run processing status is distinct from delivery and missing status is never green", () => {
+  const run = { id: 1, revision: 1, matched_count: 1, at: "", start_at: "", channel: "LINE", messages: [] };
+  const en = (_, english) => english;
+  const th = thai => thai;
+  assert.equal(model.parseRun(run).status, "unknown");
+  for (const [status, label] of Object.entries({
+    failed: "Failed", no_match: "No match", no_data: "No data", partial: "Partial",
+    unconfirmed: "Delivery unconfirmed", delivery_failed: "Delivery failed", unknown: "Unknown status",
+  })) {
+    assert.equal(model.parseRun({ ...run, status }).status, status);
+    assert.equal(model.runLabel(status, en), label);
+    assert.match(model.runLabel(status, th), /[ก-ฮ]/);
+    assert.notEqual(model.runTone(status), model.runTone("succeeded"));
+  }
+});

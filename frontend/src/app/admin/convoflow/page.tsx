@@ -9,7 +9,7 @@ import "reactflow/dist/style.css";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
@@ -552,8 +552,6 @@ function KeywordSettings({ step, update, tr }: { step: Extract<Step, { kind: "ke
   </>;
 }
 
-const failedRounds = new Set(["failed", "blocked", "interrupted", "delivery_issue"]);
-
 function relativeTime(value: string, locale: string) {
   const seconds = (new Date(value).getTime() - Date.now()) / 1000;
   const units: [Intl.RelativeTimeFormatUnit, number][] = [["day", 86400], ["hour", 3600], ["minute", 60]];
@@ -565,22 +563,17 @@ function relativeTime(value: string, locale: string) {
 /** One line a list reader can trust: is it scheduled, and did the latest run work. */
 function ActivitySummary({ activity, locale, tr }: { activity: WorkflowActivity; locale: string; tr: Translate }) {
   const { schedule, lastJob, lastRunAt } = activity;
-  const jobIsLatest = lastJob && (!lastRunAt || new Date(lastJob.at) >= new Date(lastRunAt));
-  const failed = !!jobIsLatest && failedRounds.has(lastJob.status);
   const when = (value: string) => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
   return <span className="grid shrink-0 justify-items-end gap-0.5 text-end text-xs">
     {schedule?.enabled ? <span className="text-fg">{tr("ตั้งเวลาแล้ว", "Scheduled")}{schedule.nextAt && ` · ${tr("รอบถัดไป", "next")} ${when(schedule.nextAt)}`}</span>
       : schedule?.pausedByEdit ? <span className="text-amber-800 dark:text-amber-300">{tr("ตารางเวลาพักอยู่หลังแก้ไข", "Schedule paused after an edit")}</span>
       : <span className="text-fg-2">{tr("ไม่ได้ตั้งเวลา", "Not scheduled")}</span>}
-    {failed ? <span className="text-danger">{tr("รอบตามเวลาล่าสุดไม่สำเร็จ", "Latest scheduled run failed")} · {relativeTime(lastJob.at, locale)}</span>
-      : jobIsLatest && lastJob.status === "skipped" ? <span className="text-amber-800 dark:text-amber-300">
-        {tr("รอบตามเวลาล่าสุดถูกข้าม ไม่ได้รัน", "Latest scheduled round was skipped")} · {relativeTime(lastJob.at, locale)}</span>
-      : jobIsLatest && lastJob.status === "queued" ? <span className="text-fg-2">{tr("รอบตามเวลากำลังรอคิว", "Scheduled round is queued")}</span>
-      : jobIsLatest && lastJob.status === "running" ? <span className="text-fg-2">{tr("กำลังรันรอบตามเวลา", "Scheduled round is running")}</span>
-      : jobIsLatest && lastJob.status === "succeeded" ? <span className="text-fg-2">{tr("รอบตามเวลาล่าสุดสำเร็จ", "Latest scheduled run succeeded")} · {relativeTime(lastJob.at, locale)}</span>
-      : jobIsLatest ? <span className="text-fg-2">{tr("รอบตามเวลาล่าสุด", "Latest scheduled round")} {relativeTime(lastJob.at, locale)}</span>
-      : lastRunAt ? <span className="text-fg-2">{tr("รันล่าสุด", "Last run")} {relativeTime(lastRunAt, locale)}</span>
-      : <span className="text-fg-2">{tr("ยังไม่เคยรัน", "Never run")}</span>}
+    {lastJob && <span className={runTone(lastJob.status)}>
+      {tr("รอบตามเวลา", "Scheduled run")} · {runLabel(lastJob.status, tr)} · {relativeTime(lastJob.at, locale)}
+    </span>}
+    {lastRunAt && (!lastJob || new Date(lastRunAt) > new Date(lastJob.at)) &&
+      <span className="text-fg-2">{tr("รันล่าสุด", "Last run")} · {relativeTime(lastRunAt, locale)}</span>}
+    {!lastJob && !lastRunAt && <span className="text-fg-2">{tr("ยังไม่เคยรัน", "Never run")}</span>}
   </span>;
 }
 
@@ -624,7 +617,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
   const [recent, setRecent] = useState<ReturnType<typeof parseRecentRuns>>([]);
   const [loadingRun, setLoadingRun] = useState(false);
   const [execution, setExecution] = useState<{
-    phase: "running" | "completed" | "failed"; nodes: Map<string, RunNodeProgress>;
+    phase: "running" | "completed" | "failed"; outcome?: string; nodes: Map<string, RunNodeProgress>;
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const undoable = undoStack.at(-1)?.after === definition ? undoStack.at(-1) : undefined;
@@ -992,7 +985,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           }
         });
         setLastRun(result);
-        setExecution({ phase: "completed", nodes: new Map(result.progress.map(node => [node.id, node])) });
+        setExecution({ phase: "completed", outcome: result.status, nodes: new Map(result.progress.map(node => [node.id, node])) });
       }
       if (leaveAfterSave) { onBack(); return null; }
       if (!run) setMessage(tr("บันทึกฉบับร่างแล้ว", "Draft saved"));
@@ -1136,16 +1129,16 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           {{ editor: tr("ออกแบบ", "Editor"), runs: tr("ผลรัน", "Runs"), files: tr("ผลลัพธ์", "Output") }[view]}
         </Button>)}
       </nav>
-      {visibleExecution && <div className="flex min-h-10 min-w-0 items-center gap-2 text-xs">
-        <div role="status" className={`flex min-w-0 items-center gap-1.5 font-medium ${visibleExecution.phase === "completed" ? "text-success" : visibleExecution.phase === "failed" ? "text-danger" : "text-brand"}`}>
-          {visibleExecution.phase === "completed" && <Check size={14} className="shrink-0" aria-hidden />}
+      {visibleExecution && panel === "editor" && <div className="flex min-h-10 min-w-0 items-center gap-2 text-xs">
+        <div role="status" className={`flex min-w-0 items-center gap-1.5 font-medium ${visibleExecution.phase === "completed" ? runTone(visibleExecution.outcome ?? "unknown") : visibleExecution.phase === "failed" ? "text-danger" : "text-brand"}`}>
+          {visibleExecution.outcome === "succeeded" && <Check size={14} className="shrink-0" aria-hidden />}
           {visibleExecution.phase === "running" && <LoaderCircle size={14} className="shrink-0 motion-safe:animate-spin" aria-hidden />}
-          <span className={visibleExecution.phase === "completed" && panel === "editor" ? "sr-only sm:not-sr-only sm:truncate" : "truncate"}>{visibleExecution.phase === "running" ? (runningNodes.length
+          <span className="break-words">{visibleExecution.phase === "running" ? (runningNodes.length
             ? tr(`กำลังทำงาน · ${runningNodes.map(node => stepTitle(node, tr)).join(", ")}`, `Running · ${runningNodes.map(node => stepTitle(node, tr)).join(", ")}`)
             : tr("กำลังรัน Workflow", "Running workflow"))
-            : visibleExecution.phase === "completed" ? tr("รันเสร็จแล้ว", "Run completed") : tr("การรันไม่สมบูรณ์", "Run incomplete")}</span>
+            : visibleExecution.phase === "completed" ? runLabel(visibleExecution.outcome ?? "unknown", tr) : tr("การรันไม่สมบูรณ์", "Run incomplete")}</span>
         </div>
-        {panel === "editor" && visibleExecution.phase === "completed" && <Button size="sm" variant="outline" className="px-2 sm:px-3"
+        {visibleExecution.phase === "completed" && <Button size="sm" variant="outline" className="px-2 sm:px-3"
           onClick={() => setPanel("runs")}>{tr("ดูผลรัน", "View results")}</Button>}
       </div>}
 
@@ -1424,9 +1417,9 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     </section>}
     {panel === "runs" && lastRun && <section className="grid min-w-0 gap-2 rounded-xl border border-border bg-surface p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="font-semibold">{oldRun ? tr("ผลรอบก่อนหน้า", "Earlier run") : tr("ผลรัน", "Run result")}</h2>
+        <h2 className="font-semibold">{oldRun ? tr("ผลรอบก่อนหน้า", "Earlier run") : tr("ผลรัน", "Run result")} <span className={runTone(lastRun.status)}>· {tr("ประมวลผล", "Processing")} {runLabel(lastRun.status, tr)}</span></h2>
         {!oldRun && lastRun.progress.length > 0 && <Button size="sm" variant="outline" onClick={() => {
-          setExecution({ phase: "completed", nodes: new Map(lastRun.progress.map(node => [node.id, node])) });
+          setExecution({ phase: "completed", outcome: lastRun.status, nodes: new Map(lastRun.progress.map(node => [node.id, node])) });
           setPanel("editor");
         }}>{tr("ดูสถานะบน Canvas", "View execution on canvas")}</Button>}
       </div>

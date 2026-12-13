@@ -62,7 +62,10 @@ def completed_node(entry: dict) -> tuple[str, list[str]]:
     if entry["skipped"]:
         return "skipped", branches
     if "summary" in entry:
-        status = {"ready": "succeeded", "no_evidence": "skipped"}.get(entry["summary"]["status"], "failed")
+        summary = entry["summary"]
+        if summary.get("limited") and summary["status"] in {"ready", "no_evidence"}:
+            return "partial", branches
+        status = {"ready": "succeeded", "no_evidence": "skipped"}.get(summary["status"], "failed")
         return status, branches
     if "artifacts" in entry:
         files = entry["artifacts"]
@@ -71,6 +74,24 @@ def completed_node(entry: dict) -> tuple[str, list[str]]:
     if "action" in entry:
         return "preview", branches
     return ("partial" if len(branches) > 1 else "failed") if "error" in branches else "succeeded", branches
+
+
+def processing_status(matched_count: int, logic: list[dict]) -> str:
+    """Evaluate the saved trace independently of a later manual delivery."""
+    statuses = {completed_node(entry)[0] for entry in logic}
+    if "failed" in statuses:
+        # Successful routing alone does not constitute a usable output.
+        usable = any(entry.get("summary", {}).get("status") == "ready"
+                     or entry.get("artifacts", {}).get("files") for entry in logic)
+        return "partial" if usable else "failed"
+    if "partial" in statuses:
+        return "partial"
+    if not matched_count:
+        return "no_data"
+    summaries = [entry for entry in logic if entry["kind"] == "summary"]
+    if summaries and not any(entry.get("summary", {}).get("status") == "ready" for entry in summaries):
+        return "no_match"
+    return "succeeded"
 
 
 class StrictModel(BaseModel):
@@ -843,6 +864,7 @@ def run_info(db: Session, user: str, row: Run) -> dict:
     return {
         "id": row.id, "revision": row.revision, "at": utc_string(row.at), "start_at": utc_string(row.start_at),
         "matched_count": row.matched_count, "channel": channel.name,
+        "status": processing_status(row.matched_count, row.logic),
         "logic": visible_node_results(row, set(messages), receipt_status),
         "node_progress": [
             {"node_id": node["id"], "status": status, "branches": branches}
@@ -1248,13 +1270,34 @@ def revoke_report_destination(workspace_id: int, channel_id: int, tool_id: int, 
             db.delete(grant)
 
 
-def schedule_info(schedule: Schedule | None, job: Job | None):
+def schedule_reason(db: Session, job: Job) -> str | None:
+    """Expose a stable reason code without returning report contents or exception text."""
+    if job.status not in {"failed", "partial"} or not job.run_id:
+        return None
+    logic = db.scalar(select(Run.logic).where(Run.id == job.run_id, Run.workflow_id == job.workflow_id))
+    for entry in logic or []:
+        summary = entry.get("summary", {})
+        if summary.get("status") in {"unavailable", "invalid_response"}:
+            return "summary_" + summary["status"]
+        if summary.get("limited"):
+            return "summary_limited"
+        if entry.get("artifacts", {}).get("failed"):
+            return "artifact_error"
+        if any(branch["selected"] and branch["key"] == "error" for branch in entry["branches"]):
+            return "decision_error"
+    return None
+
+
+def schedule_info(db: Session, schedule: Schedule | None, job: Job | None):
+    if schedule is None and job is None:
+        return {"config": None, "last": None}
     config = None
     if schedule is not None:
         config = {name: getattr(schedule, name) for name in ScheduleInput.model_fields}
         config["paused_by_edit"] = schedule.paused_by_edit
         config["next_at"] = utc_string(schedule.next_at) if schedule.next_at else None
-    return {"config": config, "last": {
+    return {"config": config, "checked_at": utc_string(now_utc()), "last": {
+        "reason": schedule_reason(db, job),
         "status": job.status, "at": utc_string(job.due_at), "run_id": job.run_id,
     } if job else None}
 
@@ -1264,7 +1307,7 @@ def read_schedule(workflow_id: int, user: str = Depends(get_current_user)):
     with get_db() as db:
         owned(db, user, workflow_id)
         last = db.scalar(select(Job).where(Job.workflow_id == workflow_id).order_by(Job.id.desc()).limit(1))
-        return schedule_info(db.get(Schedule, workflow_id), last)
+        return schedule_info(db, db.get(Schedule, workflow_id), last)
 
 
 @router.put("/workflows/{workflow_id}/schedule")
@@ -1292,7 +1335,7 @@ def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(
         schedule.run_as_id = principal(db, user).id if scope and request.enabled else None
         schedule.next_at = next_occurrence(request, now_utc()) if request.enabled else None
         last = db.scalar(select(Job).where(Job.workflow_id == workflow_id).order_by(Job.id.desc()).limit(1))
-        return schedule_info(schedule, last)
+        return schedule_info(db, schedule, last)
 
 
 def current_delivery_status(row: Delivery):

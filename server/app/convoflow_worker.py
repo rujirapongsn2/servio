@@ -72,12 +72,21 @@ def process(job_id):
             require_editor(user)
             run = build_run(workflow_id, revision, user, due)
         run_id = run["id"]
-        status = "succeeded"
-        if delivery and any(node.get("action", {}).get("status") == "preview" for node in run["logic"]):
+        processing = run["status"]
+        action = next((node for node in run["logic"] if node["kind"] == "action"), None)
+        if not delivery or processing != "succeeded":
+            status = processing
+        elif not action or action["skipped"]:
+            status = "no_match"
+        elif action.get("action", {}).get("status") != "preview":
+            status = "blocked"
+        else:
             options = {"actor_id": actor_id} if scoped else {}
+            # Once dispatch begins an unexpected transport failure may follow a successful send.
+            status = "unconfirmed"
             outcome = deliver_run(workflow_id, run_id, user, schedule_generation=generation, **options)["status"]
-            if outcome != "sent":
-                status = "delivery_issue"
+            status = {"sent": "succeeded", "unconfirmed": "unconfirmed", "rejected": "delivery_failed",
+                      "blocked": "blocked"}.get(outcome, "delivery_issue")
     except HTTPException as error:
         status = "blocked" if error.status_code in {403, 404, 409} else "failed"
     except Exception as error:

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 
 import { CalendarClock, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { id } from "./model";
+import { id, runLabel, runTone } from "./model";
 import { isRow } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 
@@ -46,12 +46,25 @@ const initial: Schedule = {
 };
 const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm";
 
+function reasonLabel(reason: string | null, tr: Translate) {
+  switch (reason) {
+    case "summary_unavailable": return tr("บริการสรุปไม่พร้อม", "Summary service unavailable");
+    case "summary_invalid_response": return tr("ตรวจสอบผลสรุปไม่ได้", "Invalid summary response");
+    case "summary_limited": return tr("ข้อมูลเกินขนาดที่สรุปได้", "Summary input truncated");
+    case "decision_error": return tr("จำแนกข้อความไม่ได้", "Classification failed");
+    case "artifact_error": return tr("สร้างไฟล์ไม่ครบ", "File generation incomplete");
+    default: return null;
+  }
+}
+
 function parseSchedule(value: unknown) {
   if (!isRow(value)) throw new Error("Invalid schedule");
   const config = value.config;
+  const checkedAt = typeof value.checked_at === "string" ? value.checked_at : null;
   const last = isRow(value.last) && typeof value.last.status === "string" && typeof value.last.at === "string"
-    ? { status: value.last.status, at: value.last.at, runId: id(value.last.run_id) ? value.last.run_id : null } : null;
-  if (config === null) return { schedule: initial, paused: false, next: null, last };
+    ? { status: value.last.status, at: value.last.at,
+      reason: typeof value.last.reason === "string" ? value.last.reason : null, runId: id(value.last.run_id) ? value.last.run_id : null } : null;
+  if (config === null) return { schedule: initial, paused: false, next: null, last, checkedAt };
   if (!isRow(config) || typeof config.enabled !== "boolean" || typeof config.deliver !== "boolean"
     || (config.frequency !== "daily" && config.frequency !== "weekly") || typeof config.local_time !== "string"
     || typeof config.timezone !== "string" || typeof config.weekday !== "number") throw new Error("Invalid schedule settings");
@@ -59,7 +72,7 @@ function parseSchedule(value: unknown) {
     enabled: config.enabled, deliver: config.deliver, frequency: config.frequency,
     local_time: config.local_time, timezone: config.timezone, weekday: config.weekday,
   };
-  return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last };
+  return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last, checkedAt };
 }
 
 export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
@@ -69,6 +82,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
   const path = `/convoflow/workflows/${workflowId}/schedule`;
   const [schedule, setSchedule] = useState<Schedule>(initial);
   const [result, setResult] = useState<ReturnType<typeof parseSchedule> | null>(null);
+  const [stale, setStale] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState("");
@@ -86,16 +100,21 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]);
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded || busy) return;
     const abort = new AbortController();
-    const timer = setInterval(() => {
+    const refresh = () => {
       workflowRequest(path, { signal: abort.signal }).then(parseSchedule).then(data => {
-        if (!abort.signal.aborted) setResult(data);
-      }).catch(() => {});
-    }, 5000);
+        if (!abort.signal.aborted) {
+          setResult(data);
+          setStale(false);
+        }
+      }).catch(() => { if (!abort.signal.aborted) setStale(true); });
+    };
+    refresh();
+    const timer = setInterval(refresh, 5000);
     return () => { abort.abort(); clearInterval(timer); };
-  }, [expanded, path]);
-  const status: ScheduleStatus = result
+  }, [expanded, path, busy]);
+  const status: ScheduleStatus = stale ? "unavailable" : result
     ? result.schedule.enabled ? "active" : result.paused ? "paused" : scoped && result.last?.status === "blocked" ? "blocked" : "off"
     : error ? "unavailable" : "loading";
   useEffect(() => { onStatus(status); }, [onStatus, status]);
@@ -119,11 +138,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
       setBusy(false);
     }
   }
-  const statusNames: Record<string, string> = {
-    queued: tr("รอรัน", "Queued"), running: tr("กำลังรัน", "Running"), succeeded: tr("สำเร็จ", "Completed"),
-    failed: tr("ล้มเหลว", "Failed"), blocked: tr("ถูกระงับ", "Blocked"), skipped: tr("ข้าม", "Skipped"),
-    interrupted: tr("หยุดระหว่างรัน", "Interrupted"), delivery_issue: tr("ตรวจสอบการส่ง", "Check delivery"),
-  };
+  const reason = reasonLabel(result?.last?.reason ?? null, tr);
   const scheduleDate = (value: string) => {
     if (!result) return date(value);
     try {
@@ -195,7 +210,12 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
         onClick={() => void save()}>{tr("บันทึกตารางเวลา", "Save schedule")}</Button>
     </fieldset>
     {disabled && <p className="mt-2 text-xs text-fg-2">{tr("บันทึกฉบับร่างก่อนแก้ตารางเวลา การแก้ Workflow จะพักตารางเดิม", "Save the draft first. Editing the workflow pauses its schedule.")}</p>}
-    {result?.last && <p className="mt-2 text-sm text-fg-2">{tr("รอบล่าสุด", "Last run")} {scheduleDate(result.last.at)} · {statusNames[result.last.status] ?? result.last.status}</p>}
+    {result?.last && <p className="mt-2 text-sm text-fg-2">
+      {tr("รอบล่าสุด", "Last run")} {scheduleDate(result.last.at)} ·{" "}
+      <span className={runTone(result.last.status)}>{runLabel(result.last.status, tr)}{reason && ` · ${reason}`}</span>
+    </p>}
+    {stale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตสถานะไม่ได้", "Status refresh failed")}</p>}
+    {result?.checkedAt && <p className="text-xs text-fg-2">{tr("ตรวจล่าสุด", "Last checked")} {scheduleDate(result.checkedAt)}</p>}
     {result?.last?.runId && <Button className="mt-2" variant="outline" size="sm"
       onClick={() => { if (result.last?.runId) onRun(result.last.runId); }}>{tr("เปิดผลรอบตามเวลา", "Open scheduled run")}</Button>}
     {message && <p role="status" className="mt-2 text-sm">{message}</p>}

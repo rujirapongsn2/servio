@@ -1196,3 +1196,132 @@ def test_workflow_list_reports_schedule_and_latest_runs(client):
     assert rows[busy]["schedule"]["enabled"] is True and rows[busy]["schedule"]["next_at"]
     assert rows[busy]["last_run_at"] is not None
     assert rows[busy]["last_job"]["status"] == "failed", "the newest scheduled round is reported"
+
+
+@pytest.mark.parametrize("summary_status,expected", [
+    ("unavailable", "failed"),
+    ("invalid_response", "failed"),
+    ("no_evidence", "no_match"),
+    ("empty", "no_data"),
+])
+def test_scheduled_summary_outcome(client, monkeypatch, summary_status, expected):
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    if summary_status == "empty":
+        payload["definition"]["nodes"][3]["words"] = ["absent keyword"]
+
+    async def summarize(excerpts, **kwargs):
+        return {"status": "no_evidence" if not excerpts else summary_status,
+                "limited": False, "input_ids": [item["id"] for item in excerpts], "points": []}
+
+    async def unexpected_send(*args):
+        pytest.fail("A missing report must never reach a destination")
+
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    monkeypatch.setattr(convoflow, "send_report", unexpected_send)
+    workflow_id = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{workflow_id}"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1, "deliver": True}
+    assert api.put(path + "/schedule", json=config).status_code == 200
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    schedule = api.get(path + "/schedule").json()
+    assert schedule["checked_at"]
+    job = schedule["last"]
+    assert job["status"] == expected
+    assert job["reason"] == ("summary_" + summary_status if expected == "failed" else None)
+    assert api.get(WORKFLOWS).json()[0]["activity"]["last_job"]["status"] == expected
+    run = api.get(path + "/runs/latest").json()
+    assert run["id"] == job["run_id"]
+    assert run["status"] == expected
+    assert run["logic"][-1]["skipped"]
+    with get_db() as db:
+        assert db.get(Delivery, job["run_id"]) is None
+
+
+@pytest.mark.parametrize("outcome,expected", [
+    ("rejected", "delivery_failed"),
+    ("unconfirmed", "unconfirmed"),
+    ("limited", "partial"),
+    ("error", "unconfirmed"),
+])
+def test_schedule_distinguishes_incomplete_reports_and_delivery(client, monkeypatch, outcome, expected):
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    calls = []
+
+    async def send(*args):
+        calls.append(args)
+        if outcome == "error":
+            raise RuntimeError("fake transport failed")
+        return outcome
+
+    original = convoflow.summarize
+
+    async def summarize(*args, **kwargs):
+        return {**await original(*args, **kwargs), "limited": outcome == "limited"}
+
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    monkeypatch.setattr(convoflow, "send_report", send)
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{key}/schedule"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1, "deliver": True}
+    assert api.put(path, json=config).status_code == 200
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    assert api.get(path).json()["last"]["status"] == expected
+    assert len(calls) == (0 if outcome == "limited" else 1)
+
+
+def test_oversized_schedule_does_not_send_a_truncated_report(client, monkeypatch):
+    # P1.2 will replace this guard with complete processing in batches.
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    with get_db() as db:
+        db.add_all(message(i, 11, CLOCK, "CASE 50%") for i in range(100, 150))
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{key}/schedule"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1, "deliver": True}
+    assert api.put(path, json=config).status_code == 200
+    monkeypatch.setattr(convoflow, "send_report", lambda *args: pytest.fail("truncated report"))
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    last = api.get(path).json()["last"]
+    assert last["status"] == "failed" and last["run_id"] is None
+
+
+def test_late_slot_is_visible_in_schedule_history(client):
+    # Legacy skip policy. P1.4 adds configurable backfill.
+    api, _, _ = client
+    key = api.post(WORKFLOWS, json=draft()).json()["id"]
+    path = f"{WORKFLOWS}/{key}/schedule"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1}
+    assert api.put(path, json=config).status_code == 200
+    convoflow_worker.enqueue_due(CLOCK + timedelta(minutes=7))
+    last = api.get(path).json()["last"]
+    assert last["status"] == "skipped" and last["run_id"] is None
+    assert last["at"] == "2026-11-26T12:01:00+00:00"
+
+
+def test_legacy_condition_evaluates_the_dataset_across_rooms(client):
+    # Keep this result for migrated Dataset rules. P3.2 adds per-conversation scope.
+    api, _, get_db = client
+    with get_db() as db:
+        db.get(HubLineMessage, 1).text = "CASE 50% สั่งซื้อ 2 ชิ้น"
+        db.get(HubLineMessage, 3).text = "CASE 50% ยกเลิกนัด"
+    payload = draft(room=None)
+    graph = payload["definition"]
+    graph["nodes"].append({
+        "kind": "condition", "id": "check", "x": 0, "y": 0,
+        "conditions": {"operator": "all", "rules": [
+            {"kind": "keyword", "term": "สั่งซื้อ"}, {"kind": "keyword", "term": "ยกเลิก"},
+        ]},
+    })
+    graph["edges"].append({"source": "keyword", "target": "check"})
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    run = api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).json()
+    selected = next(branch for branch in run["logic"][0]["branches"] if branch["selected"])
+    assert selected["key"] == "true" and selected["room_count"] == 2

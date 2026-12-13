@@ -260,6 +260,36 @@ function parseMessages(rows: unknown[]) {
   });
 }
 
+export function runLabel(status: string, tr: (th: string, en: string) => string) {
+  switch (status) {
+    case "queued": return tr("รอรัน", "Queued");
+    case "running": return tr("กำลังรัน", "Running");
+    case "succeeded": return tr("สำเร็จ", "Completed");
+    case "failed": return tr("ล้มเหลว", "Failed");
+    case "blocked": return tr("ถูกระงับ", "Blocked");
+    case "skipped": return tr("ข้าม", "Skipped");
+    case "interrupted": return tr("หยุดระหว่างรัน", "Interrupted");
+    case "delivery_issue": return tr("ตรวจสอบการส่ง", "Check delivery");
+    case "delivery_failed": return tr("ส่งไม่สำเร็จ", "Delivery failed");
+    case "unconfirmed": return tr("ยังยืนยันการส่งไม่ได้", "Delivery unconfirmed");
+    case "partial": return tr("ผลไม่ครบ", "Partial");
+    case "no_data": return tr("ไม่พบข้อความ", "No data");
+    case "no_match": return tr("ไม่ตรงเงื่อนไข", "No match");
+    default: return tr("ไม่ทราบสถานะ", "Unknown status");
+  }
+}
+
+export function runTone(status: string) {
+  switch (status) {
+    case "failed": case "blocked": case "interrupted": case "delivery_failed":
+      return "text-danger";
+    case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
+      return "text-amber-800 dark:text-amber-300";
+    case "succeeded": return "text-success";
+    default: return "text-fg-2";
+  }
+}
+
 export function parseRun(value: unknown) {
   if (!isRow(value) || !id(value.id) || !id(value.revision) || typeof value.matched_count !== "number"
     || typeof value.at !== "string" || typeof value.start_at !== "string" || typeof value.channel !== "string"
@@ -267,7 +297,7 @@ export function parseRun(value: unknown) {
   const messages = parseMessages(value.messages);
   const logic = Array.isArray(value.logic) ? value.logic.map(parseLogic) : [];
   const progress = Array.isArray(value.node_progress) ? value.node_progress.map(parseNodeProgress) : [];
-  return { logic, progress, id: value.id, revision: value.revision, count: value.matched_count,
+  return { logic, progress, status: typeof value.status === "string" ? value.status : "unknown", id: value.id, revision: value.revision, count: value.matched_count,
     at: value.at, startAt: value.start_at, channel: value.channel, messages };
 }
 
