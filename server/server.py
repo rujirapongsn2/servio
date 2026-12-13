@@ -42,6 +42,7 @@ from app.session_manager import session_manager
 from app.intent_service import intent_service
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Request, Response, status, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer
 import asyncio
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 import os
@@ -136,14 +137,19 @@ app.add_middleware(
 )
 
 
+optional_bearer = HTTPBearer(auto_error=False)
+
+
 @app.middleware("http")
 async def enforce_admin_scope(request: Request, call_next):
     path = request.url.path
-    authorization = request.headers.get("Authorization", "")
     auth_paths = {"/api/admin/auth/login", "/api/admin/auth/me", "/api/admin/auth/change-password"}
-    if path.startswith("/api/") and path not in auth_paths and authorization.startswith("Bearer "):
+    # Read the token with the same HTTPBearer that get_current_user uses (the scheme is case-insensitive there),
+    # so every header that authenticates a route is scoped here too.
+    credentials = await optional_bearer(request) if path.startswith("/api/") and path not in auth_paths else None
+    if credentials:
         try:
-            payload = decode_access_token(authorization.removeprefix("Bearer "))
+            payload = decode_access_token(credentials.credentials)
             username = payload.get("sub")
         except Exception:
             username = None
@@ -246,6 +252,31 @@ class Workflow(VoiceWorkflowBase):
              
              # Trigger Real-Time Intent Analysis (Fire and Forget)
              asyncio.create_task(intent_service.analyze_and_update(self.session_id, self.connection.history))
+
+
+async def respond(workflow: Workflow, connection: WebsocketHelper, session_id: str, user_input: str, *, speak=False):
+    """Streams the AI answer and, when asked, speaks it.
+
+    Web Chat sends the answer while it is generated, so a takeover is refused while the room is busy (the same 409
+    LINE and WhatsApp give while a send is in flight). A spoken answer keeps the room busy until its audio is sent.
+    """
+    live = session_manager.sessions.get(session_id)
+    # A room already with staff gets no AI answer, so nothing is spoken and staff replies are not held up.
+    holding = speak and live is not None and live.mode != "MANUAL"
+    if holding:
+        live.background_responses += 1
+    try:
+        async for new_output_tokens in workflow.run(user_input):
+            await connection.stream_response(new_output_tokens, is_text=True)
+        if speak and (live is None or holding):
+            from app.chat_media import speech
+            import io, wave
+            spoken = await speech(str(connection.history[-1].get('content', '')))
+            with wave.open(io.BytesIO(spoken)) as wav:
+                await connection.send_audio_chunk(VoiceStreamEventAudio(data=np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)))
+    finally:
+        if holding:
+            live.background_responses -= 1
 
 
 # In-memory store for pending stream tokens
@@ -495,16 +526,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                     except (ValueError, OSError):
                         await websocket.send_json({'type': 'error', 'message': 'Invalid or unsupported attachment'})
                         continue
-                    async for new_output_tokens in workflow.run(user_input):
-                        await connection.stream_response(new_output_tokens, is_text=True)
-                    live = session_manager.sessions.get(session_id)
-                    if request.speak and (not live or live.mode != "MANUAL"):
-                        from app.chat_media import speech
-                        import io, wave
-                        spoken = await speech(str(connection.history[-1].get('content', '')))
-                        if not live or live.mode != "MANUAL":
-                            with wave.open(io.BytesIO(spoken)) as wav:
-                                await connection.send_audio_chunk(VoiceStreamEventAudio(data=np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)))
+                    await respond(workflow, connection, session_id, user_input, speak=request.speak)
                 elif is_new_text_message(message):
                     try:
                         user_input = process_inputs(message, connection)
@@ -901,72 +923,76 @@ async def admin_monitor_endpoint(
     else:
         allowed_team_ids = _db.get_accessible_team_ids(current_user, "operator")
 
-    await session_manager.connect_admin(
-        websocket,
-        session_id,
-        team_agent_id=team_agent_id,
-        allowed_team_ids=allowed_team_ids,
-    )
+    def room_refusal(target, *, force: bool = False) -> str | None:
+        """Why this admin cannot act on the room now; a lost session or lost team access stays generic."""
+        if target is None or (
+            _db.get_accessible_team_ids(current_user, "admin") is not None if target.team_agent_id is None
+            else not _db.has_team_access(current_user, target.team_agent_id, "admin")
+        ):
+            return "unavailable"
+        if target.reply_busy:
+            return "reply_busy"
+        # Only a team admin of the room's team or a super admin passes the check above, so force may override.
+        if target.operator_username not in (None, current_user) and not force:
+            return "held_by_other"
+        return None
 
-    # Send team context to the admin client
-    if session_id:
-        await websocket.send_json({
-            "type": "session_team",
-            "session_id": session_id,
-            "team_agent_id": session_team_id,
-        })
+    async def refuse(kind: str, reasons: list[str], alternatives: list[str], **fields):
+        await websocket.send_json({"type": f"{kind}.refused", "session_id": session_id,
+                                   "reasons": reasons, "alternatives": alternatives, **fields})
 
     try:
+        # Registered inside the try, so a socket closed during the handshake is still unregistered by finally.
+        await session_manager.connect_admin(
+            websocket,
+            session_id,
+            team_agent_id=team_agent_id,
+            allowed_team_ids=allowed_team_ids,
+            username=current_user,
+        )
+        if session_id:
+            await websocket.send_json({
+                "type": "session_team",
+                "session_id": session_id,
+                "team_agent_id": session_team_id,
+            })
         while True:
             data = await websocket.receive_json()
             if not session_id or data.get("session_id") != session_id:
                 continue
-            # Handle admin actions
-            if data.get("type") == "set_mode":
-                target_session_id = data.get("session_id")
-                mode = data.get("mode")
-                if target_session_id and mode in ["AI", "MANUAL"]:
-                    target_session = session_manager.sessions.get(target_session_id)
-                    target_team_id = target_session.team_agent_id if target_session else None
-                    if target_session is None:
-                        continue
-                    if target_team_id is None and _db.get_accessible_team_ids(current_user, "admin") is not None:
-                        continue
-                    if target_team_id is not None and not _db.has_team_access(current_user, target_team_id, "admin"):
-                        continue
-                    if target_session.operator_username not in (None, current_user):
-                        continue
-                    if target_session.reply_busy:
-                        continue
-                    session_manager.set_mode(target_session_id, mode, operator=current_user if mode == "MANUAL" else None)
+            target_session = session_manager.sessions.get(session_id)
+            if data.get("type") == "set_mode" and data.get("mode") in ("AI", "MANUAL"):
+                mode = data["mode"]
+                reason = room_refusal(target_session, force=data.get("force") is True)
+                if reason:
+                    await refuse("set_mode", [reason], ["take_over"] if reason == "held_by_other" else [], mode=mode)
+                    continue
+                session_manager.set_mode(session_id, mode, operator=current_user if mode == "MANUAL" else None,
+                                         via=websocket)
 
-            elif data.get("type") == "admin_message":
-                target_session_id = data.get("session_id")
-                content = data.get("content")
-                if target_session_id and content:
-                    target_session = session_manager.sessions.get(target_session_id)
-                    target_team_id = target_session.team_agent_id if target_session else None
-                    if target_session is None:
-                        continue
-                    if target_team_id is None and _db.get_accessible_team_ids(current_user, "admin") is not None:
-                        continue
-                    if target_team_id is not None and not _db.has_team_access(current_user, target_team_id, "admin"):
-                        continue
-                    if (target_session.mode != "MANUAL" or target_session.operator_username not in (None, current_user)
-                            or target_session.reply_busy):
-                        continue
-                    decision = web_send_check(target_session, "operator")
-                    if not decision.allowed:
-                        await websocket.send_json({"type": "admin_message.refused", "session_id": target_session_id,
-                                                   "content": content, **refusal(decision)})
-                        continue
-                    target_session.operator_reply_in_progress = True
-                    try:
-                        await session_manager.send_to_user(target_session_id, content)
-                    finally:
-                        target_session.operator_reply_in_progress = False
+            elif data.get("type") == "admin_message" and data.get("content"):
+                content = data["content"]
+                reason = room_refusal(target_session) or (None if target_session.mode == "MANUAL" else "not_manual")
+                if reason:
+                    await refuse("admin_message", [reason], ["take_over"] if reason == "held_by_other" else [],
+                                 content=content)
+                    continue
+                decision = web_send_check(target_session, "operator")
+                if not decision.allowed:
+                    await refuse("admin_message", **refusal(decision), content=content)
+                    continue
+                if target_session.operator_username is None:
+                    # Only the holder sends: writing in a released room takes it over, as the monitor has no separate claim.
+                    session_manager.set_mode(session_id, "MANUAL", operator=current_user, via=websocket)
+                target_session.operator_reply_in_progress = True
+                try:
+                    await session_manager.send_to_user(session_id, content)
+                finally:
+                    target_session.operator_reply_in_progress = False
 
     except WebSocketDisconnect:
+        pass
+    finally:
         session_manager.disconnect_admin(websocket, session_id)
 
 

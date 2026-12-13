@@ -58,6 +58,7 @@ export function reasonLabel(reason: string | null, tr: Translate): string | null
   switch (reason) {
     case "stalled": return tr("งานค้างหรือเกินเวลา", "Stalled or timed out");
     case "source_changed": return tr("ข้อความต้นทางเปลี่ยน ข้ามเฉพาะรอบนี้", "Source changed for this slot");
+    case "source_incomplete": return tr("อ่านบัญชีต้นทางไม่ครบ ไม่ส่งรายงานรอบนี้", "Some Source accounts unreadable. Report not sent");
     case "revision_changed": return tr("รุ่นตารางหรือ Workflow เปลี่ยน", "Schedule or workflow version changed");
     case "access_changed": return tr("ตรวจสิทธิ์และปลายทาง", "Check access and destination");
     case "input_limit": return tr("เกิน 10,000 ข้อความ ลดช่วงเวลาหรือเพิ่มตัวกรอง", "Over 10,000 messages. Narrow the window or filter.");

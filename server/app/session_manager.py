@@ -1,7 +1,7 @@
 import asyncio
 from typing import Dict, List, Optional, Any
 from fastapi import WebSocket
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import time
 import uuid
 
@@ -21,6 +21,8 @@ class SessionInfo(BaseModel):
     channel_user_id: Optional[str] = None
     api_key_id: Optional[int] = None
     operator_username: Optional[str] = None
+    # The monitor socket whose claim holds the room; None when the hold came from the ConvoHub inbox.
+    operator_socket: Optional[int] = Field(default=None, exclude=True)
     response_in_progress: bool = False
     background_responses: int = 0
     operator_reply_in_progress: bool = False
@@ -44,6 +46,8 @@ class SessionManager:
         # Map admin websocket -> allowed team filter context.
         # None means all teams (super admin or legacy fallback).
         self.admin_team_context: Dict[int, Optional[set[int]]] = {}
+        # Map session monitor websocket -> (username, session_id).
+        self.monitor_users: Dict[int, tuple[str, str]] = {}
 
     async def connect(
         self,
@@ -92,6 +96,7 @@ class SessionManager:
         session_id: Optional[str] = None,
         team_agent_id: Optional[int] = None,
         allowed_team_ids: Optional[List[int]] = None,
+        username: Optional[str] = None,
     ):
         await websocket.accept()
         if team_agent_id is not None:
@@ -101,6 +106,8 @@ class SessionManager:
         else:
             self.admin_team_context[id(websocket)] = None
         if session_id:
+            if username:
+                self.monitor_users[id(websocket)] = (username, session_id)
             # Admin monitoring specific session
             if session_id not in self.admin_connections:
                 self.admin_connections[session_id] = []
@@ -127,6 +134,21 @@ class SessionManager:
         if websocket in self.dashboard_admins:
             self.dashboard_admins.remove(websocket)
         self.admin_team_context.pop(id(websocket), None)
+        self.monitor_users.pop(id(websocket), None)
+        session = self.sessions.get(session_id) if session_id else None
+        if session is None or session.operator_socket != id(websocket):
+            return
+        holder = (session.operator_username, session_id)
+        other = next((key for key, entry in self.monitor_users.items() if entry == holder), None)
+        if other is not None:
+            session.operator_socket = other
+        elif not session.reply_busy:
+            # Released as the inbox releases: the room stays MANUAL with no holder, so AI does not resume unasked.
+            self.set_mode(session_id, "MANUAL")
+        else:
+            # Mid-reply the hold stays (a team admin can force-release it), but no longer points at the closed socket,
+            # whose id a later socket could reuse.
+            session.operator_socket = None
 
     async def update_session(self, session_id: str, message: Dict, is_user: bool = True):
         if session_id in self.sessions:
@@ -200,10 +222,12 @@ class SessionManager:
             sessions = [session for session in sessions if session.team_agent_id == team_agent_id]
         return sessions
 
-    def set_mode(self, session_id: str, mode: str, *, operator: str | None = None):
+    def set_mode(self, session_id: str, mode: str, *, operator: str | None = None, via: WebSocket | None = None):
         if session_id in self.sessions:
-            self.sessions[session_id].mode = mode
-            self.sessions[session_id].operator_username = operator if mode == "MANUAL" else None
+            session = self.sessions[session_id]
+            session.mode = mode
+            session.operator_username = operator if mode == "MANUAL" else None
+            session.operator_socket = id(via) if session.operator_username and via else None
             # Notify admins
             asyncio.create_task(self.broadcast_mode_update(session_id, mode))
 

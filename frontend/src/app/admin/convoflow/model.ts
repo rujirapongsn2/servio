@@ -16,9 +16,21 @@ export type ConditionRule =
   | { kind: "keyword"; term: string; match: "contains" | "not_contains" }
   | { kind: "branch"; node_id: string | null; branch: string | null };
 export type ConditionGroup = { operator: "all" | "any"; rules: ConditionRule[] };
+export type Membership = "static" | "include_new";
+type Pinned = { membership: Membership; pinned: number[] | null };
+export type SourceChannelType = "line" | "whatsapp" | "web_chat";
+// A Workspace Source selection, kept exactly as the server stores it (server/app/source_selection.py).
+export type SourceSelection =
+  | ({ kind: "workspace" } & Pinned)
+  | ({ kind: "channel_types"; channel_types: SourceChannelType[] } & Pinned)
+  | ({ kind: "account_group"; group_id: number } & Pinned)
+  | { kind: "accounts"; channel_ids: number[] }
+  | { kind: "rooms"; rooms: { channel_id: number; room_id: number }[] };
+// A LINE message is keyed by its id; other channels by the ledger event key, e.g. "whatsapp:12" or "web:3".
+export type MessageKey = number | string;
 export type Step = StepBase & (
   | { kind: "manual" }
-  | { kind: "source"; channel_id: number | null; thread_id: number | null }
+  | { kind: "source"; channel_id: number | null; thread_id: number | null; selection: SourceSelection | null }
   | { kind: "window"; days: 1 | 7 }
   | { kind: "keyword"; words: string[]; match: "any" | "all" }
   | { kind: "semantic"; rule: string }
@@ -120,6 +132,214 @@ export function id(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+export function messageKey(value: unknown): value is MessageKey {
+  return id(value) || (typeof value === "string" && /^(whatsapp|web):[1-9]\d{0,15}$/.test(value));
+}
+
+const channelTypes = new Set(["line", "whatsapp", "web_chat"]);
+
+function parsePinned(value: Record<string, unknown>): Pinned {
+  if ((value.membership !== "static" && value.membership !== "include_new")
+    || !(value.pinned == null || (Array.isArray(value.pinned) && value.pinned.every(id)))) throw new Error("Invalid Source selection");
+  return { membership: value.membership, pinned: value.pinned ?? null };
+}
+
+export function parseSelection(value: unknown): SourceSelection {
+  if (isRow(value)) {
+    switch (value.kind) {
+      case "workspace": return { kind: value.kind, ...parsePinned(value) };
+      case "channel_types":
+        if (Array.isArray(value.channel_types) && value.channel_types.length
+          && value.channel_types.every((type: unknown) => typeof type === "string" && channelTypes.has(type))) {
+          return { kind: value.kind, channel_types: value.channel_types, ...parsePinned(value) };
+        }
+        break;
+      case "account_group": if (id(value.group_id)) return { kind: value.kind, group_id: value.group_id, ...parsePinned(value) }; break;
+      case "accounts":
+        if (Array.isArray(value.channel_ids) && value.channel_ids.length && value.channel_ids.every(id)) {
+          return { kind: value.kind, channel_ids: value.channel_ids };
+        }
+        break;
+      case "rooms":
+        if (Array.isArray(value.rooms) && value.rooms.length
+          && value.rooms.every((room: unknown) => isRow(room) && id(room.channel_id) && id(room.room_id))) {
+          return { kind: value.kind, rooms: value.rooms.map((room: { channel_id: number; room_id: number }) => ({ channel_id: room.channel_id, room_id: room.room_id })) };
+        }
+    }
+  }
+  throw new Error("Invalid Source selection");
+}
+
+// The selection that reads one Workspace channel, or one conversation in it: a new Workspace workflow's first Source.
+export function channelSelection(channelId: number, roomId: number | null): SourceSelection {
+  return roomId === null ? { kind: "accounts", channel_ids: [channelId] } : { kind: "rooms", rooms: [{ channel_id: channelId, room_id: roomId }] };
+}
+
+export type SelectionKind = SourceSelection["kind"];
+export const selectionKinds: SelectionKind[] = ["workspace", "channel_types", "account_group", "accounts", "rooms"];
+export const sourceChannelTypes: SourceChannelType[] = ["line", "whatsapp", "web_chat"];
+export type SourceAccount = { id: number; type: SourceChannelType; name: string; groupId: number | null };
+export type SourceOptions = { accounts: SourceAccount[]; groups: { id: number; name: string }[] };
+export type ExclusionReason = "no_permission" | "inactive" | "not_found" | "room_not_found";
+export type SourcePreview = {
+  membership: Membership;
+  pinned: number[] | null;
+  complete: boolean;
+  accounts: { id: number; type: SourceChannelType; name: string; rooms: number; messages: number; selectedRooms: { id: number; name: string | null }[] | null }[];
+  // Type and name are null when the user may not read the account.
+  excluded: { channelId: number | null; type: SourceChannelType | null; name: string | null; roomId: number | null; reason: ExclusionReason }[];
+  totals: { accounts: number; rooms: number; messages: number };
+};
+
+function channelType(value: unknown): value is SourceChannelType {
+  return typeof value === "string" && channelTypes.has(value);
+}
+
+function count(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function parseSourceOptions(value: unknown): SourceOptions {
+  if (!isRow(value) || !Array.isArray(value.accounts) || !Array.isArray(value.groups)) throw new Error("Invalid Source options");
+  const groups = value.groups.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.name !== "string") throw new Error("Invalid account group");
+    return { id: row.id, name: row.name };
+  });
+  const accounts = value.accounts.map((row: unknown) => {
+    if (!isRow(row) || !id(row.channel_id) || !channelType(row.channel_type) || typeof row.name !== "string"
+      || !(row.group_id === null || id(row.group_id))) throw new Error("Invalid Source account");
+    return { id: row.channel_id, type: row.channel_type, name: row.name, groupId: row.group_id };
+  });
+  return { accounts, groups };
+}
+
+export function parseSourceRooms(value: unknown) {
+  if (!isRow(value) || !Array.isArray(value.items) || !(value.next_after === null || id(value.next_after))) {
+    throw new Error("Invalid rooms");
+  }
+  const items = value.items.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || !(row.name === null || typeof row.name === "string")
+      || !(row.kind === null || row.kind === "group" || row.kind === "user")) throw new Error("Invalid room");
+    return { id: row.id, name: row.name, kind: row.kind };
+  });
+  return { items, next: value.next_after };
+}
+
+const reasons = new Set(["no_permission", "inactive", "not_found", "room_not_found"]);
+
+export function parseSourcePreview(value: unknown): SourcePreview {
+  if (!isRow(value) || (value.membership !== "static" && value.membership !== "include_new") || typeof value.complete !== "boolean"
+    || !(value.pinned === null || (Array.isArray(value.pinned) && value.pinned.every(id)))
+    || !Array.isArray(value.accounts) || !Array.isArray(value.excluded) || !isRow(value.totals)
+    || !count(value.totals.accounts) || !count(value.totals.rooms) || !count(value.totals.messages)) throw new Error("Invalid Source preview");
+  const accounts = value.accounts.map((row: unknown) => {
+    if (!isRow(row) || !id(row.channel_id) || !channelType(row.channel_type) || typeof row.name !== "string"
+      || !count(row.rooms) || !count(row.messages) || !(row.selected_rooms === null || (Array.isArray(row.selected_rooms)
+        && row.selected_rooms.every((room: unknown) => isRow(room) && id(room.id) && (room.name === null || typeof room.name === "string")))))
+      throw new Error("Invalid Source preview account");
+    return { id: row.channel_id, type: row.channel_type, name: row.name, rooms: row.rooms, messages: row.messages,
+      selectedRooms: row.selected_rooms === null ? null : row.selected_rooms.map((room: { id: number; name: string | null }) => ({ id: room.id, name: room.name })) };
+  });
+  const excluded = value.excluded.map((row: unknown) => {
+    if (!isRow(row) || typeof row.reason !== "string" || !reasons.has(row.reason) || !(row.channel_id === null || id(row.channel_id))
+      || !(row.channel_type === null || channelType(row.channel_type)) || !(row.name === null || typeof row.name === "string")
+      || !(row.room_id === null || id(row.room_id))) throw new Error("Invalid Source exclusion");
+    return { channelId: row.channel_id, type: row.channel_type, name: row.name, roomId: row.room_id, reason: row.reason as ExclusionReason };
+  });
+  return { membership: value.membership, pinned: value.pinned, complete: value.complete, accounts, excluded,
+    totals: { accounts: value.totals.accounts, rooms: value.totals.rooms, messages: value.totals.messages } };
+}
+
+function membershipOf(selection: SourceSelection | null): Membership {
+  return selection && "membership" in selection ? selection.membership : "static";
+}
+
+/** The selection after choosing another kind, keeping what still applies. Any change drops a published pin, so the
+ * next publish pins what the preview shows then. */
+export function selectionOfKind(kind: SelectionKind, current: SourceSelection | null, options: SourceOptions): SourceSelection {
+  const rule = { membership: membershipOf(current), pinned: null };
+  switch (kind) {
+    case "workspace": return { kind, ...rule };
+    case "channel_types": return { kind, channel_types: current?.kind === "channel_types" ? current.channel_types : [], ...rule };
+    case "account_group": return { kind, group_id: current?.kind === "account_group" ? current.group_id : options.groups[0]?.id ?? 0, ...rule };
+    case "accounts": return { kind, channel_ids: current?.kind === "accounts" ? current.channel_ids
+      : current?.kind === "rooms" ? [...new Set(current.rooms.map(room => room.channel_id))] : [] };
+    case "rooms": return { kind, rooms: current?.kind === "rooms" ? current.rooms : [] };
+  }
+}
+
+/** A rule selection with another membership. static reads only the accounts pinned at publish; include_new reads
+ * accounts that match later too. */
+export function withMembership(selection: SourceSelection, membership: Membership): SourceSelection {
+  return "membership" in selection ? { ...selection, membership, pinned: null } : selection;
+}
+
+export function toggleChannelType(selection: Extract<SourceSelection, { kind: "channel_types" }>, type: SourceChannelType): SourceSelection {
+  const chosen = new Set(selection.channel_types);
+  if (chosen.has(type)) chosen.delete(type);
+  else chosen.add(type);
+  return { ...selection, channel_types: sourceChannelTypes.filter(item => chosen.has(item)), pinned: null };
+}
+
+export function toggleAccount(selection: Extract<SourceSelection, { kind: "accounts" }>, channelId: number): SourceSelection {
+  return { ...selection, channel_ids: selection.channel_ids.includes(channelId)
+    ? selection.channel_ids.filter(item => item !== channelId) : [...selection.channel_ids, channelId] };
+}
+
+export function toggleRoom(selection: Extract<SourceSelection, { kind: "rooms" }>, channelId: number, roomId: number): SourceSelection {
+  const same = (room: { channel_id: number; room_id: number }) => room.channel_id === channelId && room.room_id === roomId;
+  return { ...selection, rooms: selection.rooms.some(same)
+    ? selection.rooms.filter(room => !same(room)) : [...selection.rooms, { channel_id: channelId, room_id: roomId }] };
+}
+
+/** Whether the server accepts the selection: the picker may hold an unfinished one while the user chooses. */
+export function selectionReady(selection: SourceSelection): boolean {
+  switch (selection.kind) {
+    case "workspace": return true;
+    case "channel_types": return selection.channel_types.length > 0;
+    case "account_group": return id(selection.group_id);
+    case "accounts": return selection.channel_ids.length > 0;
+    case "rooms": return selection.rooms.length > 0;
+  }
+}
+
+export type PublishBlocker = "incomplete" | "empty" | "partial";
+
+export function previewBlocker(preview: SourcePreview): PublishBlocker | null {
+  if (!preview.complete) return "partial";
+  return preview.accounts.length ? null : "empty";
+}
+
+/** What publishing saves: the previewed selection, with a static rule pinned to exactly the accounts the preview
+ * listed, so an account linked after the preview is not read without being shown first. */
+export function publishedSelection(selection: SourceSelection, preview: SourcePreview): SourceSelection {
+  return "membership" in selection && selection.membership === "static" && selection.pinned === null && preview.pinned
+    ? { ...selection, pinned: preview.pinned } : selection;
+}
+
+/** The selection without what the preview could not read, or null when nothing can be dropped. A pinned rule is
+ * pinned again at the next publish to the accounts readable then. */
+export function dropExcluded(selection: SourceSelection, preview: SourcePreview): SourceSelection | null {
+  if (!preview.excluded.length) return null;
+  const lost = new Set(preview.excluded.filter(item => item.roomId === null).map(item => item.channelId));
+  if ("membership" in selection) return selection.pinned === null ? null : { ...selection, pinned: null };
+  if (selection.kind === "accounts") {
+    const channel_ids = selection.channel_ids.filter(channelId => !lost.has(channelId));
+    return channel_ids.length ? { ...selection, channel_ids } : null;
+  }
+  const missing = new Set(preview.excluded.map(item => `${item.channelId}:${item.roomId}`));
+  const rooms = selection.rooms.filter(room => !lost.has(room.channel_id) && !missing.has(`${room.channel_id}:${room.room_id}`));
+  return rooms.length ? { ...selection, rooms } : null;
+}
+
+export function selectedChannel(step: Extract<Step, { kind: "source" }>): { channelId: number; roomId: number | null } | null {
+  const selection = step.selection;
+  if (selection === null) return step.channel_id === null ? null : { channelId: step.channel_id, roomId: step.thread_id };
+  if (selection.kind === "accounts" && selection.channel_ids.length === 1) return { channelId: selection.channel_ids[0], roomId: null };
+  if (selection.kind === "rooms" && selection.rooms.length === 1) return { channelId: selection.rooms[0].channel_id, roomId: selection.rooms[0].room_id };
+  return null;
+}
+
 function parseThreshold(value: unknown) {
   if (value == null) return null;
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) throw new Error("Invalid Choice threshold");
@@ -203,8 +423,9 @@ function parseStep(value: unknown): Step {
       if (id(value.minimum)) return { ...base, kind, minimum: value.minimum, conditions: parseConditionGroup(value.conditions) };
       break;
     case "source":
+      if (value.selection != null) return { ...base, kind, channel_id: null, thread_id: null, selection: parseSelection(value.selection) };
       if ((value.channel_id === null || id(value.channel_id)) && (value.thread_id === null || id(value.thread_id))) {
-        return { ...base, kind, channel_id: value.channel_id, thread_id: value.thread_id };
+        return { ...base, kind, channel_id: value.channel_id, thread_id: value.thread_id, selection: null };
       }
       break;
     case "window":
@@ -273,11 +494,17 @@ export function parseRooms(value: unknown) {
   return { items, next: value.next_after };
 }
 
+const messageLinks = [
+  /^\/admin\/convohub\?line_channel_id=\d+&thread_id=\d+&message_id=\d+$/,
+  /^\/admin\/convohub\?whatsapp_channel_id=\d+&thread_id=\d+&message_id=\d+$/,
+  /^\/admin\/convohub\?team_agent_id=\d+&web_source_id=\d+&conversation_id=\d+&message_id=\d+$/,
+];
+
 function parseMessages(rows: unknown[]) {
   return rows.map((row: unknown) => {
-    if (!isRow(row) || !id(row.id) || typeof row.text !== "string" || typeof row.at !== "string"
+    if (!isRow(row) || !messageKey(row.id) || typeof row.text !== "string" || typeof row.at !== "string"
       || !(row.room === null || typeof row.room === "string") || !(row.kind === "group" || row.kind === "user")
-      || typeof row.href !== "string" || !/^\/admin\/convohub\?line_channel_id=\d+&thread_id=\d+&message_id=\d+$/.test(row.href)) {
+      || typeof row.href !== "string" || !messageLinks.some(pattern => pattern.test(row.href as string))) {
       throw new Error("Invalid message reference");
     }
     return { id: row.id, text: row.text, at: row.at, room: row.room, kind: row.kind, href: row.href };
@@ -352,8 +579,9 @@ function parseSummary(value: unknown) {
   }
   const points = value.points.map((point: unknown) => {
     if (!isRow(point) || typeof point.text !== "string"
-      || !Array.isArray(point.message_ids) || !point.message_ids.every(id)) throw new Error("Invalid summary point");
-    return { text: point.text, ids: point.message_ids };
+      || !Array.isArray(point.message_ids) || !point.message_ids.every(messageKey)) throw new Error("Invalid summary point");
+    const ids: MessageKey[] = point.message_ids;
+    return { text: point.text, ids };
   });
   const verifiedStatus: SummaryStatus = status;
   return { status: verifiedStatus, points, limited: value.limited };
@@ -392,22 +620,25 @@ function parseCoverage(value: unknown) {
     return { reason, count };
   });
   if (reasons.reduce((sum, item) => sum + item.count, 0) !== value.incomplete) throw new Error("Incomplete breakdown");
-  return { total: value.total, incomplete: value.incomplete, reasons };
+  // A Source counts selected accounts it could not read; every other node counts messages.
+  const unit: "accounts" | "messages" = value.unit === "accounts" ? "accounts" : "messages";
+  return { total: value.total, incomplete: value.incomplete, reasons, unit };
 }
 
 function parseLogic(value: unknown) {
   if (!isRow(value) || typeof value.node_id !== "string" || typeof value.skipped !== "boolean"
-    || (value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
+    || (value.kind !== "source" && value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
     || !Array.isArray(value.branches)) throw new Error("Invalid logic result");
   const branches = value.branches.map((branch: unknown) => {
     if (!isRow(branch) || typeof branch.key !== "string" || typeof branch.selected !== "boolean"
       || typeof branch.room_count !== "number" || !Array.isArray(branch.message_ids)
-      || !branch.message_ids.every(id)) throw new Error("Invalid branch result");
+      || !branch.message_ids.every(messageKey)) throw new Error("Invalid branch result");
+    const ids: MessageKey[] = branch.message_ids;
     return { key: branch.key, label: typeof branch.label === "string" ? branch.label : null,
       count: typeof branch.message_count === "number" ? branch.message_count : branch.message_ids.length,
-      selected: branch.selected, rooms: branch.room_count, ids: branch.message_ids };
+      selected: branch.selected, rooms: branch.room_count, ids };
   });
-  const kind: Extract<StepKind, "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
+  const kind: Extract<StepKind, "source" | "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
   return { id: value.node_id, kind, skipped: value.skipped, branches, conditionGroup: value.condition_group === true,
     coverage: parseCoverage(value.coverage),
     inputCount: typeof value.input_count === "number" ? value.input_count : null,
@@ -585,7 +816,7 @@ export function newStep(kind: StepKind, nodes: Step[] = [], heights: Partial<Rec
   const base = { id: next === 1 ? kind : `${kind}-${next}`, x, y };
   switch (kind) {
     case "manual": return { ...base, kind };
-    case "source": return { ...base, kind, channel_id: null, thread_id: null };
+    case "source": return { ...base, kind, channel_id: null, thread_id: null, selection: null };
     case "window": return { ...base, kind, days: 1 };
     case "keyword": return { ...base, kind, words: [], match: "any" };
     case "semantic": return { ...base, kind, rule: "" };

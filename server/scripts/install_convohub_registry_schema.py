@@ -2,13 +2,15 @@
 import argparse
 import os
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.convohub_whatsapp_send import WhatsAppTemplate  # noqa: F401  registers the template table
+from app.convohub_whatsapp_inbox import WhatsAppAgent, WhatsAppRead  # noqa: F401  registers inbox tables
 from app.omnichannel_consent import ContactConsent  # noqa: F401  registers the consent table
 from app.omnichannel_ledger import RegistryBase
+from app.convoflow import Workflow, WorkspaceWorkflow, workspace_sources
 
 UPGRADES = (
     "ALTER TABLE convohub_registry_line_messages ADD COLUMN IF NOT EXISTS sender_provider_id VARCHAR(33)",
@@ -35,7 +37,30 @@ UPGRADES = (
           UNIQUE (channel_id, request_id);
       END IF;
     END $$""",
+    # P2.4.1: the operator who took a WhatsApp conversation over.
+    "ALTER TABLE convohub_whatsapp_threads ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES admins(id) ON DELETE SET NULL",
+    # P2.4.2: per-room response mode and state generation for WhatsApp AI replies.
+    "ALTER TABLE convohub_whatsapp_threads ADD COLUMN IF NOT EXISTS mode VARCHAR(6)",
+    "ALTER TABLE convohub_whatsapp_threads ADD COLUMN IF NOT EXISTS generation VARCHAR(36)",
+    # Rooms taken over before modes existed stay with people, even if the holder later loses access.
+    "UPDATE convohub_whatsapp_threads SET mode = 'MANUAL' WHERE operator_id IS NOT NULL AND mode IS NULL",
 )
+
+
+def convert_workspace_sources(connection) -> int:
+    """P2.5.3: store each Workspace workflow's one-channel Source as the equivalent selection. Idempotent."""
+    if not inspect(connection).has_table(WorkspaceWorkflow.__tablename__):
+        return 0
+    rows = connection.execute(select(Workflow.id, Workflow.definition).join(
+        WorkspaceWorkflow, WorkspaceWorkflow.workflow_id == Workflow.id).order_by(Workflow.id).with_for_update(of=Workflow)).all()
+    changed = 0
+    for workflow_id, definition in rows:
+        converted = workspace_sources(definition)
+        if converted != definition:
+            # The revision stays: the selection reads exactly the channel or room the workflow read before.
+            connection.execute(update(Workflow).where(Workflow.id == workflow_id).values(definition=converted))
+            changed += 1
+    return changed
 
 
 def main():
@@ -50,6 +75,7 @@ def main():
                 print(CreateIndex(index, if_not_exists=True).compile(dialect=postgresql.dialect()))
         for sql in UPGRADES:
             print(sql + ";")
+        print("-- --apply also stores each Workspace workflow's one-channel Source as the equivalent selection.")
         return
     database_url = os.environ.get("DATABASE_URL")
     if not database_url:
@@ -64,6 +90,7 @@ def main():
             metadata.create_all(connection, checkfirst=True)
             for sql in UPGRADES:
                 connection.execute(text(sql))
+            converted = convert_workspace_sources(connection)
             schema = inspect(connection)
             for table in metadata.sorted_tables:
                 actual = {column["name"] for column in schema.get_columns(table.name)}
@@ -71,7 +98,7 @@ def main():
                     raise SystemExit(f"Incompatible table: {table.name}")
     finally:
         engine.dispose()
-    print("ConvoHub registry schema is ready.")
+    print(f"ConvoHub registry schema is ready. Workspace workflow Sources converted: {converted}.")
 
 
 if __name__ == "__main__":

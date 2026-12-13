@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import httpx
 from PIL import Image
@@ -298,6 +298,90 @@ def test_setup_reports_saved_config_and_real_webhook_observations_without_creden
     app.dependency_overrides[get_current_user] = lambda: "bob"
     assert client.get(path).status_code == 403
     assert client.post(path + "/check").status_code == 403
+
+
+def signed_body():
+    raw = json.dumps({"destination": BOT, "events": [body_event()]}).encode()
+    return raw, base64.b64encode(hmac.digest(SECRET.encode(), raw, hashlib.sha256)).decode()
+
+
+def wait_until_blocked(call):
+    with line.get_db() as probe:
+        while not probe.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                    "AND wait_event_type = 'Lock'")):
+            assert not call.done(), call.result()
+            probe.rollback()
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locks need PostgreSQL")
+def test_unsigned_webhook_is_refused_without_waiting_for_the_channel_lock(fixture):
+    raw, _ = signed_body()
+    with ThreadPoolExecutor(1) as pool, line.get_db() as db:
+        db.get(ChannelConfig, 2, with_for_update=True)
+        call = pool.submit(line.persist_webhook, 7, raw, "invalid")
+        with pytest.raises(HTTPException) as refused:
+            call.result(timeout=10)
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locks need PostgreSQL")
+def test_webhook_signed_with_a_secret_rotated_while_it_waited_is_refused(fixture):
+    client, *_ = fixture
+    raw, signature = signed_body()
+    with ThreadPoolExecutor(1) as pool:
+        with line.get_db() as db:
+            row = db.get(ChannelConfig, 2, with_for_update=True)
+            call = pool.submit(line.persist_webhook, 7, raw, signature)
+            wait_until_blocked(call)
+            row.config = {**row.config, "channel_secret": "rotated-secret"}
+        with pytest.raises(HTTPException) as refused:
+            call.result(timeout=10)
+    assert refused.value.status_code == 401
+    assert client.get(CHANNEL + "/conversations").json()["items"] == []
+
+
+def save_settings(client, config):
+    response = client.put("/api/admin/channel-configs/line?team_agent_id=7",
+                          json={"name": "Edited LINE", "is_active": True, "config": config})
+    assert response.status_code == 200, response.text
+
+
+def stored_config():
+    with line.get_db() as db:
+        return db.get(ChannelConfig, 2).config
+
+
+def test_saving_channel_settings_keeps_webhook_observations_and_ignores_client_values(fixture, monkeypatch):
+    client, _, _, agent, _ = fixture
+    monkeypatch.setattr(admin_routes.database, "get_db", line.get_db)
+    monkeypatch.setattr(admin_routes.database, "has_team_access", lambda user, team, role: team == 7)
+    settings = {"channel_id": "2000", "channel_secret": SECRET, "channel_access_token": "fixture-token", "note": "edited"}
+    faked = dict.fromkeys(setup.OBSERVATIONS, "2099-01-01T00:00:00+00:00")
+    save_settings(client, {**settings, **faked})
+    assert stored_config() == settings
+    agent.return_value = ""
+    assert webhook(client, body_event()).status_code == 200
+    observed = {key: stored_config()[key] for key in setup.OBSERVATIONS}
+    assert all(observed.values())
+    save_settings(client, {**settings, **faked})
+    assert stored_config() == {**settings, **observed}
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locks need PostgreSQL")
+def test_saving_channel_settings_waits_for_a_webhook_writing_observations(fixture, monkeypatch):
+    client, *_ = fixture
+    monkeypatch.setattr(admin_routes.database, "get_db", line.get_db)
+    monkeypatch.setattr(admin_routes.database, "has_team_access", lambda user, team, role: team == 7)
+    settings = {"channel_id": "2000", "channel_secret": SECRET, "channel_access_token": "fixture-token", "note": "edited"}
+    with ThreadPoolExecutor(1) as pool:
+        with line.get_db() as webhook_db:
+            row = webhook_db.get(ChannelConfig, 2, with_for_update=True)
+            row.config = {**row.config, "convohub_last_webhook_at": "2026-01-01T00:00:00+00:00"}
+            webhook_db.flush()
+            saving = pool.submit(save_settings, client, settings)
+            wait_until_blocked(saving)
+        saving.result(timeout=10)
+    assert stored_config() == {**settings, "convohub_last_webhook_at": "2026-01-01T00:00:00+00:00"}
 
 
 def test_setup_discovers_bot_id_for_a_saved_draft_and_rejects_account_mismatch(fixture, monkeypatch):

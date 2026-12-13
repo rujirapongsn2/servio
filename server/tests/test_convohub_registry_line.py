@@ -1,15 +1,18 @@
+import asyncio
 import base64
 import csv
 from datetime import datetime, timedelta
 from io import StringIO
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hmac
 import json
 import os
+import time
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import httpx
 import pytest
@@ -121,6 +124,58 @@ def webhook(api, endpoint, *events, bot=BOT, secret=SECRET):
     raw = json.dumps({"destination": bot, "events": events}).encode()
     signature = base64.b64encode(hmac.digest(secret.encode(), raw, "sha256")).decode()
     return api.post(endpoint, content=raw, headers={"X-Line-Signature": signature})
+
+
+def linked_webhook(api, get_db):
+    """A linked channel, its signed body and signature, and a session holding its row lock."""
+    channel_id = create(api)
+    assert api.put(f"{REGISTRY}/{channel_id}/line/settings",
+                   json={"secret": SECRET, "token": TOKEN, "enabled": True}).status_code == 200
+    raw = json.dumps({"destination": BOT, "events": [event(1, "Hello")]}).encode()
+    signature = base64.b64encode(hmac.digest(SECRET.encode(), raw, "sha256")).decode()
+
+    @contextmanager
+    def locked():
+        with get_db() as db:
+            db.get(registry.HubChannel, channel_id, with_for_update=True)
+            yield db
+    return channel_id, raw, signature, locked
+
+
+def wait_until_blocked(get_db, call):
+    while True:
+        with get_db() as probe:
+            if probe.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                 "AND wait_event_type = 'Lock'")):
+                return
+        assert not call.done(), call.result()
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locks need PostgreSQL")
+def test_unsigned_webhook_is_refused_without_waiting_for_the_channel_lock(fixture):
+    api, _, _, get_db = fixture
+    channel_id, raw, _, locked = linked_webhook(api, get_db)
+    with ThreadPoolExecutor(1) as pool, locked():
+        call = pool.submit(line.persist_webhook, channel_id, raw, "invalid")
+        with pytest.raises(HTTPException) as refused:
+            call.result(timeout=10)
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locks need PostgreSQL")
+def test_webhook_signed_with_a_secret_rotated_while_it_waited_is_refused(fixture):
+    api, _, _, get_db = fixture
+    channel_id, raw, signature, locked = linked_webhook(api, get_db)
+    with ThreadPoolExecutor(1) as pool:
+        with locked() as db:
+            call = pool.submit(line.persist_webhook, channel_id, raw, signature)
+            wait_until_blocked(get_db, call)
+            account = db.get(registry.HubLineAccount, channel_id)
+            account.credentials = line.cipher().encrypt(json.dumps(["rotated-secret", TOKEN]).encode()).decode()
+        with pytest.raises(HTTPException) as refused:
+            call.result(timeout=10)
+    assert refused.value.status_code == 401
+    assert api.get(f"{REGISTRY}/{channel_id}/line/conversations").json()["items"] == []
 
 
 def test_registry_line_webhook_and_operator_push_destinations(fixture):
@@ -261,6 +316,151 @@ def test_ai_only_replies_with_binding_and_respects_human_takeover(fixture, monke
     assert webhook(api, path, {**event(5, "Team access revoked", source=group), "replyToken": "r5"}).status_code == 200
     assert model.await_count == 2
     assert api.get(thread).json()["mode"] == "MANUAL"
+
+
+def ai_room(api, monkeypatch, answer="Agent answer"):
+    """A LINE room answered by Team 7, with the customer's first question already answered."""
+    channel_id = create(api)
+    root = f"{REGISTRY}/{channel_id}/line"
+    path = api.put(root + "/settings", json={"secret": SECRET, "token": TOKEN, "enabled": True}).json()["webhook_path"]
+    model = AsyncMock(return_value=LineAgentReply(answer))
+    monkeypatch.setattr(line, "agent_reply", model)
+    assert api.put(root + "/agent", json={"team_id": 7}).status_code == 200
+    assert webhook(api, path, {**event(1, "Hello"), "replyToken": "r1"}).status_code == 200
+    room, = api.get(root + "/conversations").json()["items"]
+    url = f"{root}/conversations/{room['id']}"
+    assert api.put(url + "/mode", json={"mode": "AI"}).status_code == 200
+    return channel_id, path, url, room["id"], model
+
+
+async def held_until(started, release):
+    started.set()
+    while not release.is_set():
+        await asyncio.sleep(0.01)
+
+
+def test_t05_line_takeover_during_generation_discards_the_answer_and_the_holder_replies(fixture, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    api, _, sent, _ = fixture
+    _, path, url, _, model = ai_room(api, monkeypatch)
+    sent.clear()
+    started, release = threading.Event(), threading.Event()
+
+    async def thinking(*_):
+        await held_until(started, release)
+        return LineAgentReply("Do not send this answer")
+
+    model.side_effect = thinking
+    with ThreadPoolExecutor(1) as pool:
+        incoming = pool.submit(webhook, api, path, {**event(2, "Question"), "replyToken": "r2"})
+        try:
+            assert started.wait(5)
+            assert api.put(url + "/mode", json={"mode": "MANUAL"}).json() == {"mode": "MANUAL"}, \
+                "staff take over while the AI is still generating"
+        finally:
+            release.set()
+        assert incoming.result(10).status_code == 200
+    assert sent == [], "the answer started before the takeover never reaches LINE"
+    reply = {"text": "Staff here", "request_id": str(uuid4())}
+    assert api.post(url + "/replies", json=reply).json() == {"status": "accepted"}
+    assert [body["messages"][0]["text"] for body, _ in sent] == ["Staff here"]
+    assert [m["text"] for m in api.get(url).json()["messages"]][-2:] == ["Question", "Staff here"]
+
+
+def test_t05_line_answer_started_before_a_takeover_is_discarded_even_if_the_room_is_back_on_ai(fixture, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    api, _, sent, _ = fixture
+    _, path, url, _, model = ai_room(api, monkeypatch)
+    sent.clear()
+    started, release = threading.Event(), threading.Event()
+
+    async def thinking(*_):
+        await held_until(started, release)
+        return LineAgentReply("Do not send this answer")
+
+    model.side_effect = thinking
+    with ThreadPoolExecutor(1) as pool:
+        incoming = pool.submit(webhook, api, path, {**event(2, "Question"), "replyToken": "r2"})
+        try:
+            assert started.wait(5)
+            assert api.put(url + "/mode", json={"mode": "MANUAL"}).status_code == 200
+            assert api.put(url + "/mode", json={"mode": "AI"}).status_code == 200
+        finally:
+            release.set()
+        assert incoming.result(10).status_code == 200
+    assert sent == [], "the room changed hands while the answer was generated"
+
+
+def test_t05_line_takeover_waits_while_an_ai_answer_is_being_delivered(fixture, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    api, _, sent, _ = fixture
+    _, path, url, _, _ = ai_room(api, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+    delivery = line.deliver
+
+    async def slow_delivery(*args, **kwargs):
+        await held_until(started, release)
+        return await delivery(*args, **kwargs)
+
+    monkeypatch.setattr(line, "deliver", slow_delivery)
+    with ThreadPoolExecutor(1) as pool:
+        incoming = pool.submit(webhook, api, path, {**event(2, "Question"), "replyToken": "r2"})
+        try:
+            assert started.wait(5)
+            assert api.put(url + "/mode", json={"mode": "MANUAL"}).status_code == 409, \
+                "the room cannot change hands while the AI answer may still go out"
+        finally:
+            release.set()
+        assert incoming.result(10).status_code == 200
+    monkeypatch.setattr(line, "deliver", delivery)
+    assert api.put(url + "/mode", json={"mode": "MANUAL"}).status_code == 200
+    assert api.post(url + "/replies", json={"text": "Staff here", "request_id": str(uuid4())}).json() == {"status": "accepted"}
+    assert [body["messages"][0]["text"] for body, _ in sent][-2:] == ["Agent answer", "Staff here"]
+
+
+def wait_for_lock_waiter(db):
+    """Returns once another session waits on a row lock this session holds, so the race is set up, not timed."""
+    from sqlalchemy import text
+    for _ in range(200):
+        if db.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()")):
+            return
+        time.sleep(0.05)
+    raise AssertionError("the AI reply never waited for the row lock")
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locking needs PostgreSQL")
+def test_t05_line_ai_waiting_for_the_channel_lock_sees_the_takeover(fixture, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from sqlalchemy import select
+    api, _, sent, get_db = fixture
+    channel_id, path, url, thread_id, _ = ai_room(api, monkeypatch)
+    jobs = []
+    monkeypatch.setattr(line, "process_webhook", AsyncMock(side_effect=lambda _, __, found, ___: jobs.extend(found)))
+    assert webhook(api, path, {**event(2, "Question"), "replyToken": "r2"}).status_code == 200
+    sent.clear()
+    thinking, model = threading.Event(), line.agent_reply
+
+    async def answer(*args):
+        thinking.set()
+        return await model(*args)
+    monkeypatch.setattr(line, "agent_reply", answer)
+    with ThreadPoolExecutor(1) as pool:
+        with get_db() as db:
+            db.scalar(select(line.HubChannel.id).where(line.HubChannel.id == channel_id).with_for_update())
+            answering = pool.submit(asyncio.run, line.reply_with_agent(channel_id, *jobs[0]))
+            assert thinking.wait(10), "the AI read the room as AI before the takeover"
+            wait_for_lock_waiter(db)
+            db.get(line.HubLineThread, thread_id).operator_id = db.scalar(select(Admin.id).where(Admin.username == "owner"))
+            mode = db.get(line.HubLineMode, thread_id)
+            mode.mode, mode.generation = "MANUAL", str(uuid4())
+        answering.result(10)
+    assert sent == [], "an answer reserved after the takeover committed must not go out"
+    assert api.post(url + "/replies", json={"text": "Staff here", "request_id": str(uuid4())}).json() == {"status": "accepted"}
+    assert [body["messages"][0]["text"] for body, _ in sent] == ["Staff here"]
 
 
 def test_queue_separates_pending_replies_from_personal_unread(fixture, monkeypatch):
@@ -802,6 +1002,11 @@ def test_migrate_legacy_line_preserves_team_workflows_history_and_grants(fixture
     with get_db() as db:
         assert not db.get(Schedule, workflow_ids[0]).enabled
         assert db.get(Schedule, workflow_ids[0]).paused_by_edit
+        # A moved workflow is stored with the selection that reads exactly what its channel Source read.
+        for key in workflow_ids:
+            assert db.get(convoflow.Workflow, key).definition["nodes"][1] == {
+                "kind": "source", "id": "source", "x": 200, "y": 0,
+                "selection": {"kind": "rooms", "rooms": [{"channel_id": channel_id, "room_id": thread_id}]}}
 
     responder = AsyncMock(return_value=LineAgentReply("Same team reply"))
     monkeypatch.setattr(line, "agent_reply", responder)
@@ -1228,7 +1433,8 @@ def test_convosight_queue_targets_percentiles_and_hours_follow_channel_scope(fix
     exported = api.get(path + "/export", params={"target_minutes": 60})
     rows = {row["source_type"]: row for row in csv.DictReader(StringIO(exported.content.decode("utf-8-sig")))}
     added = ["overdue_now", "target_seconds", "p50_first_reply_seconds", "p90_first_reply_seconds"]
-    assert list(rows["line"])[-4:] == added
+    assert list(rows["line"])[-6:] == [*added, "report_complete", "excluded_reason"]
+    assert (rows["line"]["report_complete"], rows["line"]["excluded_reason"]) == ("true", "")
     assert [rows["line"][key] for key in added] == ["2", "3600", "300", "600"]
     assert [rows["web_chat"][key] for key in added] == ["1", "3600", "60", "1200"]
     assert "private" not in exported.text

@@ -9,7 +9,7 @@ import "reactflow/dist/style.css";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
@@ -18,6 +18,7 @@ import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
+import { channelTypeName, publishBlockerCopy, useSourcePreview, WorkspaceSourcePicker, type PreviewState } from "./SourcePicker";
 import { workflowIssues } from "./readiness";
 import { runWorkflowStep, streamWorkflowRun } from "./run-stream";
 
@@ -305,6 +306,7 @@ function issueCopy(issue: ReturnType<typeof workflowIssues>[number], tr: Transla
       ? tr(`เชื่อมจาก ${stepName(issue.from, tr)}`, `Connect from ${stepName(issue.from, tr)}`)
       : tr("ต่อขั้นนี้เข้ากับขั้นก่อนหน้า", "Connect to the workflow");
     case "channel": return tr("เลือกช่องทาง LINE", "Select a LINE channel");
+    case "selection": return tr("เลือกสิ่งที่ Source จะอ่านให้ครบ", "Finish choosing what the Source reads");
     case "rule": return tr("พิมพ์คำถามที่ให้ AI ตอบ", "Enter a semantic criterion");
     case "integration": return tr("เลือกระบบปลายทาง", "Select a Custom API destination");
     case "formats": return tr("เลือกอย่างน้อยหนึ่งรูปแบบไฟล์", "Select at least one file format");
@@ -359,10 +361,17 @@ function Coverage({ coverage, tr }: { coverage: RunOutput["logic"][number]["cove
     budget: tr("เกินเวลา/จำนวนครั้ง", "AI limit reached"),
     context: tr("ข้อความไม่ครบหรือยาวเกิน", "Missing or truncated text"),
     model_error: tr("AI ขัดข้อง", "AI error"),
+    no_permission: tr("ไม่มีสิทธิ์อ่านบัญชี", "No access to the account"),
+    inactive: tr("บัญชีหยุดใช้งาน", "Account inactive"),
+    not_found: tr("ไม่พบบัญชี", "Account not found"),
+    room_not_found: tr("ไม่พบห้อง", "Conversation not found"),
   };
   return <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
-    {tr(`วิเคราะห์ไม่ครบ ${coverage.incomplete}/${coverage.total} ข้อความ`,
-      `Incomplete analysis for ${coverage.incomplete}/${coverage.total} messages`)}
+    {coverage.unit === "accounts"
+      ? tr(`อ่านไม่ครบ ${coverage.incomplete}/${coverage.total} บัญชี ผลนี้ไม่ใช่ยอดรวมครบถ้วน`,
+        `Could not read ${coverage.incomplete}/${coverage.total} accounts. These results are not complete totals.`)
+      : tr(`วิเคราะห์ไม่ครบ ${coverage.incomplete}/${coverage.total} ข้อความ`,
+        `Incomplete analysis for ${coverage.incomplete}/${coverage.total} messages`)}
     {" · "}{coverage.reasons.map(({ reason, count }) => `${reasons[reason] ?? reason} ${count}`).join(" · ")}
   </p>;
 }
@@ -484,36 +493,77 @@ function StepResultView({ step, result, skippedBy, tr }: { step: Step; result: S
   </section>;
 }
 
-function SourceSettings({ step, update, channels, tr, scope }: {
+function selectionSummary(selection: SourceSelection, tr: Translate) {
+  const fixed = "membership" in selection && selection.membership === "static";
+  const rule = fixed ? tr("รายชื่อคงที่", "fixed list") : tr("รวมบัญชีใหม่", "includes new accounts");
+  switch (selection.kind) {
+    case "workspace": return tr(`อ่านทุกบัญชีใน Workspace (${rule})`, `Reads every account in the Workspace (${rule})`);
+    case "channel_types": {
+      const types = selection.channel_types.map(type => channelTypeName(type, tr)).join(", ");
+      return tr(`อ่านบัญชีชนิด ${types} (${rule})`, `Reads ${types} accounts (${rule})`);
+    }
+    case "account_group": return tr(`อ่านทุกหมายเลขในบัญชี WhatsApp Business (${rule})`, `Reads every number of a WhatsApp Business account (${rule})`);
+    case "accounts": return tr(`อ่าน ${selection.channel_ids.length} บัญชี`, `Reads ${selection.channel_ids.length} accounts`);
+    case "rooms": return tr(`อ่าน ${selection.rooms.length} ห้อง`, `Reads ${selection.rooms.length} conversations`);
+  }
+}
+
+function sourceDetail(step: Extract<Step, { kind: "source" }>, channels: ReturnType<typeof parseChannels>, tr: Translate) {
+  const chosen = selectedChannel(step);
+  const name = chosen && channels.find(channel => channel.id === chosen.channelId)?.name;
+  if (name) return name;
+  return step.selection ? selectionSummary(step.selection, tr) : "";
+}
+
+function SourceSettings({ step, update, channels, tr, scope, preview }: {
   step: Extract<Step, { kind: "source" }>;
   update: (step: Step) => void;
   channels: ReturnType<typeof parseChannels>;
   tr: Translate;
   scope?: WorkflowScope;
+  preview: PreviewState | null;
 }) {
+  if (scope) {
+    return <WorkspaceSourcePicker workspaceId={scope.workspaceId} preview={preview} tr={tr}
+      selection={step.selection ?? channelSelection(scope.channelId, null)}
+      onChange={selection => update({ ...step, channel_id: null, thread_id: null, selection })} />;
+  }
+  return <PersonalSourceSettings step={step} update={update} channels={channels} tr={tr} />;
+}
+
+function PersonalSourceSettings({ step, update, channels, tr }: {
+  step: Extract<Step, { kind: "source" }>;
+  update: (step: Step) => void;
+  channels: ReturnType<typeof parseChannels>;
+  tr: Translate;
+}) {
+  const chosen = selectedChannel(step);
+  const channelId = chosen?.channelId ?? null;
+  const roomId = chosen?.roomId ?? null;
   const [rooms, setRooms] = useState<ReturnType<typeof parseRooms>["items"]>([]);
   const [next, setNext] = useState<number | null>(null);
-  const [loading, setLoading] = useState(Boolean(step.channel_id));
+  const [loading, setLoading] = useState(Boolean(channelId));
   const [failed, setFailed] = useState(false);
-  const roomsPath = `${base}/sources/${step.channel_id}/rooms`;
-  const workspaceQuery = scope ? `workspace_id=${scope.workspaceId}&` : "";
+  const roomsPath = `${base}/sources/${channelId}/rooms`;
+  const choose = (channel: number | null, room: number | null) =>
+    update({ ...step, channel_id: channel, thread_id: channel === null ? null : room, selection: null });
 
   useEffect(() => {
-    if (!step.channel_id) return;
+    if (!channelId) return;
     const abort = new AbortController();
-    workflowRequest(`${roomsPath}?${workspaceQuery}after=0`, { signal: abort.signal }).then(parseRooms).then(page => {
+    workflowRequest(`${roomsPath}?after=0`, { signal: abort.signal }).then(parseRooms).then(page => {
       setRooms(page.items);
       setNext(page.next);
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [step.channel_id, roomsPath, workspaceQuery]);
+  }, [channelId, roomsPath]);
 
   async function more() {
     setLoading(true);
     setFailed(false);
     try {
-      const page = parseRooms(await workflowRequest(`${roomsPath}?${workspaceQuery}after=${next}`));
+      const page = parseRooms(await workflowRequest(`${roomsPath}?after=${next}`));
       setRooms(previous => [...previous, ...page.items]);
       setNext(page.next);
     } catch {
@@ -523,24 +573,20 @@ function SourceSettings({ step, update, channels, tr, scope }: {
     }
   }
 
-  const currentRoomMissing = step.thread_id !== null && !rooms.some(room => room.id === step.thread_id);
-  const currentChannelMissing = step.channel_id !== null && !channels.some(channel => channel.id === step.channel_id);
+  const currentRoomMissing = roomId !== null && !rooms.some(room => room.id === roomId);
+  const currentChannelMissing = channelId !== null && !channels.some(channel => channel.id === channelId);
   return <>
     <label className="grid gap-1">{tr("ช่องทาง LINE", "LINE channel")}
-      <select className={control} disabled={!!scope} value={step.channel_id ?? ""} onChange={event => update({
-        ...step, channel_id: Number(event.target.value) || null, thread_id: null,
-      })}>
+      <select className={control} value={channelId ?? ""} onChange={event => choose(Number(event.target.value) || null, null)}>
         <option value="">{tr("เลือกช่องทาง", "Select a channel")}</option>
-        {currentChannelMissing && <option value={step.channel_id ?? ""}>{tr("ช่องทางที่บันทึกไว้", "Saved channel")}</option>}
-        {channels.filter(channel => !scope || channel.id === scope.channelId).map(channel => <option key={channel.id} value={channel.id}>{channel.name}</option>)}
+        {currentChannelMissing && <option value={channelId ?? ""}>{tr("ช่องทางที่บันทึกไว้", "Saved channel")}</option>}
+        {channels.map(channel => <option key={channel.id} value={channel.id}>{channel.name}</option>)}
       </select>
     </label>
     <label className="grid gap-1">{tr("ห้องสนทนา", "Conversation")}
-      <select className={control} disabled={!step.channel_id || (loading && !rooms.length)} value={step.thread_id ?? ""} onChange={event => update({
-        ...step, thread_id: Number(event.target.value) || null,
-      })}>
+      <select className={control} disabled={!channelId || (loading && !rooms.length)} value={roomId ?? ""} onChange={event => choose(channelId, Number(event.target.value) || null)}>
         <option value="">{tr("ทุกห้องในช่องทาง", "All conversations")}</option>
-        {currentRoomMissing && <option value={step.thread_id ?? ""}>{tr("ห้องที่บันทึกไว้", "Saved conversation")}</option>}
+        {currentRoomMissing && <option value={roomId ?? ""}>{tr("ห้องที่บันทึกไว้", "Saved conversation")}</option>}
         {rooms.map(room => <option key={room.id} value={room.id}>
           {room.name || `#${room.id}`} · {room.kind === "group" ? tr("กลุ่ม", "Group") : tr("ส่วนตัว", "Direct")}
         </option>)}
@@ -604,7 +650,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const [name, setName] = useState(initial?.name ?? "");
   const [emptyDefinition] = useState(() => {
     const draft = initialDefinition();
-    return scope ? { ...draft, nodes: draft.nodes.map(node => node.kind === "source" ? { ...node, channel_id: scope.channelId } : node) } : draft;
+    return scope ? { ...draft, nodes: draft.nodes.map(node => node.kind === "source" ? { ...node, selection: channelSelection(scope.channelId, null) } : node) } : draft;
   });
   const [definition, setDefinition] = useState(initial?.definition ?? emptyDefinition);
   const [nodeDimensions, setNodeDimensions] = useState<Partial<Record<string, NonNullable<NodeDimensionChange["dimensions"]>>>>({});
@@ -628,7 +674,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const [leaving, setLeaving] = useState(false);
   const [scheduleStatus, setScheduleStatus] = useState<ScheduleStatus>("loading");
   const addMenu = useRef<HTMLDetailsElement>(null);
-  const [branchFilter, setBranchFilter] = useState<{ node: string; branch: string; ids: number[] } | null>(null);
+  const [branchFilter, setBranchFilter] = useState<{ node: string; branch: string; ids: MessageKey[] } | null>(null);
   const [integrations, setIntegrations] = useState<ReturnType<typeof parseIntegrations>>([]);
   const [integrationError, setIntegrationError] = useState(false);
   const [lastRun, setLastRun] = useState<ReturnType<typeof parseRun> | null>(null);
@@ -677,6 +723,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const revisionKey = saved ? `${saved.id}:${saved.revision}` : "";
   const stepStates = stepRuns.key === revisionKey ? stepRuns.nodes : noStepRuns;
   const issues = useMemo(() => workflowIssues(definition), [definition]);
+  const sourceNode = definition.nodes.find(node => node.kind === "source");
+  const workspaceSelection = scope && sourceNode?.kind === "source" ? sourceNode.selection : null;
+  const sourcePreview = useSourcePreview(scope?.workspaceId, workspaceSelection);
   const canRun = name.trim().length > 0 && issues.length === 0;
   const setupCount = issues.length + (name.trim() ? 0 : 1);
   const needsSummary = canAddStep(definition.nodes, "summary") && !definition.nodes.some(node => node.kind === "summary");
@@ -759,7 +808,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
     if (busy || !canAddStep(definition.nodes, kind)) return;
     const draft = newStep(kind, definition.nodes, measuredHeights);
     forgetSize(draft.id);
-    const node = scope && draft.kind === "source" ? { ...draft, channel_id: scope.channelId } : draft;
+    const node = scope && draft.kind === "source" ? { ...draft, selection: channelSelection(scope.channelId, null) } : draft;
     const graph = { ...definition, nodes: [...definition.nodes, node] };
     let edges = graph.edges;
     let from: Step | undefined;
@@ -979,9 +1028,19 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
     try {
       let workflow = saved;
       if (dirty || !workflow) {
+        let published = definition;
+        if (workspaceSelection) {
+          // Publish exactly the selection the preview showed; the server rejects a partial or empty Source anyway.
+          const ready = sourcePreview?.status === "ready" ? sourcePreview.preview : null;
+          const blocker = !selectionReady(workspaceSelection) ? "incomplete"
+            : ready ? previewBlocker(ready) : sourcePreview?.status === "failed" ? "failed" : "loading";
+          if (blocker || !ready) throw new Error(publishBlockerCopy(blocker ?? "loading", tr));
+          const selection = publishedSelection(workspaceSelection, ready);
+          published = { ...definition, nodes: definition.nodes.map(node => node.kind === "source" ? { ...node, selection } : node) };
+        }
         workflow = parseWorkflow(await workflowRequest(workflow ? `${base}/workflows/${workflow.id}` : `${base}/workflows`, {
           method: workflow ? "PUT" : "POST",
-          body: JSON.stringify({ name, definition, ...(workflow ? { revision: workflow.revision } : scope ? { workspace_id: scope.workspaceId } : {}) }),
+          body: JSON.stringify({ name, definition: published, ...(workflow ? { revision: workflow.revision } : scope ? { workspace_id: scope.workspaceId, channel_id: scope.channelId } : {}) }),
         }));
         setScheduleStatus("loading");
         setSaved(workflow);
@@ -1037,7 +1096,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           ?? visibleExecution?.nodes.get(item.id)?.status ?? (visibleExecution ? "pending" : undefined),
         roomCounts: stepLogic ? Object.fromEntries(stepLogic.branches.map(branch => [branch.key, branch.rooms])) : undefined,
         detail: item.kind === "window" ? tr(`ย้อนหลัง ${item.days} วัน`, `Last ${item.days} ${item.days === 1 ? "day" : "days"}`)
-          : item.kind === "source" ? channels.find(channel => channel.id === item.channel_id)?.name ?? ""
+          : item.kind === "source" ? sourceDetail(item, channels, tr)
           : item.kind === "keyword" ? item.words.join(", ")
           : item.kind === "semantic" ? item.rule
           : minimum !== null ? tr(`อย่างน้อย ${minimum} ข้อความ`, `At least ${minimum} messages`)
@@ -1341,7 +1400,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         })}>{tr(`เชื่อมจาก ${stepTitle(node, tr)}`, `Connect from ${stepTitle(node, tr)}`)}
           {handle && ` · ${nodeBranchName(node, handle, tr)}`}</Button>)}
         {noInputReason && <p className="text-xs text-amber-800 dark:text-amber-300">{noInputReason}</p>}
-        {step?.kind === "source" && <SourceSettings key={step.channel_id ?? "none"} step={step} update={update} channels={channels} tr={tr} scope={scope} />}
+        {step?.kind === "source" && <SourceSettings key={scope ? step.id : selectedChannel(step)?.channelId ?? "none"} step={step} update={update} channels={channels} tr={tr} scope={scope} preview={sourcePreview} />}
         {step?.kind === "window" && <label className="grid gap-1">{tr("ย้อนหลัง", "Lookback")}
           <select className={control} value={step.days} onChange={event => update({ ...step, days: event.target.value === "7" ? 7 : 1 })}>
             <option value={1}>{tr("1 วัน", "1 day")}</option><option value={7}>{tr("7 วัน", "7 days")}</option>

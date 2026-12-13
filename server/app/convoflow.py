@@ -1,4 +1,4 @@
-"""Persist ConvoFlow definitions and run read-only LINE workflows."""
+"""Persist ConvoFlow definitions and run read-only workflows over LINE, WhatsApp and Web Chat Sources."""
 import asyncio
 import json
 import logging
@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints
-from sqlalchemy import ForeignKey, Index, Integer, JSON, true, String, and_, delete, func, literal, or_, select, text
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_serializer, model_validator
+from sqlalchemy import ForeignKey, Index, Integer, JSON, true, String, and_, delete, func, not_, or_, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth import get_current_user
@@ -26,17 +26,21 @@ from app.convoflow_monitor import health
 from app.convoflow_schedule_types import (
     ACTIVE, LEASE, REVIEW_STATES, AuditEvent, Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence, record_slots, stalled,
 )
+from app.convoflow_sources import PREFIXES, Key, Messages, Part, encode, order
 from app.convoflow_summary import MAX_EXCERPT_CHARS, MAX_INPUT_CHARS, SourceExcerpt, summarize
 from app.convohub_registry import (
     HubChannel, HubGrant, HubLineAccount, Workspace, WorkspaceAccess, WorkspaceChannel,
     channel_role, principal, workspace_only_request,
 )
-from app.convohub_registry_line import HubLineMessage, HubLineThread, receive_access, require_thread
+from app.convohub_registry_line import HubLineThread, receive_access, require_thread
 from app.database import is_viewer_only_user
 from app.db_config import get_db
 from app.intent_contract import DECISION_MAX_CONTEXT_BYTES, WORKFLOW_TOPICS, WorkflowChoiceSettings
 from app.intent_decision import DecisionUnavailable, classify_workflow_context
 from app.orm_models import Admin, Base, Tool
+from app.source_selection import (
+    MAX_ITEMS, AccountSelection, Exclusion, Resolution, RoomRef, RoomSelection, RuleSelection, Selection, resolve, room_names,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,8 +125,24 @@ class Manual(Step):
 
 class Source(Step):
     kind: Literal["source"]
+    # A personal workflow reads one LINE channel outside any Workspace, or one conversation in it.
     channel_id: PositiveId | None = None
     thread_id: PositiveId | None = None
+    # A Workspace workflow reads a Source selection: accounts of any channel type, resolved per reader at each read.
+    selection: Selection | None = None
+
+    @model_validator(mode="after")
+    def one_shape(self):
+        if self.selection is not None and (self.channel_id is not None or self.thread_id is not None):
+            raise ValueError("A Source reads either a selection or one personal LINE channel.")
+        return self
+
+    @model_serializer(mode="wrap")
+    def stored_shape(self, handler):
+        data = handler(self)
+        for key in ("channel_id", "thread_id") if self.selection is not None else ("selection",):
+            data.pop(key)
+        return data
 
 
 class Window(Step):
@@ -232,6 +252,8 @@ class Draft(StrictModel):
 
 class CreateDraft(Draft):
     workspace_id: PositiveId | None = None
+    # The Workspace LINE channel that owns the workflow: its managers see it, and its destinations receive reports.
+    channel_id: PositiveId | None = None
 
 
 class Edit(Draft):
@@ -273,8 +295,10 @@ class Run(Base):
     channel_id: Mapped[int]
     thread_id: Mapped[int | None]
     matched_count: Mapped[int]
-    message_ids: Mapped[list[int]] = mapped_column(JSON)
+    message_ids: Mapped[list[Key]] = mapped_column(JSON)
     logic: Mapped[list[dict]] = mapped_column(JSON, default=list, server_default=text("'[]'"))
+    # The accounts the run read and the selected ones it could not. Older runs read channel_id/thread_id only.
+    sources: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
 
 class StepRun(Base):
@@ -366,13 +390,39 @@ def graph_steps(definition: Definition):
     if visited != by_id.keys():
         raise HTTPException(422, "Connect all logic nodes to the workflow.")
     source = by_kind["source"]
-    if source.channel_id is None:
+    if source.channel_id is None and source.selection is None:
         raise HTTPException(422, "Select a ConvoHub channel in Channel Source.")
     return source, by_kind["window"], by_kind.get("keyword"), logic_root, children
 
 
+def workspace_sources(definition: dict) -> dict:
+    """A Workspace Source saved as one LINE channel, or one room in it, becomes the equivalent explicit selection.
+
+    The installer stores the result. Reads convert too, so a definition the installer has not reached yet, and the
+    definition snapshot of an older Run, read exactly the channel or room they read before. Idempotent.
+    """
+    nodes = []
+    for node in definition.get("nodes", []):
+        if node.get("kind") == "source" and node.get("channel_id") is not None and node.get("selection") is None:
+            channel, room = node["channel_id"], node.get("thread_id")
+            node = {key: value for key, value in node.items() if key not in ("channel_id", "thread_id")}
+            node["selection"] = ({"kind": "accounts", "channel_ids": [channel]} if room is None
+                                 else {"kind": "rooms", "rooms": [{"channel_id": channel, "room_id": room}]})
+        nodes.append(node)
+    return {**definition, "nodes": nodes}
+
+
+def load_definition(stored: dict, scope: "WorkspaceWorkflow | None") -> Definition:
+    return Definition.model_validate(workspace_sources(stored) if scope else stored)
+
+
+def stored(definition: Definition) -> dict:
+    return definition.model_dump(mode="json")
+
+
 def workflow_info(row: Workflow, scope: WorkspaceWorkflow | None = None) -> dict:
-    info = {"id": row.id, "name": row.name, "revision": row.revision, "definition": row.definition}
+    definition = stored(load_definition(row.definition, scope)) if scope else row.definition
+    info = {"id": row.id, "name": row.name, "revision": row.revision, "definition": definition}
     if scope:
         info.update(workspace_id=scope.workspace_id, channel_id=scope.channel_id)
     return info
@@ -441,14 +491,13 @@ def can_view_workspace_flows(username: str) -> bool:
 
 
 def owned(db: Session, username: str, workflow_id: int, *, lock: bool = False, write: bool = False) -> Workflow:
+    """lock holds the Workflow row. A Workspace workflow's channels are held afterwards by hold(), together."""
     actor = principal(db, username)
     query = select(Workflow).where(Workflow.id == workflow_id)
     row = db.scalar(query.with_for_update() if lock else query)
     if row:
         scope = db.get(WorkspaceWorkflow, row.id)
         if scope:
-            if lock:
-                db.scalar(select(HubChannel.id).where(HubChannel.id == scope.channel_id).with_for_update())
             if db.execute(managed_channels(actor.id, scope.workspace_id).where(HubChannel.id == scope.channel_id)).first():
                 return row
         elif not workspace_only_request.get() and row.owner_id == actor.id:
@@ -471,23 +520,163 @@ def source_channel(db: Session, username: str, channel_id: int, scope: Workspace
     return channel
 
 
-def verify_sources(db: Session, username: str, definition: Definition, scope: WorkspaceWorkflow | None = None,
-                   *, lock=True) -> None:
-    for node in definition.nodes:
-        if not isinstance(node, Source):
-            continue
-        if node.channel_id is None:
-            if scope:
-                raise HTTPException(422, "Select the pinned Workspace LINE channel.")
-            if node.thread_id is not None:
+@dataclass(frozen=True)
+class Reading:
+    """The accounts a run reads, and the selected accounts it cannot read with the reason."""
+    parts: tuple[Part, ...]
+    excluded: tuple[Exclusion, ...] = ()
+
+    def record(self) -> dict:
+        return {"accounts": [part.record() for part in self.parts],
+                "excluded": [{"channel_id": item.channel_id, "reason": item.reason,
+                              **({"room_id": item.room_id} if item.room_id is not None else {})} for item in self.excluded]}
+
+
+def personal_reading(db: Session, username: str, channel_id: int, thread_id: int | None, *, lock=False) -> Reading:
+    source_channel(db, username, channel_id, None, lock=lock)
+    if thread_id is not None:
+        require_thread(db, channel_id, thread_id)
+    return Reading((Part("line", channel_id, None if thread_id is None else (thread_id,)),))
+
+
+ACCESS_ROWS = (HubChannel, HubGrant, Workspace, WorkspaceAccess, WorkspaceChannel)
+
+
+def hold(db: Session, username: str, scope: WorkspaceWorkflow, ids=()) -> None:
+    """Lock the owning channel and every read account before any role is read, as access changes lock the channel row
+    first. One ascending pass over the union, so two holders cannot deadlock. Access rows this session cached before the
+    lock are expired, so the roles checked after it are the committed ones."""
+    channel_ids = sorted({scope.channel_id, *ids})
+    db.scalars(select(HubChannel.id).where(HubChannel.id.in_(channel_ids)).order_by(HubChannel.id).with_for_update()).all()
+    for row in list(db.identity_map.values()):
+        if isinstance(row, ACCESS_ROWS):
+            db.expire(row)
+    source_channel(db, username, scope.channel_id, scope)
+
+
+def selected_channels(db: Session, workspace_id: int, selection: Selection) -> set[int]:
+    """Every channel the selection could read. A rule without a pin can match any channel in the Workspace."""
+    if isinstance(selection, AccountSelection):
+        return set(selection.channel_ids)
+    if isinstance(selection, RoomSelection):
+        return {ref.channel_id for ref in selection.rooms}
+    if selection.pinned is not None:
+        return set(selection.pinned)
+    return set(db.scalars(select(WorkspaceChannel.channel_id).where(WorkspaceChannel.workspace_id == workspace_id)))
+
+
+def held_resolution(db: Session, username: str, scope: WorkspaceWorkflow, selection: Selection) -> Resolution:
+    """Resolve under the locks of every channel it could read. An account linked to the Workspace after the channels
+    were listed is locked as soon as it resolves, and the selection is resolved again under that lock."""
+    held: set[int] = set()
+    wanted = selected_channels(db, scope.workspace_id, selection)
+    while not wanted <= held:
+        held |= wanted
+        hold(db, username, scope, held)
+        resolution = resolve(db, principal(db, username), scope.workspace_id, selection)
+        wanted = {account.scope.channel_id for account in resolution.accounts}
+    return resolution
+
+
+def read_source(db: Session, username: str, source: Source | None, scope: WorkspaceWorkflow | None,
+                *, lock=False) -> Reading | None:
+    """What this user may read through the Source now, or None for a draft that has not chosen one."""
+    if scope is None:
+        if source is not None and source.selection is not None:
+            raise HTTPException(422, "Select Sources in a Workspace workflow.")
+        if source is None or source.channel_id is None:
+            if source is not None and source.thread_id is not None:
                 raise HTTPException(422, "Select the channel before selecting a conversation.")
-            continue
-        source_channel(db, username, node.channel_id, scope, lock=lock)
-        if node.thread_id is not None:
-            require_thread(db, node.channel_id, node.thread_id)
-    if scope and not any(isinstance(node, Source) and node.channel_id == scope.channel_id for node in definition.nodes):
+            return None
+        return personal_reading(db, username, source.channel_id, source.thread_id, lock=lock)
+    if source is None or source.selection is None:
+        # The Workspace channel that owns the workflow still authorizes it, as when it was also the only Source.
+        if lock:
+            hold(db, username, scope)
+        else:
+            source_channel(db, username, scope.channel_id, scope)
+        if source is None:
+            return None
+        raise HTTPException(422, "Select the Workspace Sources.")
+    if lock:
+        resolution = held_resolution(db, username, scope, source.selection)
+    else:
+        source_channel(db, username, scope.channel_id, scope)
+        resolution = resolve(db, principal(db, username), scope.workspace_id, source.selection)
+    parts = tuple(Part.of(account.scope, None if account.rooms is None else tuple(room.id for room in account.rooms))
+                  for account in resolution.accounts)
+    return Reading(parts, resolution.excluded)
+
+
+def publish_sources(db: Session, username: str, definition: Definition, scope: WorkspaceWorkflow | None) -> Definition:
+    """Saving or scheduling requires every selected account to be readable, and pins a static selection."""
+    nodes = []
+    for node in definition.nodes:
+        if isinstance(node, Source):
+            reading = read_source(db, username, node, scope, lock=True)
+            if reading is not None and scope is not None:
+                if reading.excluded:
+                    raise HTTPException(404, "Source account not found")
+                if not reading.parts:
+                    raise HTTPException(422, "The Source selection matches no account you can read.")
+                selection = node.selection
+                if isinstance(selection, RuleSelection) and selection.membership == "static" and selection.pinned is None:
+                    pinned = tuple(part.channel_id for part in reading.parts)
+                    node = node.model_copy(update={"selection": selection.model_copy(update={"pinned": pinned})})
+        nodes.append(node)
+    if scope and not any(isinstance(node, Source) for node in definition.nodes):
         # Preserve the authorization lock even when a draft temporarily omits its Source node.
-        source_channel(db, username, scope.channel_id, scope, lock=True)
+        hold(db, username, scope)
+    return definition.model_copy(update={"nodes": nodes})
+
+
+def run_record(row: Run) -> dict:
+    """A Run saved before Sources were selections read one LINE channel, or one room in it."""
+    if row.sources is not None:
+        return row.sources
+    return Reading((Part("line", row.channel_id, None if row.thread_id is None else (row.thread_id,)),)).record()
+
+
+def recorded_parts(db: Session, username: str, scope: WorkspaceWorkflow | None, record: dict,
+                   *, strict=True, lock=False) -> tuple[Part, ...]:
+    """The recorded accounts this user may read now. Running on and sending need every one, viewing evidence one."""
+    accounts = record["accounts"]
+    if scope is None:
+        (account,) = accounts
+        rooms = account["rooms"]
+        return personal_reading(db, username, account["channel_id"], rooms[0] if rooms else None, lock=lock).parts
+    ids = list(dict.fromkeys(account["channel_id"] for account in accounts))
+    if lock:
+        hold(db, username, scope, ids)
+    actor = principal(db, username)
+    readable = {}
+    for offset in range(0, len(ids), MAX_ITEMS):
+        selection = AccountSelection(kind="accounts", channel_ids=tuple(ids[offset:offset + MAX_ITEMS]))
+        readable.update((account.scope.channel_id, account.scope)
+                        for account in resolve(db, actor, scope.workspace_id, selection).accounts)
+    parts = []
+    for account in accounts:
+        channel = readable.get(account["channel_id"])
+        rooms = None if account["rooms"] is None else tuple(account["rooms"])
+        if channel is not None and (rooms is None or len(room_names(db, channel, list(rooms))) == len(set(rooms))):
+            parts.append(Part.of(channel, rooms))
+    if (len(parts) != len(accounts)) if strict else not parts:
+        raise HTTPException(404, "Source account not found")
+    return tuple(parts)
+
+
+def source_entry(source: Source, record: dict) -> dict | None:
+    """Selected accounts the run could not read make the run partial, with each account and reason on the Source."""
+    excluded = record["excluded"]
+    if not excluded:
+        return None
+    reasons = defaultdict(int)
+    for item in excluded:
+        reasons[item["reason"]] += 1
+    return {"node_id": source.id, "kind": "source", "input_count": len(record["accounts"]), "skipped": False,
+            "branches": [], "excluded": excluded,
+            "coverage": {"total": len(record["accounts"]) + len(excluded), "incomplete": len(excluded),
+                         "reasons": dict(reasons), "unit": "accounts"}}
 
 
 def verify_action(db: Session, user: str, definition: Definition, scope: WorkspaceWorkflow | None, *, draft=False):
@@ -625,23 +814,26 @@ def create(draft: CreateDraft, user: str = Depends(get_current_user)):
         actor = principal(db, user)
         scope = None
         owner_id = actor.id
+        definition = draft.definition
         if draft.workspace_id is not None:
-            source = next((node for node in draft.definition.nodes if isinstance(node, Source) and node.channel_id), None)
-            if source is None:
+            # A client that predates selections names the owning channel as its Source.
+            legacy = next((node.channel_id for node in definition.nodes if isinstance(node, Source) and node.channel_id), None)
+            if (channel_id := draft.channel_id or legacy) is None:
                 raise HTTPException(422, "Select a Workspace LINE channel.")
             workspace = db.get(Workspace, draft.workspace_id)
             if workspace is None:
                 raise HTTPException(404, "Workspace not found")
-            scope = WorkspaceWorkflow(workspace_id=workspace.id, channel_id=source.channel_id)
+            scope = WorkspaceWorkflow(workspace_id=workspace.id, channel_id=channel_id)
             owner_id = workspace.owner_id
+            definition = load_definition(stored(definition), scope)
         else:
             if workspace_only_request.get():
                 raise HTTPException(404, "Workspace workflow required.")
             require_editor(user)
-        verify_sources(db, user, draft.definition, scope)
+        definition = publish_sources(db, user, definition, scope)
         if scope:
-            verify_action(db, user, draft.definition, scope, draft=True)
-        row = Workflow(owner_id=owner_id, name=draft.name, definition=draft.definition.model_dump())
+            verify_action(db, user, definition, scope, draft=True)
+        row = Workflow(owner_id=owner_id, name=draft.name, definition=stored(definition))
         db.add(row)
         db.flush()
         if scope:
@@ -657,11 +849,11 @@ def edit(workflow_id: int, draft: Edit, user: str = Depends(get_current_user)):
         if row.revision != draft.revision:
             raise HTTPException(409, "Workflow changed. Reload before saving.")
         scope = db.get(WorkspaceWorkflow, row.id)
-        verify_sources(db, user, draft.definition, scope)
+        definition = publish_sources(db, user, load_definition(stored(draft.definition), scope), scope)
         if scope:
-            verify_action(db, user, draft.definition, scope, draft=True)
+            verify_action(db, user, definition, scope, draft=True)
         row.name = draft.name
-        row.definition = draft.definition.model_dump()
+        row.definition = stored(definition)
         row.revision += 1
         if (schedule := db.get(Schedule, row.id, with_for_update=True)) and schedule.enabled:
             record_slots(db, schedule, now_utc(), owner_id=None if scope else row.owner_id, retiring=True)
@@ -677,6 +869,8 @@ def delete_workflow(workflow_id: int, revision: Annotated[int, Query(gt=0)], use
         row = owned(db, user, workflow_id, lock=True, write=True)
         if row.revision != revision:
             raise HTTPException(409, "Workflow changed. Reload before deleting.")
+        if scope := db.get(WorkspaceWorkflow, row.id):
+            hold(db, user, scope)
         running = db.scalar(select(Job.id).where(Job.workflow_id == row.id, Job.status == "running").limit(1))
         delivery = db.scalar(select(Delivery.run_id).join(Run, Run.id == Delivery.run_id).where(
             Run.workflow_id == row.id, Delivery.status == "sending",
@@ -688,54 +882,38 @@ def delete_workflow(workflow_id: int, revision: Annotated[int, Query(gt=0)], use
     return Response(status_code=204)
 
 
-def visible_messages(channel_id: int, thread_id: int | None):
-    query = select(HubLineMessage.id).join(HubLineThread).where(
-        HubLineThread.channel_id == channel_id,
-        or_(
-            and_(HubLineMessage.role == "user", HubLineMessage.status == "received"),
-            and_(HubLineMessage.role == "assistant", HubLineMessage.status == "accepted"),
-        ),
-    )
-    if thread_id is not None:
-        query = query.where(HubLineThread.id == thread_id)
-    return query
+def filters(start: datetime, end: datetime, keyword: Keywords | None, ranges=None):
+    def where(reader):
+        clauses = [reader.at >= start, reader.at < end]
+        if keyword and keyword.words:
+            matches = [func.lower(reader.text).contains(word.lower(), autoescape=True) for word in keyword.words]
+            clauses.append(and_(*matches) if keyword.match == "all" else or_(*matches))
+        if ranges and len(ranges) > 1:
+            # Weekly triggers can have a one-day window. Keep gaps out of a combined report.
+            clauses.append(or_(*(and_(reader.at >= left, reader.at < right) for left, right in ranges)))
+        return clauses
+    return where
 
 
-def match_query(source: Source, start: datetime, end: datetime, keyword: Keywords | None):
-    query = visible_messages(source.channel_id, source.thread_id).where(
-        HubLineMessage.at >= start, HubLineMessage.at < end,
-    )
-    if keyword and keyword.words:
-        matches = [func.lower(HubLineMessage.text).contains(word.lower(), autoescape=True) for word in keyword.words]
-        query = query.where(and_(*matches) if keyword.match == "all" else or_(*matches))
-    return query
-
-
-def pages(ids: list[int]):
+def pages(ids: list):
     for offset in range(0, len(ids), BATCH_SIZE):
         yield ids[offset:offset + BATCH_SIZE]
 
 
-def visible_ids(db: Session, channel_id: int, thread_id: int | None, ids: list[int]) -> set[int]:
-    query = visible_messages(channel_id, thread_id)
-    return {key for page in pages(ids) for key in db.scalars(query.where(HubLineMessage.id.in_(page)))}
+def visible_ids(db: Session, messages: Messages, ids: list[Key]) -> set[Key]:
+    return {key for page in pages(ids) for key in messages.rows(db, page, ())}
 
 
-def ordered_matches(source: Source, start: datetime, end: datetime, keyword: Keywords | None, *, ranges=None):
+def ordered_matches(messages: Messages, start: datetime, end: datetime, keyword: Keywords | None, *, ranges=None):
     # One ordered statement gives one snapshot even when new, backdated events arrive.
-    query = match_query(source, start, end, keyword)
-    if ranges and len(ranges) > 1:
-        # Weekly triggers can have a one-day window. Keep gaps out of a combined report.
-        query = query.where(or_(*(and_(HubLineMessage.at >= left, HubLineMessage.at < right)
-                                  for left, right in ranges)))
-    return query.order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())
+    return messages.ordered(filters(start, end, keyword, ranges))
 
 
-def read_matches(db: Session, source: Source, start: datetime, end: datetime, keyword: Keywords | None):
-    ids = list(db.scalars(ordered_matches(source, start, end, keyword).limit(TRACE_LIMIT + 1)))
-    if len(ids) > TRACE_LIMIT:
+def read_matches(db: Session, messages: Messages, start: datetime, end: datetime, keyword: Keywords | None):
+    rows = db.execute(ordered_matches(messages, start, end, keyword).limit(TRACE_LIMIT + 1)).all()
+    if len(rows) > TRACE_LIMIT:
         raise HTTPException(413, "Too many messages for an interactive run. Narrow the time range or schedule a rule.")
-    return ids
+    return [encode(row.channel_type, row.id) for row in rows]
 
 
 def keyword_terms(nodes):
@@ -754,16 +932,15 @@ class SourceChanged(HTTPException):
         super().__init__(409, "Source messages changed. Run a new preview before sending.")
 
 
-def project_page(db: Session, source: Source, ids: list[int], terms: list[str]) -> list:
+def project_page(db: Session, messages: Messages, ids: list[Key], terms: list[str]) -> list:
     """Only keep room membership and which predicates matched, in frozen source order."""
-    query = visible_messages(source.channel_id, source.thread_id).where(HubLineMessage.id.in_(ids))
-    query = query.add_columns(HubLineMessage.thread_id, HubLineMessage.text if terms else literal(""))
-    records = {}
-    for key, room_id, body in db.execute(query):
-        folded = body.casefold()
-        records[key] = [room_id, [index for index, term in enumerate(terms) if term in folded]]
-    if len(records) != len(ids):
+    rows = messages.rows(db, ids, ("room", "text") if terms else ("room",))
+    if len(rows) != len(ids):
         raise SourceChanged()
+    records = {}
+    for key, row in rows.items():
+        folded = row.text.casefold() if terms else ""
+        records[key] = [encode(row.channel_type, row.room), [index for index, term in enumerate(terms) if term in folded]]
     return [records[key] for key in ids]
 
 
@@ -797,7 +974,7 @@ def scheduled_ranges(db, job, duration):
     return ranges
 
 
-def frozen_pages(db, job, source, ranges, keyword):
+def frozen_pages(db, job, messages, ranges, keyword):
     """Stream a single ordered snapshot. Persist membership without buffering all IDs."""
     existing = db.scalar(select(func.count()).select_from(JobPage).where(JobPage.job_id == job.id))
     if existing:
@@ -805,10 +982,11 @@ def frozen_pages(db, job, source, ranges, keyword):
             job.input_count = sum(len(page) for page in db.scalars(select(JobPage.message_ids).where(
                 JobPage.job_id == job.id).execution_options(yield_per=8)))
         return existing, job.input_count
-    query = ordered_matches(source, ranges[0][0], ranges[-1][1], keyword, ranges=ranges)
+    query = ordered_matches(messages, ranges[0][0], ranges[-1][1], keyword, ranges=ranges)
     count = total = 0
-    with db.scalars(query.execution_options(yield_per=BATCH_SIZE)) as cursor:
-        for chunk in cursor.partitions(BATCH_SIZE):
+    with db.execute(query.execution_options(yield_per=BATCH_SIZE)) as cursor:
+        for rows in cursor.partitions(BATCH_SIZE):
+            chunk = [encode(row.channel_type, row.id) for row in rows]
             db.add(JobPage(job_id=job.id, position=count, message_ids=chunk))
             total += len(chunk)
             count += 1
@@ -829,7 +1007,7 @@ class InputLimit(Exception):
     """A model cannot safely consume a compact dataset in place of its source."""
 
 
-def process_pages(claim, workflow_id, source, terms, page_count, compact):
+def process_pages(claim, workflow_id, messages, terms, page_count, compact):
     deadline = monotonic() + BATCH_SLICE_SECONDS
     with get_db() as db:
         cursor = claim.lock(db, workflow_id).next_page
@@ -838,7 +1016,7 @@ def process_pages(claim, workflow_id, source, terms, page_count, compact):
             job = claim.lock(db, workflow_id)
             page = db.get(JobPage, (claim.job_id, cursor))
             if page.results is None:
-                results = project_page(db, source, page.message_ids, terms)
+                results = project_page(db, messages, page.message_ids, terms)
                 if compact:
                     # A Dataset condition only needs presence for each distinct keyword.
                     page.results = sorted({index for _, indexes in results for index in indexes})
@@ -877,19 +1055,28 @@ def read_projection(db, job_id, compact, terms):
     return ids, projections, {terms[i] for i in matched}
 
 
-def count_frozen_rooms(db, source, job_id, expected):
-    """Recheck every frozen message and count distinct rooms in the database."""
-    if db.get_bind().dialect.name == "postgresql":
-        members = select(func.json_array_elements_text(JobPage.message_ids).cast(Integer)).where(JobPage.job_id == job_id)
+def frozen_members(db, job_id, channel_type):
+    """The row ids of one channel type among a job's frozen keys."""
+    function = "json_array_elements_text" if db.get_bind().dialect.name == "postgresql" else "json_each"
+    items = getattr(func, function)(JobPage.message_ids).table_valued("value")
+    value = items.c.value
+    if channel_type == "line":
+        row_id, kind = value.cast(Integer), not_(value.like("%:%"))
     else:
-        items = func.json_each(JobPage.message_ids).table_valued("value")
-        members = select(items.c.value).select_from(JobPage).join(items, true()).where(JobPage.job_id == job_id)
+        prefix = PREFIXES[channel_type] + ":"
+        row_id, kind = func.substr(value, len(prefix) + 1).cast(Integer), value.like(prefix + "%")
+    return select(row_id).select_from(JobPage).join(items, true()).where(JobPage.job_id == job_id, kind).subquery()
+
+
+def count_frozen_rooms(db, messages, job_id, expected):
+    """Recheck every frozen message and count distinct rooms in the database."""
     # Frozen pages are disjoint. Join directly to avoid PostgreSQL materializing
     # an unindexed IN subplan and scanning it for every channel message.
-    frozen = members.subquery()
-    query = visible_messages(source.channel_id, source.thread_id).join(frozen, HubLineMessage.id == frozen.c[0])
-    count, rooms = db.execute(query.with_only_columns(
-        func.count(HubLineMessage.id), func.count(func.distinct(HubLineMessage.thread_id)))).one()
+    def frozen(reader, statement):
+        members = frozen_members(db, job_id, reader.channel_type)
+        return statement.join(members, reader.id == members.c[0])
+
+    count, rooms = messages.counts(db, join=frozen)
     if count != expected:
         raise SourceChanged()
     return rooms
@@ -1193,11 +1380,15 @@ def visible_node_results(row: Run, visible_ids: set[int], delivery_status: str |
              **({"artifacts": artifact_result(row, visible_ids)} if "artifacts" in node else {})} for node in row.logic]
 
 
+def run_messages(db: Session, user: str, row: Run) -> Messages:
+    """The run's evidence this user may open now: messages of recorded accounts they can still read."""
+    return Messages(db, recorded_parts(db, user, db.get(WorkspaceWorkflow, row.workflow_id), run_record(row), strict=False))
+
+
 def run_info(db: Session, user: str, row: Run) -> dict:
     channel = source_channel(db, user, row.channel_id, db.get(WorkspaceWorkflow, row.workflow_id))
-    if row.thread_id is not None:
-        require_thread(db, row.channel_id, row.thread_id)
-    visible = visible_ids(db, row.channel_id, row.thread_id, row.message_ids)
+    messages = run_messages(db, user, row)
+    visible = visible_ids(db, messages, row.message_ids)
     cited = {key for node in row.logic for point in node.get("summary", {}).get("points", [])
              for key in point["message_ids"]}
     preview_set = set()
@@ -1208,7 +1399,7 @@ def run_info(db: Session, user: str, row: Run) -> dict:
             if key in visible and (key in cited) == prefer_cited:
                 preview_set.add(key)
     preview_ids = [key for key in row.message_ids if key in preview_set]
-    messages = message_records(db, row.channel_id, row.thread_id, preview_ids)
+    records = messages.records(db, preview_ids)
     receipt = db.get(Delivery, row.id)
     receipt_status = current_delivery_status(receipt) if receipt else None
     completed = {node["node_id"]: completed_node(node) for node in row.logic}
@@ -1223,21 +1414,14 @@ def run_info(db: Session, user: str, row: Run) -> dict:
             for status, branches in [completed.get(node["id"], ("succeeded", []) if node["kind"] in
                                                   {"manual", "source", "window", "keyword"} else ("skipped", []))]
         ],
-        "messages": message_refs(channel.id, preview_ids, messages),
+        "messages": message_refs(preview_ids, records),
     }
 
 
-def message_records(db: Session, channel_id: int, thread_id: int | None, ids: list[int]) -> dict:
-    query = visible_messages(channel_id, thread_id).where(HubLineMessage.id.in_(ids)).add_columns(
-        HubLineMessage.text, HubLineMessage.at, HubLineThread.id, HubLineThread.display_name, HubLineThread.kind)
-    return {record[0]: record for record in db.execute(query)}
-
-
-def message_refs(channel_id: int, ids: list[int], records: dict) -> list[dict]:
-    return [{"id": key, "text": text[:600], "at": utc_string(at), "room": name, "kind": kind,
-             "href": f"/admin/convohub?line_channel_id={channel_id}&thread_id={thread_id}&message_id={key}"}
-            for key in ids if key in records
-            for _, text, at, thread_id, name, kind in (records[key],)]
+def message_refs(ids: list[Key], records: dict) -> list[dict]:
+    return [{"id": key, "text": record["text"][:600], "at": utc_string(record["at"]), "room": record["room"],
+             "kind": record["kind"], "href": record["href"]}
+            for key in ids if (record := records.get(key)) is not None]
 
 
 def now_utc() -> datetime:
@@ -1304,10 +1488,10 @@ def require_current_schedule(db: Session, workflow: Workflow, generation: str, a
         raise HTTPException(409, "Scheduled run is no longer authorized.")
 
 
-def load_rooms(db: Session, source: Source, ids: list[int], nodes, projections=None):
+def load_rooms(db: Session, messages: Messages, ids: list[Key], nodes, projections=None):
     terms = keyword_terms(nodes)
     if projections is None:
-        projections = [result for page in pages(ids) for result in project_page(db, source, page, terms)]
+        projections = [result for page in pages(ids) for result in project_page(db, messages, page, terms)]
     by_room = defaultdict(list)
     hits = {}
     for key, (room_id, matched) in zip(ids, projections, strict=True):
@@ -1322,19 +1506,18 @@ def load_rooms(db: Session, source: Source, ids: list[int], nodes, projections=N
     want_summary = any(isinstance(node, Summary) for node in nodes)
     want_context = any(isinstance(node, (Choice, Semantic)) for node in nodes)
     if want_summary or want_context:
-        query = visible_messages(source.channel_id, source.thread_id).add_columns(
-            HubLineMessage.thread_id, HubLineMessage.role, HubLineMessage.text)
         for page in pages(ids):
-            records = {row.id: row for row in db.execute(query.where(HubLineMessage.id.in_(page)))}
+            records = messages.rows(db, page, ("room", "role", "text"))
             if len(records) != len(page):
                 raise SourceChanged()
             for key in page:
                 message = records[key]
+                room = encode(message.channel_type, message.room)
                 if want_summary:
                     excerpts.append({"id": key, "role": message.role,
                                      "text": message.text.strip()[:MAX_EXCERPT_CHARS + 1]})
-                if want_context and len(contexts[message.thread_id]) < 6 and message.text.strip():
-                    contexts[message.thread_id].append(message)
+                if want_context and len(contexts[room]) < 6 and message.text.strip():
+                    contexts[room].append(message)
     rooms = {key: (keys, *(decision_context(contexts[key]) if want_context else ("", 0)))
              for key, keys in by_room.items()}
     return rooms, excerpts, hits
@@ -1348,18 +1531,31 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         scope = db.get(WorkspaceWorkflow, workflow.id)
         if workflow.revision != expected_revision:
             raise RevisionChanged(409, "Workflow changed. Reload before running.")
-        definition = Definition.model_validate(workflow.definition)
+        definition = load_definition(workflow.definition, scope)
         source, window, keyword, logic_root, connections = graph_steps(definition)
         if schedule_generation is not None:
             require_current_schedule(db, workflow, schedule_generation, actor_id)
-        verify_sources(db, user, definition, scope, lock=False)
+        reading = read_source(db, user, source, scope)
+        if not reading.parts:
+            raise HTTPException(404, "Source account not found")
         verify_action(db, user, definition, scope)
+        record = reading.record()
+        parts = reading.parts
+        if claim:
+            job = claim.lock(db, workflow_id)
+            if job.sources is None:
+                job.sources = record
+            elif job.sources != record:
+                # A resumed slot reads the accounts it froze, even if a rule now matches more or fewer.
+                record = job.sources
+                parts = recorded_parts(db, user, scope, record)
+        messages = Messages(db, parts)
+        entry = source_entry(source, record)
         trigger = next(node for node in definition.nodes if isinstance(node, Manual))
         progress(trigger.id, "running", [])
         progress(trigger.id, "succeeded", [])
-        assert source.channel_id is not None
         progress(source.id, "running", [])
-        progress(source.id, "succeeded", [])
+        progress(source.id, *(completed_node(entry) if entry else ("succeeded", [])))
         progress(window.id, "running", [])
         start = now - timedelta(days=window.days)
         if keyword:
@@ -1369,12 +1565,11 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         authorized_id = principal(db, user).id
         workflow_key, revision, snapshot, name = workflow.id, workflow.revision, workflow.definition, workflow.name
         if claim:
-            job = claim.lock(db, workflow_id)
             ranges = scheduled_ranges(db, job, timedelta(days=window.days))
             start = ranges[0][0]
-            page_count, total = frozen_pages(db, job, source, ranges, keyword)
+            page_count, total = frozen_pages(db, job, messages, ranges, keyword)
         else:
-            ids = read_matches(db, source, start, now, keyword)
+            ids = read_matches(db, messages, start, now, keyword)
             total = len(ids)
 
     compact = total > TRACE_LIMIT
@@ -1383,7 +1578,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         if compact and any(isinstance(node, (Semantic, Choice, Summary)) for node in definition.nodes):
             raise InputLimit()
         terms = keyword_terms(definition.nodes)
-        process_pages(claim, workflow_id, source, terms, page_count, compact)
+        process_pages(claim, workflow_id, messages, terms, page_count, compact)
         with get_db() as db:
             claim.lock(db, workflow_id)
             ids, projections, matched_terms = read_projection(db, claim.job_id, compact, terms)
@@ -1393,12 +1588,12 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             current = owned(db, user, workflow_id, write=True)
             if current.revision != revision:
                 raise RevisionChanged(409, "Workflow changed during processing.")
-            verify_sources(db, user, definition, db.get(WorkspaceWorkflow, workflow_id), lock=False)
+            recorded_parts(db, user, db.get(WorkspaceWorkflow, workflow_id), record)
             if claim:
                 require_current_schedule(db, current, schedule_generation, actor_id)
-                if len(visible_ids(db, source.channel_id, source.thread_id, ids)) != len(ids):
+                if len(visible_ids(db, messages, ids)) != len(ids):
                     raise SourceChanged()
-            rooms, excerpts, hits = load_rooms(db, source, ids, definition.nodes, projections)
+            rooms, excerpts, hits = load_rooms(db, messages, ids, definition.nodes, projections)
             if claim and ids and any(isinstance(node, (Semantic, Choice, Summary)) for node in definition.nodes):
                 # Commit this boundary before any potentially billable call. Never replay an
                 # interrupted model stage without a saved Run to establish what completed.
@@ -1413,26 +1608,29 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             progress(node, status, branches)
 
         trace = asyncio.run(execute_logic(logic_root, connections, rooms, excerpts, name, track, hits=hits))
+    if entry:
+        trace.insert(0, entry)
     files = build_artifacts(trace, definition, name, now, progress)
     with get_db() as db:
         if compact:
-            room_count = count_frozen_rooms(db, source, claim.job_id, total)
-            trace = dataset_trace(logic_root, connections, ids, total, room_count, matched_terms)
+            room_count = count_frozen_rooms(db, messages, claim.job_id, total)
+            trace = ([entry] if entry else []) + dataset_trace(logic_root, connections, ids, total, room_count, matched_terms)
         current = owned(db, user, workflow_id, lock=True, write=True)
         scope = db.get(WorkspaceWorkflow, current.id)
         if current.revision != revision:
             raise RevisionChanged(409, "Workflow changed while running. Run the latest revision.")
         if schedule_generation is not None:
             require_current_schedule(db, current, schedule_generation, actor_id)
-            if len(visible_ids(db, source.channel_id, source.thread_id, ids)) != len(ids):
+            if len(visible_ids(db, messages, ids)) != len(ids):
                 raise SourceChanged()
-        verify_sources(db, user, definition, scope)
+        recorded_parts(db, user, scope, record, lock=True)
         if scope:
             verify_action(db, user, definition, scope)
         if principal(db, user).id != authorized_id:
             raise HTTPException(403, "Run authority changed.")
         row = Run(workflow_id=workflow_key, actor_id=authorized_id, revision=revision, definition=snapshot,
-                  at=now, start_at=start, channel_id=source.channel_id, thread_id=source.thread_id,
+                  at=now, start_at=start, channel_id=scope.channel_id if scope else source.channel_id,
+                  thread_id=None if scope else source.thread_id, sources=record,
                   matched_count=total, message_ids=ids, logic=trace)
         db.add(row)
         db.flush()
@@ -1535,7 +1733,7 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
         scope = db.get(WorkspaceWorkflow, workflow.id)
         if workflow.revision != expected_revision:
             raise RevisionChanged(409, "Workflow changed. Reload before running.")
-        definition = Definition.model_validate(workflow.definition)
+        definition = load_definition(workflow.definition, scope)
         source, window, keyword, _, children = graph_steps(definition)
         by_id = {node.id: node for node in definition.nodes}
         node = by_id.get(node_id)
@@ -1543,7 +1741,12 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             raise HTTPException(404, "Node not found.")
         if isinstance(node, Artifacts):
             raise HTTPException(422, "Run the whole workflow to build files.")
-        verify_sources(db, user, definition, scope)
+        reading = read_source(db, user, source, scope, lock=True)
+        if reading.excluded or not reading.parts:
+            # A step result has no place to show which accounts it missed, so it does not run on a partial Source.
+            raise HTTPException(409, "Some Source accounts cannot be read. Run the whole workflow to see which.")
+        record = reading.record()
+        messages = Messages(db, reading.parts)
         if isinstance(node, Action):
             verify_action(db, user, definition, scope)
         parents = {child.id: (parent_id, branch) for (parent_id, branch), child in children.items()
@@ -1560,9 +1763,7 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
                 {"key": key, "selected": False, "room_count": 0, "message_ids": []} for key in branches_for(node)]
             entry = {"node_id": node.id, "kind": node.kind, "input_count": 0, "skipped": True, "branches": branches}
         elif not isinstance(node, LOGIC_TYPES):
-            filters = keyword if isinstance(node, Keywords) else None
-            count, room_count = db.execute(match_query(source, start, now, filters).with_only_columns(
-                func.count(HubLineMessage.id), func.count(func.distinct(HubLineMessage.thread_id)))).one()
+            count, room_count = messages.counts(db, filters(start, now, keyword if isinstance(node, Keywords) else None))
             entry = {"node_id": node.id, "kind": node.kind, "input_count": count, "room_count": room_count,
                      "skipped": False, "branches": []}
         elif isinstance(node, Action):
@@ -1573,8 +1774,8 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             if isinstance(found, Upstream):
                 ids = next(item["message_ids"] for item in found.entry["branches"] if item["key"] == found.branch)
             else:
-                ids = read_matches(db, source, start, now, keyword)
-            rooms, excerpts, hits = load_rooms(db, source, ids, [node])
+                ids = read_matches(db, messages, start, now, keyword)
+            rooms, excerpts, hits = load_rooms(db, messages, ids, [node])
 
     if entry is None:
         trace = asyncio.run(execute_logic(node, {}, rooms, excerpts, name, ignore_progress, path_outcomes(parents, node.id), hits=hits))
@@ -1584,7 +1785,7 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
         if current.revision != revision:
             raise RevisionChanged(409, "Workflow changed while running. Run the latest revision.")
         scope = db.get(WorkspaceWorkflow, current.id)
-        verify_sources(db, user, definition, scope)
+        messages = Messages(db, recorded_parts(db, user, scope, record, lock=True))
         if isinstance(node, Action):
             verify_action(db, user, definition, scope)
         # Only the newest result of a node is ever read, so older ones are replaced.
@@ -1593,15 +1794,15 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             raise HTTPException(403, "Step authority changed.")
         db.add(StepRun(workflow_id=current.id, revision=revision, actor_id=authorized_id,
                        node_id=node.id, at=now, entry=entry))
-        public = visible_entry(entry, visible_ids(db, source.channel_id, source.thread_id, sorted(entry_message_ids(entry))))
-        cited = sorted({key for point in public.get("summary", {}).get("points", []) for key in point["message_ids"]})
-        records = message_records(db, source.channel_id, source.thread_id, cited)
+        public = visible_entry(entry, visible_ids(db, messages, sorted(entry_message_ids(entry), key=order)))
+        cited = sorted({key for point in public.get("summary", {}).get("points", []) for key in point["message_ids"]}, key=order)
+        records = messages.records(db, cited)
         status, branches = completed_node(entry)
         db.add(AuditEvent(workflow_id=current.id, revision=revision, actor_id=authorized_id,
                           at=now, stage="step", node_id=node.id, status=status))
         return {"node_id": node.id, "at": utc_string(now), "entry": public,
                 "progress": {"node_id": node.id, "status": status, "branches": branches},
-                "messages": message_refs(source.channel_id, cited, records),
+                "messages": message_refs(cited, records),
                 **({"skipped_by": found.parent_id} if isinstance(found, Skipped) else {})}
 
 
@@ -1711,6 +1912,8 @@ def schedule_reason(db: Session, job: Job) -> str | None:
 
 def logic_reason(logic):
     for entry in logic or []:
+        if entry["kind"] == "source":
+            return "source_incomplete"
         if "budget" in entry.get("coverage", {}).get("reasons", {}):
             return "model_budget"
         summary = entry.get("summary", {})
@@ -1812,12 +2015,14 @@ def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(
         if workflow.revision != request.revision:
             raise HTTPException(409, "Workflow changed. Reload before scheduling.")
         if request.enabled:
-            definition = Definition.model_validate(workflow.definition)
+            definition = load_definition(workflow.definition, scope)
             graph_steps(definition)
-            verify_sources(db, user, definition, scope)
+            publish_sources(db, user, definition, scope)
             if request.deliver and not any(isinstance(node, Action) for node in definition.nodes):
                 raise HTTPException(422, "Schedule delivery requires an Action node.")
             verify_action(db, user, definition, scope)
+        elif scope:
+            hold(db, user, scope)
         schedule = db.get(Schedule, workflow_id, with_for_update=True)
         if request.generation != (schedule.generation if schedule else None):
             raise HTTPException(409, "Schedule changed. Reload before saving.")
@@ -1866,12 +2071,13 @@ def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_
         require_current_schedule(db, workflow, schedule_generation, actor_id, deliver=True)
     if processing_status(row.matched_count, row.logic) != "succeeded":
         raise HTTPException(409, "Only complete reports can be delivered.")
-    definition = Definition.model_validate(row.definition)
-    verify_sources(db, user, definition, scope)
+    definition = load_definition(row.definition, scope)
+    # Every account the run read must still be readable by the sender, not only those its report cites.
+    messages = Messages(db, recorded_parts(db, user, scope, run_record(row), lock=True))
     preview = next((node["action"] for node in row.logic if "action" in node), None)
     if preview is None or (tool := verify_action(db, user, definition, scope)) is None:
         raise HTTPException(422, "This run has no report to send.")
-    visible = visible_ids(db, row.channel_id, row.thread_id, preview["input_ids"])
+    visible = visible_ids(db, messages, preview["input_ids"])
     if not set(preview["input_ids"]) <= visible:
         raise SourceChanged()
     return scope is not None, tool.config, preview["arguments"]
@@ -1938,12 +2144,11 @@ def get_run(workflow_id: int, run_id: int, user: str = Depends(get_current_user)
 
 def artifact_access(db: Session, user: str, run: Run):
     source_channel(db, user, run.channel_id, db.get(WorkspaceWorkflow, run.workflow_id))
-    if run.thread_id is not None:
-        require_thread(db, run.channel_id, run.thread_id)
+    messages = run_messages(db, user, run)
     entry = next((node["artifacts"] for node in run.logic if "artifacts" in node), None)
     if entry is None:
         return None
-    visible = visible_ids(db, run.channel_id, run.thread_id, entry["input_ids"])
+    visible = visible_ids(db, messages, entry["input_ids"])
     return artifact_result(run, visible)
 
 

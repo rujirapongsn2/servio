@@ -22,6 +22,8 @@ from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as
 from app.convohub_registry import router as convohub_registry_router
 from app.convohub_registry_line import public_router as convohub_registry_line_public, router as convohub_registry_line_router
 from app.convohub_whatsapp import public_router as convohub_whatsapp_public, router as convohub_whatsapp_router
+from app.convohub_whatsapp_agent import router as convohub_whatsapp_agent_router
+from app.convohub_whatsapp_inbox import numbers_router as convohub_whatsapp_numbers_router, router as convohub_whatsapp_inbox_router
 from app.convohub_whatsapp_media import router as convohub_whatsapp_media_router
 from app.convohub_whatsapp_send import router as convohub_whatsapp_send_router
 from app.omnichannel_consent import router as omnichannel_consent_router
@@ -98,6 +100,7 @@ from app.okf_service import _bundle_available_to_team
 from app.workspace_teams import router as workspace_teams_router
 from app.convosight import can_view_convosight, router as convosight_router
 from app.convosight_sources import router as convosight_sources_router
+from app.source_selection import router as source_selection_router
 from app.workspace_access import public_router as workspace_invite_router, router as workspace_access_router
 from app.convohub_registry import workspace_account
 
@@ -109,6 +112,9 @@ router.include_router(convohub_line_setup_router)
 router.include_router(convohub_registry_router)
 router.include_router(convohub_registry_line_router)
 router.include_router(convohub_whatsapp_router)
+router.include_router(convohub_whatsapp_inbox_router)
+router.include_router(convohub_whatsapp_numbers_router)
+router.include_router(convohub_whatsapp_agent_router)
 router.include_router(convohub_whatsapp_media_router)
 router.include_router(convohub_whatsapp_send_router)
 router.include_router(omnichannel_consent_router)
@@ -116,6 +122,7 @@ router.include_router(workspace_access_router)
 router.include_router(workspace_teams_router)
 router.include_router(convosight_router)
 router.include_router(convosight_sources_router)
+router.include_router(source_selection_router)
 
 MAX_FILE_STORE_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
@@ -165,7 +172,7 @@ def analytics_teams(current_user: str, team_agent_id: Optional[int]) -> Optional
     """The requested team, else every team the user can view; None means every conversation."""
     if team_agent_id is not None:
         require_team_access(current_user, team_agent_id, "viewer")
-        return TeamScope([team_agent_id], False)
+        return TeamScope([team_agent_id], team_agent_id == database.get_default_team_id())
     teams = database.get_accessible_team_ids(current_user, "viewer")
     if teams is None:
         return None
@@ -3014,13 +3021,14 @@ async def update_channel_config(
             detail="Unsupported channel type"
         )
 
-    config = {key: value for key, value in request.config.items() if key not in LINE_OBSERVATIONS} if channel_type == "line" else request.config
+    keep = LINE_OBSERVATIONS if channel_type == "line" else ()
     return database.upsert_channel_config(
         channel_type=channel_type,
         name=request.name,
-        config=config,
+        config={key: value for key, value in request.config.items() if key not in keep},
         is_active=request.is_active,
         team_agent_id=team_agent_id,
+        keep=keep,
     )
 
 

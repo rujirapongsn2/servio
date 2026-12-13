@@ -2,14 +2,15 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import Image from "next/image";
-import { ArrowLeft, Inbox, LockKeyhole, MessageCircle, PanelTop, Radio, RefreshCw, Send, Smile, Sparkles, Sticker, X } from "lucide-react";
+import { ArrowLeft, FileText, Inbox, LockKeyhole, MessageCircle, PanelTop, Paperclip, Radio, RefreshCw, Send, Smile, Sparkles, Sticker, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ProductCarousel } from "@/components/ProductCarousel";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { useTeam } from "@/lib/team-context";
 import { ChannelRegistry, parseRegistryChannels, type RegistryChannel } from "./ChannelRegistry";
+import { WhatsAppSettings } from "./WhatsAppSettings";
 import { workflowRequest } from "@/lib/team-workflow";
-import { isRow, parseChannels, parseConversation, parseQueue } from "@/lib/convohub-inbox";
+import { isRow, parseChannels, parseConversation, parseQueue, parseWhatsAppLink, whatsappMediaKind, type WhatsAppLink, type WhatsAppNumber } from "@/lib/convohub-inbox";
 import { findServioSticker, SERVIO_STICKERS, ServioSticker } from "@/components/messages/ServioSticker";
 import { LineAttachmentCard, LineAttachmentLibrary, type AttachmentTarget } from "./LineAttachments";
 import ConversationImage from "./ConversationImage";
@@ -17,7 +18,8 @@ import { InboxAssistant } from "./InboxAssistant";
 import { InboxNotes } from "./InboxNotes";
 import { responder, ResponderBadge, ResponderSummary, useCurrentUser, type Responder } from "./ResponderBadge";
 import { LineChatAvatar, LineMessageSender } from "./LineChatAvatar";
-import { UnifiedInbox } from "./UnifiedInbox";
+import { UnifiedInbox, type Room } from "./UnifiedInbox";
+import { draftKey, mediaKind, sendProblem, sendWhatsApp, settled, WhatsAppTemplateForm, WhatsAppWindow, windowOpen, type WhatsAppMessageDraft } from "./WhatsAppSend";
 import { useLiveInbox } from "./live-inbox";
 
 type Channel = ReturnType<typeof parseChannels>[number];
@@ -52,6 +54,10 @@ function lineAiReply(sender: string | null, registryLine: boolean) {
 const EMOJIS = ["😊", "😁", "😂", "🥰", "🙏", "👍", "👌", "🎉", "💚", "❤️", "🤔", "😢"];
 
 const channelLabels = { web_widget: "Web Chat · Bubble", line: "LINE", facebook: "Facebook Messenger" };
+const whatsappRoomKey = (link: WhatsAppLink) => `${link.channelId}:${link.threadId}:${link.messageId ?? ""}`;
+// A WhatsApp room names the number it answers from, so staff know which number the customer sees.
+const platformLabel = (room: Room) => room.channel.whatsapp ? `WhatsApp · ${room.channel.whatsapp.label}`
+  : room.kind === "line" ? "LINE" : "Web Chat / Bubble";
 
 function ChannelIcons({ type }: { type: Channel["type"] }) {
   if (type === "web_widget") {
@@ -138,10 +144,12 @@ function roomType(kind: "user" | "group" | null | undefined, thai: boolean) {
   return null;
 }
 
-function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead, anchor, onLatest, platform, assistant }: {
+function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead, anchor, onLatest, platform, assistant, whatsapp }: {
   path: string; id: number; revision: number; line: boolean; standalone: boolean; mobileChat: boolean;
   onBack: () => void; onRead: (id: number) => void; anchor?: number; onLatest?: () => void; platform?: string;
   assistant?: { open: boolean; setOpen: (open: boolean) => void };
+  /** The number a WhatsApp room answers from; WhatsApp sends through its own endpoints and policy. */
+  whatsapp?: WhatsAppNumber;
 }) {
   const { locale } = useAdminLocale();
   const th = locale === "th";
@@ -154,6 +162,8 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
   const [draftSticker, setDraftSticker] = useState<(typeof SERVIO_STICKERS)[number] | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [templates, setTemplates] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [older, setOlder] = useState<Conversation["messages"]>([]);
   const [olderCursor, setOlderCursor] = useState<number | null | undefined>(undefined);
   const messagesBox = useRef<HTMLDivElement>(null);
@@ -161,6 +171,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
   const composer = useRef<HTMLTextAreaElement>(null);
   const focusAfterTakeover = useRef(false);
   const pendingLineReply = useRef<{ id: string; text: string } | null>(null);
+  const pendingWhatsApp = useRef<{ id: string; key: string } | null>(null);
   const follow = useRef(true);
   const latestId = data?.messages.at(-1)?.id;
   const markedThrough = useRef(0);
@@ -205,14 +216,42 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     composer.current?.focus();
   }, [reply, busy]);
   const canEnableAi = standalone && data?.canEnableAi === true;
+  const textWindow = windowOpen(data?.windowClosesAt ?? null);
   const canOperate = data?.canOperate === true;
   const canTakeOver = canOperate && (data.mode === "AI" || (data.mode === "MANUAL" && !data.operator));
   const cursor = olderCursor === undefined ? data?.before : olderCursor;
   const seen = new Set(data?.messages.map(message => message.id));
   const messages = [...older.filter(message => !seen.has(message.id)), ...(data?.messages ?? [])];
 
+  async function sendOnWhatsApp(draft: WhatsAppMessageDraft, clear: () => void) {
+    if (busy || !reply) return;
+    setBusy(true);
+    setActionError("");
+    const key = draftKey(draft);
+    if (pendingWhatsApp.current?.key !== key) pendingWhatsApp.current = { id: crypto.randomUUID(), key };
+    try {
+      const outcome = await sendWhatsApp(path, { ...draft, requestId: pendingWhatsApp.current.id });
+      if (settled(outcome)) pendingWhatsApp.current = null;
+      if (outcome.kind === "sent") {
+        clear();
+        setPicker(null);
+        follow.current = true;
+      }
+      if (outcome.kind === "refused" && outcome.reasons.includes("window_closed")) setTemplates(true);
+      setActionError(sendProblem(outcome, th) ?? "");
+    } catch {
+      setActionError(th ? "ยืนยันการส่งไม่ได้ ตรวจประวัติก่อนส่งอีกครั้ง" : "Delivery unconfirmed. Check the chat before sending again.");
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }
+
   async function action(kind: "mode" | "ai" | "reply" | "release") {
     if (busy || (kind === "reply" && (!reply || (!text.trim() && !draftSticker)))) return;
+    if (whatsapp && kind === "reply") {
+      return sendOnWhatsApp({ text }, () => setText(""));
+    }
     setBusy(true);
     setActionError("");
     try {
@@ -296,7 +335,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-3">
       <div className="flex min-w-0 items-center gap-2">
         <button type="button" onClick={onBack} className="rounded-lg p-2 hover:bg-hover lg:hidden" aria-label={th ? "กลับไปคิวสนทนา" : "Back to inbox queue"}><ArrowLeft size={18} /></button>
-        {standalone && data && <LineChatAvatar path={path} group={data.sourceKind === "group"} size={38} />}
+        {standalone && !whatsapp && data && <LineChatAvatar path={path} group={data.sourceKind === "group"} size={38} />}
         <div>
           <h2 className="max-w-full break-all font-semibold">{data?.title || `${roomType(data?.sourceKind, th) ?? (th ? "บทสนทนา" : "Conversation")} #${id}`}</h2>
           {data && <div className="flex flex-wrap items-center gap-2">{platform && <span className="text-xs font-medium text-brand">{platform}</span>}{data.title && data.sourceKind && <span className="text-xs text-fg-2">{roomType(data.sourceKind, th)}</span>}<ResponderBadge mode={data.mode} operator={data.operator} thai={th} long /></div>}
@@ -342,9 +381,15 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         const sticker = findServioSticker(message.text);
         const photoStatus = message.status === "photo_pending" ? (th ? "กำลังจัดเก็บภาพ" : "Saving photo")
           : message.status === "photo_failed" ? (th ? "จัดเก็บภาพไม่สำเร็จ" : "Could not save photo") : null;
-        const caption = photoStatus ?? (message.hasImage ? message.text.replace(/(?:^|\n)\[image\](?=\n|$)/g, "").trim()
+        const sentFile = whatsapp && whatsappMediaKind(message.text, message.messageType);
+        const caption = sentFile ? ({ image: th ? "ส่งรูปภาพแล้ว" : "Sent a photo", document: th ? "ส่งไฟล์แล้ว" : "Sent a file",
+          audio: th ? "ส่งไฟล์เสียงแล้ว" : "Sent an audio file", video: th ? "ส่งวิดีโอแล้ว" : "Sent a video" }[sentFile] ?? message.text)
+          : photoStatus ?? (message.hasImage ? message.text.replace(/(?:^|\n)\[image\](?=\n|$)/g, "").trim()
           : message.text.replace(/^\[image\]$/gm, th ? "รูปเดิมไม่มีภาพตัวอย่าง" : "Image preview unavailable"));
-        const delivery = message.status === "accepted" ? (th ? "LINE รับข้อความแล้ว" : "Accepted by LINE")
+        const delivery = message.status === "accepted" ? (whatsapp ? (th ? "WhatsApp รับข้อความแล้ว" : "Accepted by WhatsApp")
+            : (th ? "LINE รับข้อความแล้ว" : "Accepted by LINE"))
+          : message.status === "delivered" ? (th ? "ส่งถึงแล้ว" : "Delivered")
+          : message.status === "read" ? (th ? "อ่านแล้ว" : "Read")
           : message.status === "failed" ? (th ? "ส่งไม่สำเร็จ" : "Send failed")
           : message.status === "unconfirmed" ? (th ? "ยังยืนยันการส่งไม่ได้" : "Delivery unconfirmed")
           : message.status === "sending" ? (th ? "กำลังส่ง" : "Sending") : null;
@@ -357,7 +402,8 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
           ? "before:-left-1 before:[clip-path:polygon(100%_0,0_0,100%_100%)]" : "before:-right-1 before:[clip-path:polygon(0_0,100%_0,0_100%)]"}`;
         const body = <>
           {message.hasImage && <ConversationImage path={`${path}/messages/${message.id}/image`} thai={th} />}
-          {message.attachment && <LineAttachmentCard file={message.attachment} path={`${path}/messages/${message.id}/attachment`} />}
+          {message.attachment && <LineAttachmentCard file={message.attachment} path={`${path}/messages/${message.id}/${whatsapp ? "media" : "attachment"}`}
+            onRetry={whatsapp && canOperate ? () => workflowRequest(`${path}/messages/${message.id}/media/retry`, { method: "POST" }).then(() => refresh()) : undefined} />}
           {message.carousel ? <ProductCarousel presentation={message.carousel} />
             : !message.attachment && (sticker ? <ServioSticker sticker={sticker} thai={th} /> : caption && (line
               ? <p className={`relative whitespace-pre-wrap break-words rounded-[18px] px-3 py-1.5 text-sm leading-relaxed ${lineBubble} ${tail}`}>{caption}</p>
@@ -417,7 +463,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
       </div>
     </div>
     {actionError && <p role="alert" className="border-t border-border p-3 text-sm text-red-700">{actionError}</p>}
-    {platform && standalone && canOperate && !failed && <div role="group" aria-label={th ? "ตอบลูกค้าหรือจดบันทึก" : "Reply or take notes"}
+    {platform && standalone && !whatsapp && canOperate && !failed && <div role="group" aria-label={th ? "ตอบลูกค้าหรือจดบันทึก" : "Reply or take notes"}
       className="flex shrink-0 gap-4 border-t border-border px-3 text-sm">
       <button type="button" aria-pressed={!notes} onClick={() => setNotes(false)} className={tabStyle(!notes)}>
         {th ? "ตอบกลับ" : "Reply"}</button>
@@ -442,7 +488,16 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         void action("mode");
       }}>{busy ? (th ? "กำลังรับช่วง…" : "Taking over…") : (th ? "รับช่วงตอบ" : "Take over")}</Button>}
     </div>}
-    {!notes && reply && !failed && <form className="space-y-2 border-t border-border p-3" onSubmit={(event: FormEvent) => {
+    {whatsapp && !notes && reply && !failed && data && <div className="space-y-2 border-t border-border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <WhatsAppWindow closesAt={data.windowClosesAt} th={th} locale={locale} />
+        {textWindow && <Button size="sm" variant="ghost" aria-expanded={templates} onClick={() => setTemplates(open => !open)}>
+          <FileText aria-hidden />{th ? "ส่ง template" : "Send a template"}</Button>}
+      </div>
+      {(templates || !textWindow) && <WhatsAppTemplateForm path={whatsapp.templatesPath} th={th} busy={busy}
+        onSend={template => void sendOnWhatsApp({ template }, () => setTemplates(false))} />}
+    </div>}
+    {!notes && reply && !failed && (!whatsapp || textWindow) && <form className="space-y-2 border-t border-border p-3" onSubmit={(event: FormEvent) => {
       event.preventDefault();
       void action("reply");
     }}>
@@ -466,6 +521,20 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
       {!standalone && <button type="button" disabled={busy} onClick={() => setPicker(value => value === "sticker" ? null : "sticker")}
         className="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-hover" aria-expanded={picker === "sticker"}
         aria-label={th ? "สติกเกอร์" : "Stickers"} title={th ? "สติกเกอร์" : "Stickers"}><Sticker size={19} aria-hidden /></button>}
+      {whatsapp && <>
+        <input ref={fileInput} type="file" hidden onChange={event => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          // WhatsApp captions stop at 1024 characters; a longer draft stays in the box to send as its own message.
+          const caption = text.length <= 1024 ? text : "";
+          // An audio file carries no caption, so the typed text stays in the box.
+          if (file) void sendOnWhatsApp({ file, caption }, () => { if (caption && mediaKind(file) !== "audio") setText(""); });
+        }} />
+        <button type="button" disabled={busy} onClick={() => fileInput.current?.click()}
+          className="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-hover"
+          aria-label={th ? "ส่งไฟล์ (ข้อความในช่องเป็นคำบรรยาย)" : "Send a file (the typed text becomes its caption)"}
+          title={th ? "ส่งไฟล์" : "Send a file"}><Paperclip size={19} aria-hidden /></button>
+      </>}
       <textarea ref={composer} aria-label={th ? "ข้อความตอบกลับ" : "Reply message"} rows={line ? 1 : 2} maxLength={2000} value={text}
         onChange={event => setText(event.target.value)}
         onKeyDown={event => {
@@ -703,6 +772,7 @@ export default function ConvoHubPage() {
   const [lineLinkFailed, setLineLinkFailed] = useState(false);
   const [linked, setLinked] = useState<{ id: number; teamId: number; name: string; target?: ChatTarget } | null>(null);
   const [roomLinkFailed, setRoomLinkFailed] = useState(false);
+  const [whatsappTarget, setWhatsappTarget] = useState<WhatsAppLink | null>(null);
   const [openFailed, setOpenFailed] = useState(false);
   const openChannel = useCallback((channel: Pick<RegistryChannel, "id" | "name" | "type" | "source">, library = false) => {
     setLineTarget(undefined);
@@ -731,6 +801,15 @@ export default function ConvoHubPage() {
   }, [openChannel, settle]);
   // Notification links carry a thread to open; returning to one through history opens it again.
   const openDeepLink = useCallback(() => {
+    const whatsappLink = parseWhatsAppLink(window.location.search);
+    if (whatsappLink) {
+      settle();
+      setLinked(null);
+      setLinkedLine(null);
+      setView("inbox");
+      setWhatsappTarget(whatsappLink);
+      return true;
+    }
     const params = new URLSearchParams(window.location.search);
     const channelId = Number(params.get("line_channel_id"));
     const threadId = Number(params.get("thread_id"));
@@ -773,7 +852,7 @@ export default function ConvoHubPage() {
     }
     return false;
   }, [settle, teams, setSelectedTeamId]);
-  const closeChannel = () => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); };
+  const closeChannel = () => { setLinked(null); setLinkedLine(null); setLineTarget(undefined); setWhatsappTarget(null); };
   const go = (next: View, channel?: Pick<RegistryChannel, "id" | "name" | "type" | "source">, library = false) => {
     settle();
     setView(next);
@@ -846,12 +925,17 @@ export default function ConvoHubPage() {
     </p>}
     {linked ? <InboxWorkspace key={`linked:${linked.teamId}:${linked.id}`} teamId={linked.teamId} sourceId={linked.id} target={linked.target} />
       : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} initialTarget={lineTarget} startWithAttachments={openLineLibrary} />
-      : view === "registry" ? <ChannelRegistry onOpen={channel => go("registry", channel)} />
-      : view === "inbox" ? <UnifiedInbox thai={th} locale={locale} openAttachments={channel => go("inbox", { ...channel, type: "line", source: null }, true)}
-        renderChat={(row, revision, onBack, onRead) => <Chat key={row.key} path={row.path} id={row.id}
-          revision={revision} line={row.line} standalone={row.line} mobileChat onBack={onBack}
-          onRead={onRead} platform={row.line ? "LINE" : "Web Chat / Bubble"}
-          assistant={row.line ? { open: assistantOpen, setOpen: toggleAssistant } : undefined} />} />
+      : view === "registry" ? <div className="space-y-8">
+        <ChannelRegistry onOpen={channel => go("registry", channel)} />
+        <WhatsAppSettings />
+      </div>
+      : view === "inbox" ? <UnifiedInbox key={whatsappTarget ? whatsappRoomKey(whatsappTarget) : "inbox"} target={whatsappTarget ?? undefined}
+        thai={th} locale={locale} openAttachments={channel => go("inbox", { ...channel, type: "line", source: null }, true)}
+        renderChat={(room, revision, onBack, onRead, { anchor, onLatest }) => <Chat key={`${room.key}:${anchor ?? "latest"}`}
+          path={room.path} id={room.id} revision={revision} line={room.kind === "line"} standalone={room.kind !== "web"}
+          whatsapp={room.channel.whatsapp} anchor={anchor} onLatest={onLatest} mobileChat onBack={onBack}
+          onRead={onRead} platform={platformLabel(room)}
+          assistant={room.kind === "line" ? { open: assistantOpen, setOpen: toggleAssistant } : undefined} />} />
       : selectedTeamId ? <InboxWorkspace key={selectedTeamId} teamId={selectedTeamId} />
       : <p role="status" className="text-sm text-fg-2">{loading ? (th ? "กำลังโหลดทีม…" : "Loading teams…")
         : (th ? "ยังไม่มีทีมที่เปิดกล่องข้อความได้" : "No team is available for the inbox.")}</p>}

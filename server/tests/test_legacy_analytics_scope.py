@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 
 import pytest
 from fastapi import HTTPException
@@ -37,7 +38,7 @@ def sql(monkeypatch):
     calls = []
     monkeypatch.setattr(db_config, "init_database", lambda: None)
     monkeypatch.setattr(database, "get_db_connection", lambda: Connection(calls))
-    monkeypatch.setattr(database, "has_team_access", lambda user, team, role: (user, team) == ("member", 7))
+    monkeypatch.setattr(database, "has_team_access", lambda user, team, role: (user, team) in {("member", 7), ("default_member", 1), ("default_member", 7)})
     monkeypatch.setattr(database, "get_accessible_team_ids",
                         lambda user, role: {"member": [7], "default_member": [1, 7], "outsider": [], "super": None}[user])
     monkeypatch.setattr(database, "get_default_team_id", lambda: 1)
@@ -100,6 +101,21 @@ def test_summary_and_live_intents_without_a_team_are_scoped(sql, monkeypatch):
     assert seen["intents"] == {"team_ids": [7], "include_unassigned": False}
     run(admin_routes.get_analytics_summary(period="today", team_agent_id=None, current_user="default_member"))
     assert seen["summary"] == {"team_ids": [1, 7], "include_unassigned": True}
+
+
+@pytest.mark.parametrize("team, unassigned", [(1, True), (7, False)])
+def test_choosing_a_team_covers_conversations_without_a_team_only_for_the_default_team(sql, monkeypatch, team, unassigned):
+    seen = {}
+    monkeypatch.setattr(database, "get_analytics_summary", lambda period, **kwargs: seen.update(kwargs) or {})
+    run(admin_routes.get_analytics_summary(period="today", team_agent_id=team, current_user="default_member"))
+    assert seen == {"team_ids": [team], "include_unassigned": unassigned}
+    run(admin_routes.get_conversations(team_agent_id=team, current_user="default_member"))
+    assert sql and all(SCOPED in query and scope_of(params) == ([team], unassigned) for query, params in sql)
+    sql.clear()
+    with contextlib.suppress(Exception):  # the fake cursor cannot answer the later queries
+        run(admin_routes.get_conversation_detail(conversation_id=5, team_agent_id=team, current_user="default_member"))
+    assert sql[0] == ("SELECT * FROM conversations WHERE id = %s AND (team_agent_id = ANY(%s) OR (%s AND team_agent_id IS NULL))",
+                      (5, [team], unassigned))
 
 
 @pytest.mark.parametrize("call", [

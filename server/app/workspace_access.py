@@ -13,7 +13,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.auth import get_current_user, get_password_hash
-from app.convoflow import Run, Workflow, WorkspaceWorkflow
+from app.convoflow import Run, Workflow, WorkspaceWorkflow, workspace_sources
 from app.convoflow_schedule_types import Delivery, Job, Schedule
 from app.convohub_registry import (
     HubChannel, HubGrant, Workspace, WorkspaceAccess, WorkspaceAccount, WorkspaceChannel, WorkspaceInvite, WorkspaceWebSource,
@@ -410,6 +410,7 @@ def migrate_legacy_line(workspace_id: int, body: LegacyChannel, user: str = Depe
             db.add(RetainedLineTeam(channel_id=channel.id, team_id=team.id))
         for flow in flows:
             db.add(WorkspaceWorkflow(workflow_id=flow.id, workspace_id=workspace_id, channel_id=channel.id))
+            flow.definition = workspace_sources(flow.definition)
             flow.revision += 1
         for schedule in schedules:
             schedule.paused_by_edit = schedule.paused_by_edit or schedule.enabled

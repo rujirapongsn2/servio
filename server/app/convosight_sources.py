@@ -10,6 +10,7 @@ from app.auth import get_current_user
 from app.convohub_registry import HubChannel, WorkspaceChannel, WorkspaceWebSource, principal, workspace_only_request
 from app.db_config import get_db
 from app.orm_models import ApiKey, TeamAgent, TeamUserMembership
+from app.source_selection import key_owner
 from app.workspace_access import require_owner
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/convosight/web-sources", tags=["convosight"])
@@ -18,11 +19,6 @@ router = APIRouter(prefix="/workspaces/{workspace_id}/convosight/web-sources", t
 class WebSourceDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     api_key_id: Annotated[int, Field(strict=True, gt=0)]
-
-
-def key_owner(owner_id):
-    return and_(TeamUserMembership.admin_id == owner_id, TeamUserMembership.team_agent_id == ApiKey.team_agent_id,
-                TeamUserMembership.role == "owner")
 
 
 def eligible_keys(actor_id):

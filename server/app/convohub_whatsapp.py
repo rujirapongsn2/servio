@@ -26,6 +26,7 @@ from app.convohub_line_attachments import clean_file_name
 from app.convohub_registry_line import limited_body
 from app.db_config import get_db
 from app.omnichannel import MessageType, merge_status
+from app.orm_models import Admin
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/whatsapp", tags=["convohub"])
 public_router = APIRouter(prefix="/convohub/whatsapp", tags=["convohub"])
@@ -79,6 +80,12 @@ class WhatsAppThread(RegistryBase):
     channel_id: Mapped[int] = mapped_column(ForeignKey(WhatsAppNumber.channel_id, ondelete="CASCADE"), index=True)
     wa_id: Mapped[str] = mapped_column(String(20))
     display_name: Mapped[str | None] = mapped_column(String(255))
+    # The staff member who took the conversation over; only they may send to it (PRD P2.4).
+    operator_id: Mapped[int | None] = mapped_column(ForeignKey(Admin.id, ondelete="SET NULL"))
+    # "MANUAL" once staff took over or released the room; NULL or "AI" lets a connected Team Agent answer (P2.4.2).
+    mode: Mapped[str | None] = mapped_column(String(6))
+    # Renewed on takeover and on return to AI, so an AI answer started before a handover is discarded.
+    generation: Mapped[str | None] = mapped_column(String(36))
 
 
 class WhatsAppMessage(RegistryBase):
@@ -383,13 +390,17 @@ async def webhook(account_id: int, request: Request, background: BackgroundTasks
     from app.convohub_whatsapp_media import save_all
 
     raw = await limited_body(request, WEBHOOK_LIMIT)
-    counts, media = await asyncio.to_thread(persist_webhook, account_id, raw, request.headers.get("X-Hub-Signature-256", ""))
+    counts, media, replies = await asyncio.to_thread(
+        persist_webhook, account_id, raw, request.headers.get("X-Hub-Signature-256", ""))
     if media:
         background.add_task(save_all, media)
+    if replies:
+        from app.convohub_whatsapp_agent import reply_all
+        background.add_task(reply_all, replies)
     return counts
 
 
-def persist_webhook(account_id: int, raw: bytes, header: str) -> tuple[dict, list[tuple[int, int, int]]]:
+def persist_webhook(account_id: int, raw: bytes, header: str) -> tuple[dict, list[tuple[int, int, int]], list]:
     """The signature is checked before the account row lock, so unsigned floods cannot hold up Meta's deliveries.
 
     The lock then serializes overlapping deliveries and Meta's retries for one account.
@@ -408,9 +419,12 @@ def persist_webhook(account_id: int, raw: bytes, header: str) -> tuple[dict, lis
                 or not isinstance(payload.get("entry"), list):
             raise HTTPException(400, "Invalid WhatsApp payload")
         media: list[tuple[int, int, int]] = []
-        counts = ingest(db, account, payload["entry"], media)
+        texts: list[tuple[int, int, int]] = []
+        counts = ingest(db, account, payload["entry"], media, texts)
         account.last_webhook_at = now()
-    return counts, media
+        from app.convohub_whatsapp_agent import plan_replies
+        replies = plan_replies(db, texts)
+    return counts, media, replies
 
 
 def verified_version(db, account_id: int, raw: bytes, header: str) -> int:
@@ -420,7 +434,7 @@ def verified_version(db, account_id: int, raw: bytes, header: str) -> int:
     return account.credential_version
 
 
-def ingest(db, account: WhatsAppAccount, entries: list, media: list) -> dict:
+def ingest(db, account: WhatsAppAccount, entries: list, media: list, texts: list) -> dict:
     counts = dict.fromkeys(("messages", "duplicate_messages", "statuses", "duplicate_statuses",
                             "unknown_account", "unknown_number", "invalid", "ignored"), 0)
     numbers = {number.phone_number_id: number.channel_id for number in db.scalars(select(WhatsAppNumber).where(
@@ -446,7 +460,7 @@ def ingest(db, account: WhatsAppAccount, entries: list, media: list) -> dict:
             names = {contact.get("wa_id"): (contact.get("profile") or {}).get("name")
                      for contact in value.get("contacts") or [] if isinstance(contact, dict)}
             for item in value.get("messages") or []:
-                counts[ingest_message(db, channel_id, item, names, received, media)] += 1
+                counts[ingest_message(db, channel_id, item, names, received, media, texts)] += 1
             for item in value.get("statuses") or []:
                 counts[ingest_status(db, channel_id, item, received)] += 1
     return counts
@@ -458,7 +472,7 @@ def event_time(value: object) -> datetime | None:
     return datetime.fromtimestamp(int(value), timezone.utc).replace(tzinfo=None)
 
 
-def ingest_message(db, channel_id: int, item: object, names: dict, received: datetime, jobs: list) -> str:
+def ingest_message(db, channel_id: int, item: object, names: dict, received: datetime, jobs: list, texts: list) -> str:
     if not isinstance(item, dict):
         return "invalid"
     wamid, sender, kind, at = item.get("id"), item.get("from"), item.get("type"), event_time(item.get("timestamp"))
@@ -488,6 +502,8 @@ def ingest_message(db, channel_id: int, item: object, names: dict, received: dat
                               status="received", media=media, details=details, occurred_at=at, received_at=received)
     db.add(message)
     db.flush()
+    if message_type == "text":
+        texts.append((channel_id, thread.id, message.id))
     if kind in MEDIA_TYPES:
         # Sticker size limits are not in the verified Meta record, so stickers stay a reference only.
         savable = kind in MEDIA_LIMITS and bool(media.get("id"))

@@ -25,6 +25,9 @@ QUEUE_UPGRADES = [
     "ALTER TABLE convoflow_step_runs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
     "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS missed_policy VARCHAR(16) NOT NULL DEFAULT 'skip'",
+    # P2.5.3: the Source accounts a run or a frozen slot read, and the ones it could not.
+    "ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS sources JSON",
+    "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS sources JSON",
 ] + [
     "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS " + column for column in (
         "claim_token VARCHAR(32)", "heartbeat_at TIMESTAMP", "retry_at TIMESTAMP",

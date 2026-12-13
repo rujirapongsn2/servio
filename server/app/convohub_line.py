@@ -157,8 +157,13 @@ def store_event(db, account: Account, event: object):
 
 
 def persist_webhook(team_id: int, raw: bytes, signature: str):
+    """The signature is checked before the channel row lock, so unsigned floods cannot hold it."""
+    with get_db() as db:
+        if not signed(raw, signature, get_account(db, team_id).secret):
+            raise HTTPException(401, "Invalid LINE signature")
     with get_db() as db:
         account = get_account(db, team_id, lock=True)
+        # The secret may have been rotated since the unlocked check.
         if not signed(raw, signature, account.secret):
             raise HTTPException(401, "Invalid LINE signature")
         try:

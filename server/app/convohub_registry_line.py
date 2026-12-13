@@ -486,10 +486,15 @@ def ingest_event(db, channel_id: int, event: object, binding: ActiveLineAgent | 
 
 
 def persist_webhook(channel_id: int, raw: bytes, signature: str):
+    """The signature is checked before the channel row lock, so unsigned floods cannot hold it."""
+    with get_db() as db:
+        if not signed(raw, signature, credentials(enabled_account(db, channel_id))[0]):
+            raise HTTPException(401, "Invalid LINE signature")
     with get_db() as db:
         db.scalar(select(HubChannel.id).where(HubChannel.id == channel_id, HubChannel.kind == "line").with_for_update())
         account = enabled_account(db, channel_id)
         secret, _ = credentials(account)
+        # The secret may have been rotated since the unlocked check.
         if not signed(raw, signature, secret):
             raise HTTPException(401, "Invalid LINE signature")
         try:
