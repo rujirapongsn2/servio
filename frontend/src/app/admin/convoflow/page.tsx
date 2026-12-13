@@ -352,7 +352,22 @@ const nodeGroups: StepKind[][] = [
 
 type RunOutput = ReturnType<typeof parseRun>;
 
-function SummaryOutput({ result, messages, tr }: {
+function Coverage({ coverage, tr }: { coverage: RunOutput["logic"][number]["coverage"]; tr: Translate }) {
+  if (!coverage) return null;
+  const reasons: Record<string, string> = {
+    budget: tr("เกินเวลา/จำนวนครั้ง", "AI limit reached"),
+    context: tr("ข้อความไม่ครบหรือยาวเกิน", "Missing or truncated text"),
+    model_error: tr("AI ขัดข้อง", "AI error"),
+  };
+  return <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
+    {tr(`วิเคราะห์ไม่ครบ ${coverage.incomplete}/${coverage.total} ข้อความ`,
+      `Incomplete analysis for ${coverage.incomplete}/${coverage.total} messages`)}
+    {" · "}{coverage.reasons.map(({ reason, count }) => `${reasons[reason] ?? reason} ${count}`).join(" · ")}
+  </p>;
+}
+
+function SummaryOutput({ result, messages, tr, hasCoverage }: {
+  hasCoverage: boolean;
   result: NonNullable<RunOutput["logic"][number]["summary"]>;
   messages: RunOutput["messages"];
   tr: Translate;
@@ -381,7 +396,7 @@ function SummaryOutput({ result, messages, tr }: {
         </div>
       </li>)}
     </ul>
-    {result.limited && <p className="text-xs text-fg-2">
+    {result.limited && !hasCoverage && <p className="text-xs text-fg-2">
       {tr("สรุปจากข้อความบางส่วนตามขนาดที่โมเดลรองรับ", "The summary uses a limited excerpt of the input.")}
     </p>}
   </>;
@@ -452,13 +467,14 @@ function StepResultView({ step, result, skippedBy, tr }: { step: Step; result: S
       `Skipped: the latest result of ${stepTitle(skippedBy, tr)} sent no conversations down this branch.`)}</p>
       : output.kind === "chain" ? <p>{tr(`พบ ${messages(output.matched)} จาก ${rooms(output.rooms)}`, `Found ${messages(output.matched)} in ${rooms(output.rooms)}`)}</p> : <>
       {output.logic.inputCount !== null && <p>{tr("รับเข้า", "Input")} {rooms(output.logic.inputCount)}</p>}
+      <Coverage coverage={output.logic.coverage} tr={tr} />
       {output.logic.branches.length > 0 && <ul className="grid gap-1">
         {output.logic.branches.map(branch => <li key={branch.key} className={`flex justify-between gap-2 text-xs ${branch.selected ? "" : "text-fg-2"}`}>
           <span className="min-w-0 truncate">{branch.label ?? nodeBranchName(step, branch.key, tr)}</span>
           <span className="shrink-0">{rooms(branch.rooms)} · {messages(branch.ids.length)}</span>
         </li>)}
       </ul>}
-      {output.logic.summary && <SummaryOutput result={output.logic.summary} messages={result.messages} tr={tr} />}
+      {output.logic.summary && <SummaryOutput hasCoverage={!!output.logic.coverage} result={output.logic.summary} messages={result.messages} tr={tr} />}
       {output.logic.action && (output.logic.action.fields
         ? <pre className="whitespace-pre-wrap break-words rounded-md bg-muted p-2 text-sm">{output.logic.action.fields.report}</pre>
         : <p role="status" className="text-sm text-fg-2">{tr("ข้อความต้นทางเปิดไม่ได้แล้ว", "Source messages are no longer available.")}</p>)}
@@ -1426,10 +1442,11 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
       {oldRun && <p className="text-sm text-fg-2">{tr("ผลนี้มาจาก Workflow ฉบับที่ระบุด้านล่าง", "This result belongs to the revision shown below.")}</p>}
       <p className="text-sm text-fg-2">{lastRun.channel} · {tr(`พบ ${lastRun.count} ข้อความ`, `${lastRun.count} matching messages`)} · {date(lastRun.at)}</p>
       <p className="text-xs text-fg-2">{date(lastRun.startAt)} – {date(lastRun.at)} · {tr("ฉบับ", "Revision")} {lastRun.revision}</p>
-      {lastRun.messages.length < lastRun.count && <p className="text-xs text-fg-2">{tr(`แสดง ${lastRun.messages.length} ข้อความที่ยังเปิดดูได้`, `Showing ${lastRun.messages.length} available messages`)}</p>}
+      {lastRun.messages.length < lastRun.count && <p className="text-xs text-fg-2">{tr(`แสดงตัวอย่าง ${lastRun.messages.length} จาก ${lastRun.count} ข้อความ`, `Previewing ${lastRun.messages.length} of ${lastRun.count} messages`)}</p>}
       {lastRun.logic.length > 0 && <div className="grid gap-2">
         {lastRun.logic.map(node => <div key={node.id} className="grid gap-1 rounded-lg border border-border p-2">
           <h3 className="text-sm font-semibold">{stepTitle(node, tr)} {node.skipped && <span className="text-fg-2">{tr("· ข้าม", "· Skipped")}</span>}</h3>
+          <Coverage coverage={node.coverage} tr={tr} />
           {node.action && saved && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
             allowed={!dirty && !!destination && saved.revision === lastRun.revision}
             send={async () => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, { method: "POST" }))} />}
@@ -1441,7 +1458,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           {!!node.artifacts?.failed.length && <p role="status" className="text-sm text-red-600">
             {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.map(format => format.toUpperCase()).join(", ")}
           </p>}
-          {node.summary && <SummaryOutput result={node.summary} messages={lastRun.messages} tr={tr} />}
+          {node.summary && <SummaryOutput hasCoverage={!!node.coverage} result={node.summary} messages={lastRun.messages} tr={tr} />}
           {!node.skipped && node.branches.length > 0 && <div className="flex flex-wrap gap-2">
             {node.branches.map(outcome => <Button key={outcome.key} size="sm" disabled={!outcome.selected}
               variant={branchFilter?.node === node.id && branchFilter.branch === outcome.key ? "primary" : "outline"}
@@ -1452,7 +1469,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
           </div>}
         </div>)}
         {branchFilter && <Button variant="outline" size="sm" className="w-fit" onClick={() => setBranchFilter(null)}>{tr("แสดงทุกข้อความ", "Show all messages")}</Button>}
-        {branchFilter && shownMessages?.length === 0 && <p role="status" className="text-sm text-fg-2">{tr("กิ่งนี้ไม่มีข้อความที่เปิดดูได้", "No available messages in this branch.")}</p>}
+        {branchFilter && shownMessages?.length === 0 && <p role="status" className="text-sm text-fg-2">{tr("ไม่มีข้อความจากกิ่งนี้ในตัวอย่าง", "No messages from this branch in the preview.")}</p>}
       </div>}
       <ul className="divide-y divide-border">
         {shownMessages?.map(item => <li key={item.id} className="grid gap-1 py-2 text-sm">

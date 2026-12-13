@@ -48,6 +48,7 @@ const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 te
 
 function reasonLabel(reason: string | null, tr: Translate) {
   switch (reason) {
+    case "model_budget": return tr("ถึงขีดจำกัดเวลา หรือจำนวนครั้งที่เรียก AI", "AI time or call limit reached");
     case "summary_unavailable": return tr("บริการสรุปไม่พร้อม", "Summary service unavailable");
     case "summary_invalid_response": return tr("ตรวจสอบผลสรุปไม่ได้", "Invalid summary response");
     case "summary_limited": return tr("ข้อมูลเกินขนาดที่สรุปได้", "Summary input truncated");
@@ -61,8 +62,11 @@ function parseSchedule(value: unknown) {
   if (!isRow(value)) throw new Error("Invalid schedule");
   const config = value.config;
   const checkedAt = typeof value.checked_at === "string" ? value.checked_at : null;
+  const batches = isRow(value.last) && isRow(value.last.batches) ? value.last.batches : null;
+  const progress = batches && id(batches.total) && typeof batches.done === "number"
+    ? { done: batches.done, total: batches.total } : null;
   const last = isRow(value.last) && typeof value.last.status === "string" && typeof value.last.at === "string"
-    ? { status: value.last.status, at: value.last.at,
+    ? { status: value.last.status, at: value.last.at, progress,
       reason: typeof value.last.reason === "string" ? value.last.reason : null, runId: id(value.last.run_id) ? value.last.run_id : null } : null;
   if (config === null) return { schedule: initial, paused: false, next: null, last, checkedAt };
   if (!isRow(config) || typeof config.enabled !== "boolean" || typeof config.deliver !== "boolean"
@@ -213,6 +217,9 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     {result?.last && <p className="mt-2 text-sm text-fg-2">
       {tr("รอบล่าสุด", "Last run")} {scheduleDate(result.last.at)} ·{" "}
       <span className={runTone(result.last.status)}>{runLabel(result.last.status, tr)}{reason && ` · ${reason}`}</span>
+    </p>}
+    {result?.last?.progress && <p role="status" className="text-xs text-fg-2">
+      {tr("เตรียมข้อมูลแล้ว", "Input batches saved")} {result.last.progress.done}/{result.last.progress.total}
     </p>}
     {stale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตสถานะไม่ได้", "Status refresh failed")}</p>}
     {result?.checkedAt && <p className="text-xs text-fg-2">{tr("ตรวจล่าสุด", "Last checked")} {scheduleDate(result.checkedAt)}</p>}

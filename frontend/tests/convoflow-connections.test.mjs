@@ -106,3 +106,16 @@ test("run processing status is distinct from delivery and missing status is neve
     assert.notEqual(model.runTone(status), model.runTone("succeeded"));
   }
 });
+
+test("AI coverage accounts for every incomplete message independently of preview size", () => {
+  const coverage = { total: 10000, incomplete: 9994, reasons: { context: 994, budget: 9000 } };
+  const run = { id: 1, revision: 1, matched_count: 10000, at: "", start_at: "", channel: "LINE", messages: [],
+    logic: [{ node_id: "ask", kind: "semantic", skipped: false, branches: [], coverage }] };
+  const result = model.parseRun(run).logic[0].coverage;
+  assert.equal(result.incomplete, 9994);
+  assert.equal(result.reasons[1].count, 9000);
+  coverage.incomplete = 9995;
+  assert.throws(() => model.parseRun(run), /breakdown/);
+  delete run.logic[0].coverage;
+  assert.equal(model.parseRun(run).logic[0].coverage, null);
+});

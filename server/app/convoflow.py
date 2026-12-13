@@ -6,13 +6,14 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints
-from sqlalchemy import ForeignKey, Index, JSON, String, and_, delete, func, or_, select, text
+from sqlalchemy import ForeignKey, Index, JSON, String, and_, delete, func, literal, or_, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth import get_current_user
@@ -21,8 +22,8 @@ from app.convoflow_action import (
     WorkspaceDestination, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
 )
-from app.convoflow_schedule_types import Delivery, Job, Schedule, ScheduleInput, next_occurrence
-from app.convoflow_summary import SourceExcerpt, summarize
+from app.convoflow_schedule_types import Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence
+from app.convoflow_summary import MAX_EXCERPT_CHARS, MAX_INPUT_CHARS, SourceExcerpt, summarize
 from app.convohub_registry import (
     HubChannel, HubGrant, HubLineAccount, Workspace, WorkspaceAccess, WorkspaceChannel,
     channel_role, principal, workspace_only_request,
@@ -42,8 +43,12 @@ def private_response(response: Response) -> None:
 
 
 router = APIRouter(prefix="/convoflow", tags=["convoflow"], dependencies=[Depends(private_response)])
-RESULT_LIMIT = 50
+RESULT_LIMIT = 50  # Preview only
+BATCH_SIZE = 500
+BATCH_SLICE_SECONDS = 90
 DECISION_CALL_LIMIT = 12
+SUMMARY_CALL_LIMIT = 6
+MODEL_TIME_LIMIT = 60
 MAX_WORKFLOW_NODES = 30
 SINGLE_INSTANCE_KINDS = ("manual", "source", "window", "keyword", "action", "artifacts")
 NodeId = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
@@ -73,6 +78,8 @@ def completed_node(entry: dict) -> tuple[str, list[str]]:
         return status, branches
     if "action" in entry:
         return "preview", branches
+    if entry.get("coverage", {}).get("incomplete") and "error" not in branches:
+        return "partial", branches
     return ("partial" if len(branches) > 1 else "failed") if "error" in branches else "succeeded", branches
 
 
@@ -137,7 +144,7 @@ class Choice(Step):
 
 class MessageCountRule(StrictModel):
     kind: Literal["count"]
-    minimum: Annotated[int, Field(ge=1, le=50)] = 1
+    minimum: Annotated[int, Field(ge=1, le=2_147_483_647)] = 1
 
 
 class KeywordRule(StrictModel):
@@ -162,7 +169,7 @@ class ConditionGroup(StrictModel):
 
 class Condition(Step):
     kind: Literal["condition"]
-    minimum: Annotated[int, Field(ge=1, le=50)] = 1
+    minimum: Annotated[int, Field(ge=1, le=2_147_483_647)] = 1
     conditions: ConditionGroup | None = None
 
 
@@ -634,16 +641,92 @@ def match_query(source: Source, start: datetime, end: datetime, keyword: Keyword
     return query
 
 
+def pages(ids: list[int]):
+    for offset in range(0, len(ids), BATCH_SIZE):
+        yield ids[offset:offset + BATCH_SIZE]
+
+
+def visible_ids(db: Session, channel_id: int, thread_id: int | None, ids: list[int]) -> set[int]:
+    query = visible_messages(channel_id, thread_id)
+    return {key for page in pages(ids) for key in db.scalars(query.where(HubLineMessage.id.in_(page)))}
+
+
 def read_matches(db: Session, source: Source, start: datetime, end: datetime, keyword: Keywords | None):
-    query = match_query(source, start, end, keyword)
-    records = db.execute(query.add_columns(func.count().over()).order_by(
-        HubLineMessage.at.desc(), HubLineMessage.id.desc(),
-    ).limit(RESULT_LIMIT)).all()
-    return (records[0][1] if records else 0), [record[0] for record in records]
+    # One ordered statement gives one snapshot even when new, backdated events arrive.
+    query = match_query(source, start, end, keyword).order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())
+    ids = list(db.scalars(query.execution_options(yield_per=BATCH_SIZE)))
+    return ids
 
 
-def decision_context(messages: list[HubLineMessage]) -> str:
+def keyword_terms(nodes):
+    return sorted({rule.term.casefold() for node in nodes if isinstance(node, Condition) and node.conditions
+                   for rule in node.conditions.rules if isinstance(rule, KeywordRule)})
+
+
+def project_page(db: Session, source: Source, ids: list[int], terms: list[str]) -> list:
+    """Only keep room membership and which predicates matched, in frozen source order."""
+    query = visible_messages(source.channel_id, source.thread_id).where(HubLineMessage.id.in_(ids))
+    query = query.add_columns(HubLineMessage.thread_id, HubLineMessage.text if terms else literal(""))
+    records = {}
+    for key, room_id, body in db.execute(query):
+        folded = body.casefold()
+        records[key] = [room_id, [index for index, term in enumerate(terms) if term in folded]]
+    if len(records) != len(ids):
+        raise HTTPException(409, "Source messages changed during processing.")
+    return [records[key] for key in ids]
+
+
+@dataclass(frozen=True)
+class BatchClaim:
+    job_id: int
+    started_at: datetime
+
+    def lock(self, db, workflow_id):
+        job = db.get(Job, self.job_id, with_for_update=True)
+        if (not job or job.workflow_id != workflow_id or job.status != "running"
+                or job.started_at != self.started_at or job.run_id is not None):
+            raise HTTPException(409, "Scheduled batch no longer belongs to this worker.")
+        return job
+
+
+def frozen_pages(db, claim, workflow_id, source, start, end, keyword):
+    claim.lock(db, workflow_id)
+    saved = db.execute(select(JobPage.position, JobPage.message_ids).where(
+        JobPage.job_id == claim.job_id).order_by(JobPage.position)).all()
+    if saved:
+        return [key for page in saved for key in page.message_ids], len(saved)
+    ids = read_matches(db, source, start, end, keyword)
+    chunks = list(pages(ids)) or [[]]
+    db.add_all(JobPage(job_id=claim.job_id, position=i, message_ids=chunk) for i, chunk in enumerate(chunks))
+    return ids, len(chunks)
+
+
+class BatchPaused(Exception):
+    """The next worker can continue at the first uncommitted page."""
+
+
+def process_pages(claim, workflow_id, source, terms, page_count):
+    deadline = monotonic() + BATCH_SLICE_SECONDS
+    projections = []
+    advanced = False
+    for position in range(page_count):
+        with get_db() as db:
+            claim.lock(db, workflow_id)
+            page = db.get(JobPage, (claim.job_id, position))
+            if page.results is None:
+                if advanced and monotonic() >= deadline:
+                    break
+                page.results = project_page(db, source, page.message_ids, terms)
+                advanced = True
+            projections.extend(page.results)
+    else:
+        return projections
+    raise BatchPaused
+
+
+def decision_context(messages) -> tuple[str, int]:
     context = []
+    complete = 0
     remaining = DECISION_MAX_CONTEXT_BYTES
     customer_text = False
     for message in messages:
@@ -654,15 +737,16 @@ def decision_context(messages: list[HubLineMessage]) -> str:
         line = (prefix + body).encode("utf-8")[:remaining - 1].decode("utf-8", errors="ignore")
         if len(line) <= len(prefix):
             break
+        complete += int(line == prefix + body)
         context.append(line)
         customer_text |= message.role == "user"
         remaining -= len(line.encode("utf-8")) + 1
         if remaining <= 1 or len(context) == 6:
             break
-    return "\n".join(reversed(context)) if customer_text else ""
+    return ("\n".join(reversed(context)), complete) if customer_text else ("", 0)
 
 
-def condition_matches(node: Condition, selected_ids: set[int], texts: dict[int, str], outcomes: dict[str, str]) -> bool:
+def condition_matches(node: Condition, selected_ids: set[int], hits: dict[int, set[str]], outcomes: dict[str, str]) -> bool:
     if node.conditions is None:
         return len(selected_ids) >= node.minimum
 
@@ -671,7 +755,7 @@ def condition_matches(node: Condition, selected_ids: set[int], texts: dict[int, 
             return len(selected_ids) >= rule.minimum
         if isinstance(rule, KeywordRule):
             term = rule.term.casefold()
-            found = any(term in texts.get(key, "") for key in selected_ids)
+            found = any(term in hits.get(key, ()) for key in selected_ids)
             return found if rule.match == "contains" else not found
         return outcomes.get(rule.node_id) == rule.branch
 
@@ -687,11 +771,12 @@ def action_preview(report: dict, workflow_name: str) -> dict:
 
 
 async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], workflow_name, progress: NodeProgress,
-                        outcomes: dict[str, str] | None = None):
+                        outcomes: dict[str, str] | None = None, *, hits):
     trace = []
-    texts = {item["id"]: item["text"].casefold() for item in excerpts}
-    deadline = asyncio.get_running_loop().time() + 18
-    decisions = 0
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + 18
+    model_deadline = clock() + MODEL_TIME_LIMIT
+    decisions = summaries = 0
 
     async def classify(context, node: Choice | Semantic):
         nonlocal decisions
@@ -711,15 +796,42 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
             return "error"
 
     async def visit(node, selected, outcomes, *, skipped=False):
+        nonlocal summaries
         if not skipped:
             progress(node.id, "running", [])
         if isinstance(node, Summary):
             entry = {"node_id": node.id, "kind": node.kind, "input_count": len(selected), "skipped": skipped, "branches": []}
             if not skipped:
                 selected_ids = {key for room in selected for key in rooms[room][0]}
-                entry["summary"] = await summarize(
-                    [item for item in excerpts if item["id"] in selected_ids], language=node.language, focus=node.focus,
-                )
+                inputs = [item for item in excerpts if item["id"] in selected_ids]
+                remaining = model_deadline - clock()
+                exhausted = summaries >= SUMMARY_CALL_LIMIT or remaining <= 0
+                if inputs and not exhausted:
+                    summaries += 1
+                    try:
+                        async with asyncio.timeout(remaining):
+                            entry["summary"] = await summarize(inputs, language=node.language, focus=node.focus)
+                    except TimeoutError:
+                        exhausted = True
+                if not inputs or exhausted:
+                    entry["summary"] = {"status": "unavailable" if inputs else "no_evidence", "input_ids": [],
+                                        "limited": False, "points": []}
+                report = entry["summary"]
+                failed = report["status"] in {"unavailable", "invalid_response"}
+                complete = 0
+                chars = MAX_INPUT_CHARS
+                used = set(report["input_ids"])
+                for item in inputs:
+                    if item["id"] in used and not failed:
+                        size = len(item["text"])
+                        complete += int(0 < size <= min(MAX_EXCERPT_CHARS, chars))
+                        chars -= min(size, MAX_EXCERPT_CHARS, chars)
+                if inputs and complete < len(inputs):
+                    if not failed:
+                        report["limited"] = True
+                    reason = "budget" if exhausted else "model_error" if failed else "context"
+                    entry["coverage"] = {"total": len(inputs), "incomplete": len(inputs) - complete,
+                                         "reasons": {reason: len(inputs) - complete}}
             trace.append(entry)
             progress(node.id, *completed_node(entry))
             report = entry.get("summary")
@@ -746,15 +858,24 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
         branches = {branch: [] for branch in branches_for(node)}
         labels = {option.key: option.label for option in node.decision.options} if isinstance(node, Choice) and node.decision else {}
         taken = None
+        incomplete = defaultdict(int)
         if not skipped:
             if isinstance(node, Condition):
                 selected_ids = {key for room in selected for key in rooms[room][0]}
-                taken = "true" if condition_matches(node, selected_ids, texts, outcomes) else "false"
+                taken = "true" if condition_matches(node, selected_ids, hits, outcomes) else "false"
                 branches[taken] = selected
             else:
                 for key in selected:
-                    outcome = await classify(rooms[key][1], node)
-                    branches[outcome if outcome in branches else "error"].append(key)
+                    ids, context, complete = rooms[key]
+                    exhausted = decisions >= DECISION_CALL_LIMIT or clock() >= deadline
+                    outcome = await classify(context, node)
+                    if outcome not in branches:
+                        outcome = "error"
+                    if outcome == "error":
+                        incomplete["budget" if exhausted else "model_error"] += len(ids)
+                    elif complete < len(ids):
+                        incomplete["context"] += len(ids) - complete
+                    branches[outcome].append(key)
         trace.append({
             "node_id": node.id, "kind": node.kind, "input_count": len(selected), "skipped": skipped,
             **({"condition_group": True} if isinstance(node, Condition) and node.conditions and (
@@ -765,6 +886,9 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                           "room_count": len(keys), "message_ids": [key for room in keys for key in rooms[room][0]]}
                          for branch, keys in branches.items()],
         })
+        if incomplete:
+            trace[-1]["coverage"] = {"total": sum(len(rooms[key][0]) for key in selected),
+                                     "incomplete": sum(incomplete.values()), "reasons": dict(incomplete)}
         progress(node.id, *completed_node(trace[-1]))
         for branch, keys in branches.items():
             child = children.get((node.id, branch))
@@ -857,7 +981,18 @@ def run_info(db: Session, user: str, row: Run) -> dict:
     channel = source_channel(db, user, row.channel_id, db.get(WorkspaceWorkflow, row.workflow_id))
     if row.thread_id is not None:
         require_thread(db, row.channel_id, row.thread_id)
-    messages = message_records(db, row.channel_id, row.thread_id, row.message_ids)
+    visible = visible_ids(db, row.channel_id, row.thread_id, row.message_ids)
+    cited = {key for node in row.logic for point in node.get("summary", {}).get("points", [])
+             for key in point["message_ids"]}
+    preview_set = set()
+    for prefer_cited in (True, False):
+        for key in row.message_ids:
+            if len(preview_set) >= RESULT_LIMIT:
+                break
+            if key in visible and (key in cited) == prefer_cited:
+                preview_set.add(key)
+    preview_ids = [key for key in row.message_ids if key in preview_set]
+    messages = message_records(db, row.channel_id, row.thread_id, preview_ids)
     receipt = db.get(Delivery, row.id)
     receipt_status = current_delivery_status(receipt) if receipt else None
     completed = {node["node_id"]: completed_node(node) for node in row.logic}
@@ -865,14 +1000,14 @@ def run_info(db: Session, user: str, row: Run) -> dict:
         "id": row.id, "revision": row.revision, "at": utc_string(row.at), "start_at": utc_string(row.start_at),
         "matched_count": row.matched_count, "channel": channel.name,
         "status": processing_status(row.matched_count, row.logic),
-        "logic": visible_node_results(row, set(messages), receipt_status),
+        "logic": visible_node_results(row, visible, receipt_status),
         "node_progress": [
             {"node_id": node["id"], "status": status, "branches": branches}
             for node in row.definition["nodes"]
             for status, branches in [completed.get(node["id"], ("succeeded", []) if node["kind"] in
                                                   {"manual", "source", "window", "keyword"} else ("skipped", []))]
         ],
-        "messages": message_refs(channel.id, row.message_ids, messages),
+        "messages": message_refs(channel.id, preview_ids, messages),
     }
 
 
@@ -952,29 +1087,45 @@ def require_current_schedule(db: Session, workflow: Workflow, generation: str, a
         raise HTTPException(409, "Scheduled run is no longer authorized.")
 
 
-def needs_excerpts(node) -> bool:
-    return isinstance(node, Summary) or (
-        isinstance(node, Condition) and node.conditions is not None
-        and any(isinstance(rule, KeywordRule) for rule in node.conditions.rules)
-    )
-
-
-def load_rooms(db: Session, source: Source, ids: list[int], with_excerpts: bool):
-    allowed = visible_messages(source.channel_id, source.thread_id).where(HubLineMessage.id.in_(ids))
-    selected = db.scalars(select(HubLineMessage).where(HubLineMessage.id.in_(allowed))
-                          .order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())).all()
+def load_rooms(db: Session, source: Source, ids: list[int], nodes, projections=None):
+    terms = keyword_terms(nodes)
+    if projections is None:
+        projections = [result for page in pages(ids) for result in project_page(db, source, page, terms)]
     by_room = defaultdict(list)
-    excerpts: list[SourceExcerpt] = []
-    for message in selected:
-        by_room[message.thread_id].append(message)
-        if with_excerpts:
-            excerpts.append({"id": message.id, "role": message.role, "text": message.text})
-    rooms = {key: ([message.id for message in messages], decision_context(messages)) for key, messages in by_room.items()}
-    return rooms, excerpts
+    hits = {}
+    for key, (room_id, matched) in zip(ids, projections, strict=True):
+        by_room[room_id].append(key)
+        if matched:
+            hits[key] = {terms[index] for index in matched}
+
+    # Merge all pages before running a condition or calling a model. A page boundary
+    # must never produce a second decision for the same conversation.
+    contexts = defaultdict(list)
+    excerpts = []
+    want_summary = any(isinstance(node, Summary) for node in nodes)
+    want_context = any(isinstance(node, (Choice, Semantic)) for node in nodes)
+    if want_summary or want_context:
+        query = visible_messages(source.channel_id, source.thread_id).add_columns(
+            HubLineMessage.thread_id, HubLineMessage.role, HubLineMessage.text)
+        for page in pages(ids):
+            records = {row.id: row for row in db.execute(query.where(HubLineMessage.id.in_(page)))}
+            if len(records) != len(page):
+                raise HTTPException(409, "Source messages changed during processing.")
+            for key in page:
+                message = records[key]
+                if want_summary:
+                    excerpts.append({"id": key, "role": message.role,
+                                     "text": message.text.strip()[:MAX_EXCERPT_CHARS + 1]})
+                if want_context and len(contexts[message.thread_id]) < 6 and message.text.strip():
+                    contexts[message.thread_id].append(message)
+    rooms = {key: (keys, *(decision_context(contexts[key]) if want_context else ("", 0)))
+             for key, keys in by_room.items()}
+    return rooms, excerpts, hits
 
 
 def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime, progress: NodeProgress = ignore_progress,
-              *, schedule_generation: str | None = None, actor_id: int | None = None):
+              *, schedule_generation: str | None = None, actor_id: int | None = None,
+              claim: BatchClaim | None = None):
     with get_db() as db:
         workflow = owned(db, user, workflow_id, lock=actor_id is not None, write=True)
         scope = db.get(WorkspaceWorkflow, workflow.id)
@@ -998,33 +1149,49 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             # The query applies both filters together. With a keyword node, it owns the query.
             progress(window.id, "succeeded", [])
             progress(keyword.id, "running", [])
-        count, ids = read_matches(db, source, start, now, keyword)
         workflow_key, revision, snapshot, name = workflow.id, workflow.revision, workflow.definition, workflow.name
-        room_inputs = {}
-        excerpts: list[SourceExcerpt] = []
-        if logic_root is not None:
-            if count > RESULT_LIMIT:
-                raise HTTPException(422, "Logic supports up to 50 matched messages. Narrow the room, date range, or keywords.")
-            room_inputs, excerpts = load_rooms(db, source, ids, any(map(needs_excerpts, definition.nodes)))
-        progress(keyword.id if keyword else window.id, "succeeded", [])
+        if claim:
+            ids, page_count = frozen_pages(db, claim, workflow_id, source, start, now, keyword)
+        else:
+            ids = read_matches(db, source, start, now, keyword)
 
-    trace = asyncio.run(execute_logic(logic_root, connections, room_inputs, excerpts, name, progress)) if logic_root is not None else []
+    projections = process_pages(claim, workflow_id, source, keyword_terms(definition.nodes), page_count) if claim else None
+    trace = []
+    if logic_root is not None:
+        with get_db() as db:
+            current = owned(db, user, workflow_id, write=True)
+            if current.revision != revision:
+                raise HTTPException(409, "Workflow changed during processing.")
+            verify_sources(db, user, definition, db.get(WorkspaceWorkflow, workflow_id))
+            if claim:
+                require_current_schedule(db, current, schedule_generation, actor_id)
+                if len(visible_ids(db, source.channel_id, source.thread_id, ids)) != len(ids):
+                    raise HTTPException(409, "Source messages changed during processing.")
+            rooms, excerpts, hits = load_rooms(db, source, ids, definition.nodes, projections)
+    progress(keyword.id if keyword else window.id, "succeeded", [])
+    if logic_root is not None:
+        trace = asyncio.run(execute_logic(logic_root, connections, rooms, excerpts, name, progress, hits=hits))
     files = build_artifacts(trace, definition, name, now, progress)
     with get_db() as db:
         current = owned(db, user, workflow_id, lock=True, write=True)
         scope = db.get(WorkspaceWorkflow, current.id)
-        if scope and current.revision != revision:
+        if current.revision != revision:
             raise HTTPException(409, "Workflow changed while running. Run the latest revision.")
         if schedule_generation is not None:
             require_current_schedule(db, current, schedule_generation, actor_id)
+            if len(visible_ids(db, source.channel_id, source.thread_id, ids)) != len(ids):
+                raise HTTPException(409, "Source messages changed before completing the scheduled run.")
         verify_sources(db, user, definition, scope)
         if scope:
             verify_action(db, user, definition, scope)
         row = Run(workflow_id=workflow_key, revision=revision, definition=snapshot,
                   at=now, start_at=start, channel_id=source.channel_id, thread_id=source.thread_id,
-                  matched_count=count, message_ids=ids, logic=trace)
+                  matched_count=len(ids), message_ids=ids, logic=trace)
         db.add(row)
         db.flush()
+        if claim:
+            claim.lock(db, workflow_id).run_id = row.id
+            db.execute(delete(JobPage).where(JobPage.job_id == claim.job_id))
         db.add_all(ArtifactFile(run_id=row.id, format=fmt, content=content) for fmt, content in files.items())
         return run_info(db, user, row)
 
@@ -1133,10 +1300,8 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             entry = {"node_id": node.id, "kind": node.kind, "input_count": 0, "skipped": True, "branches": branches}
         elif not isinstance(node, LOGIC_TYPES):
             filters = keyword if isinstance(node, Keywords) else None
-            count, ids = read_matches(db, source, start, now, filters)
-            # ids stop at RESULT_LIMIT, so rooms are counted over the whole match.
-            room_count = db.scalar(match_query(source, start, now, filters)
-                                   .with_only_columns(func.count(func.distinct(HubLineMessage.thread_id))))
+            count, room_count = db.execute(match_query(source, start, now, filters).with_only_columns(
+                func.count(HubLineMessage.id), func.count(func.distinct(HubLineMessage.thread_id)))).one()
             entry = {"node_id": node.id, "kind": node.kind, "input_count": count, "room_count": room_count,
                      "skipped": False, "branches": []}
         elif isinstance(node, Action):
@@ -1147,13 +1312,11 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             if isinstance(found, Upstream):
                 ids = next(item["message_ids"] for item in found.entry["branches"] if item["key"] == found.branch)
             else:
-                count, ids = read_matches(db, source, start, now, keyword)
-                if count > RESULT_LIMIT:
-                    raise HTTPException(422, "Logic supports up to 50 matched messages. Narrow the room, date range, or keywords.")
-            rooms, excerpts = load_rooms(db, source, ids, needs_excerpts(node))
+                ids = read_matches(db, source, start, now, keyword)
+            rooms, excerpts, hits = load_rooms(db, source, ids, [node])
 
     if entry is None:
-        trace = asyncio.run(execute_logic(node, {}, rooms, excerpts, name, ignore_progress, path_outcomes(parents, node.id)))
+        trace = asyncio.run(execute_logic(node, {}, rooms, excerpts, name, ignore_progress, path_outcomes(parents, node.id), hits=hits))
         entry = trace[0]
     with get_db() as db:
         current = owned(db, user, workflow_id, lock=True, write=True)
@@ -1166,9 +1329,9 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
         # Only the newest result of a node is ever read, so older ones are replaced.
         db.execute(delete(StepRun).where(StepRun.workflow_id == current.id, StepRun.node_id == node.id))
         db.add(StepRun(workflow_id=current.id, revision=revision, node_id=node.id, at=now, entry=entry))
-        records = message_records(db, source.channel_id, source.thread_id, sorted(entry_message_ids(entry)))
-        public = visible_entry(entry, set(records))
+        public = visible_entry(entry, visible_ids(db, source.channel_id, source.thread_id, sorted(entry_message_ids(entry))))
         cited = sorted({key for point in public.get("summary", {}).get("points", []) for key in point["message_ids"]})
+        records = message_records(db, source.channel_id, source.thread_id, cited)
         status, branches = completed_node(entry)
         return {"node_id": node.id, "at": utc_string(now), "entry": public,
                 "progress": {"node_id": node.id, "status": status, "branches": branches},
@@ -1276,6 +1439,8 @@ def schedule_reason(db: Session, job: Job) -> str | None:
         return None
     logic = db.scalar(select(Run.logic).where(Run.id == job.run_id, Run.workflow_id == job.workflow_id))
     for entry in logic or []:
+        if "budget" in entry.get("coverage", {}).get("reasons", {}):
+            return "model_budget"
         summary = entry.get("summary", {})
         if summary.get("status") in {"unavailable", "invalid_response"}:
             return "summary_" + summary["status"]
@@ -1296,7 +1461,14 @@ def schedule_info(db: Session, schedule: Schedule | None, job: Job | None):
         config = {name: getattr(schedule, name) for name in ScheduleInput.model_fields}
         config["paused_by_edit"] = schedule.paused_by_edit
         config["next_at"] = utc_string(schedule.next_at) if schedule.next_at else None
+    batches = None
+    if job and job.status in {"running", "queued"}:
+        total, done = db.execute(select(func.count(), func.count(JobPage.results))
+                                 .where(JobPage.job_id == job.id)).one()
+        if total:
+            batches = {"total": total, "done": done}
     return {"config": config, "checked_at": utc_string(now_utc()), "last": {
+        "batches": batches,
         "reason": schedule_reason(db, job),
         "status": job.status, "at": utc_string(job.due_at), "run_id": job.run_id,
     } if job else None}
@@ -1364,9 +1536,7 @@ def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_
     preview = next((node["action"] for node in row.logic if "action" in node), None)
     if preview is None or (tool := verify_action(db, user, definition, scope)) is None:
         raise HTTPException(422, "This run has no report to send.")
-    visible = set(db.scalars(visible_messages(row.channel_id, row.thread_id).where(
-        HubLineMessage.id.in_(preview["input_ids"]),
-    )))
+    visible = visible_ids(db, row.channel_id, row.thread_id, preview["input_ids"])
     if not set(preview["input_ids"]) <= visible:
         raise HTTPException(409, "Source messages changed. Run a new preview before sending.")
     return scope is not None, tool.config, preview["arguments"]
@@ -1419,9 +1589,7 @@ def artifact_access(db: Session, user: str, run: Run):
     entry = next((node["artifacts"] for node in run.logic if "artifacts" in node), None)
     if entry is None:
         return None
-    visible = set(db.scalars(visible_messages(run.channel_id, run.thread_id).where(
-        HubLineMessage.id.in_(entry["input_ids"]),
-    )))
+    visible = visible_ids(db, run.channel_id, run.thread_id, entry["input_ids"])
     return artifact_result(run, visible)
 
 

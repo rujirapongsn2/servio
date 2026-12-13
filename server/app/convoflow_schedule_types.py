@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import ForeignKey, String, UniqueConstraint, false
+from sqlalchemy import ForeignKey, JSON, String, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.orm_models import Base
@@ -60,6 +60,17 @@ class Job(Base):
     status: Mapped[str] = mapped_column(String(24), index=True)
     started_at: Mapped[datetime | None]
     run_id: Mapped[int | None] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="SET NULL"))
+
+
+class JobPage(Base):
+    """Frozen membership and committed per-message projections, never chat text."""
+
+    __tablename__ = "convoflow_job_pages"
+
+    job_id: Mapped[int] = mapped_column(ForeignKey("convoflow_jobs.id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(primary_key=True)
+    message_ids: Mapped[list[int]] = mapped_column(JSON)
+    results: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
 
 
 class Delivery(Base):

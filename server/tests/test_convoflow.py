@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 from app import admin_routes, convoflow, convoflow_action, convoflow_worker
 from app.convoflow_action import WorkspaceDestination
 from app.convoflow_artifacts import ArtifactFile, MIME_TYPES
-from app.convoflow_schedule_types import Delivery, Job, Schedule, ScheduleInput, next_occurrence
+from app.convoflow_schedule_types import Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence
 from app.auth import create_access_token
 from server import enforce_admin_scope
 from app.convohub_registry import Workspace, WorkspaceAccess, WorkspaceChannel, HubChannel, HubGrant, HubLineAccount, RegistryBase
@@ -43,7 +43,7 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, Delivery, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
+        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, JobPage, Delivery, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
             model.__table__.create(engine)
         RegistryBase.metadata.create_all(engine)
 
@@ -1275,22 +1275,51 @@ def test_schedule_distinguishes_incomplete_reports_and_delivery(client, monkeypa
     assert len(calls) == (0 if outcome == "limited" else 1)
 
 
-def test_oversized_schedule_does_not_send_a_truncated_report(client, monkeypatch):
-    # P1.2 will replace this guard with complete processing in batches.
-    api, _, get_db = client
-    payload = action_draft(api, get_db, monkeypatch)
+def volume_draft(get_db, count):
+    payload = draft(room=None)
+    graph = payload["definition"]
+    graph["nodes"][-1]["words"] = ["T02"]
+    graph["nodes"].append({
+        "kind": "condition", "id": "check", "x": 0, "y": 0,
+        "conditions": {"operator": "all", "rules": [
+            {"kind": "count", "minimum": max(1, count)},
+            {"kind": "keyword", "term": "oldest"},
+            {"kind": "keyword", "term": "newest"},
+        ]},
+    })
+    graph["edges"].append({"source": "keyword", "target": "check"})
     with get_db() as db:
-        db.add_all(message(i, 11, CLOCK, "CASE 50%") for i in range(100, 150))
-    key = api.post(WORKFLOWS, json=payload).json()["id"]
-    path = f"{WORKFLOWS}/{key}/schedule"
-    config = {"enabled": True, "local_time": "19:01", "revision": 1, "deliver": True}
-    assert api.put(path, json=config).status_code == 200
-    monkeypatch.setattr(convoflow, "send_report", lambda *args: pytest.fail("truncated report"))
-    due = CLOCK + timedelta(minutes=1)
-    convoflow_worker.enqueue_due(due)
-    convoflow_worker.process(convoflow_worker.claim(due))
-    last = api.get(path).json()["last"]
-    assert last["status"] == "failed" and last["run_id"] is None
+        # Tied timestamps, interleaved rooms, evidence on opposite ends of the cursor.
+        for i in range(count):
+            body = "T02" + (" oldest" if i == 0 else "") + (" newest" if i == count - 1 else "")
+            row = message(100 + i, 11 + i % 2, CLOCK - timedelta(minutes=1), body)
+            row.event_id = f"event-{i}"
+            db.add(row)
+    return payload
+
+
+@pytest.mark.parametrize("count", [0, 1, 50, 51, 10_000])
+def test_volume_processing_and_step_preview(client, count):
+    api, _, get_db = client
+    key = api.post(WORKFLOWS, json=volume_draft(get_db, count)).json()["id"]
+    path = f"{WORKFLOWS}/{key}/runs"
+    result = api.post(path, json={"revision": 1})
+    assert result.status_code == 201, result.text[:200]
+    run = result.json()
+    assert run["matched_count"] == count
+    assert run["status"] == ("succeeded" if count else "no_data")
+    assert [item["id"] for item in run["messages"]] == list(reversed(range(100, 100 + count)))[:50]
+    with get_db() as db:
+        saved = db.get(convoflow.Run, run["id"])
+        assert saved.message_ids == list(reversed(range(100, 100 + count)))
+        selected = next(branch for branch in saved.logic[0]["branches"] if branch["selected"])
+        assert selected["key"] == ("true" if count else "false")
+        assert selected["room_count"] == min(count, 2)
+        assert sorted(selected["message_ids"]) == list(range(100, 100 + count))
+    assert api.get(path + "/latest").json() == run
+    step = api.post(step_path(key, "check"), json={"revision": 1})
+    assert step.status_code == 201
+    assert step.json()["entry"]["branches"] == run["logic"][0]["branches"]
 
 
 def test_late_slot_is_visible_in_schedule_history(client):
@@ -1325,3 +1354,182 @@ def test_legacy_condition_evaluates_the_dataset_across_rooms(client):
     run = api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).json()
     selected = next(branch for branch in run["logic"][0]["branches"] if branch["selected"])
     assert selected["key"] == "true" and selected["room_count"] == 2
+
+
+def test_scheduled_batch_resume_freezes_membership_and_commits_once(client, monkeypatch):
+    from app.convohub_registry_line import ingest_event
+
+    class PowerLoss(BaseException):
+        pass
+
+    api, _, get_db = client
+    count = 10_000
+    payload = volume_draft(get_db, count)
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{key}"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1}
+    assert api.put(path + "/schedule", json=config).status_code == 200
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    job_id = convoflow_worker.claim(due)
+    project = convoflow.project_page
+    attempts = []
+
+    def interrupt(db, source, ids, terms):
+        attempts.append(ids[0])
+        result = project(db, source, ids, terms)
+        if len(attempts) == 2:
+            raise PowerLoss()
+        return result
+
+    monkeypatch.setattr(convoflow, "project_page", interrupt)
+    with pytest.raises(PowerLoss):
+        convoflow_worker.process(job_id)
+
+    with get_db() as db:
+        first = db.get(JobPage, (job_id, 0))
+        assert first.results and "T02" not in json.dumps(first.results)
+        assert db.get(JobPage, (job_id, 1)).results is None
+        assert db.get(Job, job_id).run_id is None
+        # A backdated insert and a repeated webhook cannot change this slot.
+        db.add(message(20000, 11, CLOCK, "T02 late"))
+        event = {"mode": "active", "type": "message", "source": {"type": "group", "groupId": "C" + "1" * 32},
+                 "webhookEventId": "event-0", "message": {"id": "repeat", "type": "text", "text": "T02 duplicate"}}
+        ingest_event(db, 1, event, None)
+        db.flush()
+        assert len(db.scalars(select(HubLineMessage.id).where(HubLineMessage.event_id == "event-0")).all()) == 1
+
+    assert api.get(path + "/schedule").json()["last"]["batches"] == {"done": 1, "total": 20}
+    later = due + convoflow_worker.LEASE
+    convoflow_worker.enqueue_due(later)
+    assert convoflow_worker.claim(later) == job_id
+    with get_db() as db, pytest.raises(convoflow.HTTPException):
+        convoflow.BatchClaim(job_id, due).lock(db, key)
+    convoflow_worker.process(job_id)
+    convoflow_worker.process(job_id)
+    first_key = count + 99
+    assert attempts.count(first_key) == 1
+    assert attempts.count(first_key - convoflow.BATCH_SIZE) == 2
+    assert len(attempts) == count // convoflow.BATCH_SIZE + 1
+    assert api.get(path + "/schedule").json()["last"]["status"] == "succeeded"
+    with get_db() as db:
+        run = db.scalars(select(convoflow.Run)).one()
+        assert run.message_ids == list(reversed(range(100, count + 100)))
+        assert sorted(run.logic[0]["branches"][0]["message_ids"]) == list(range(100, count + 100))
+        assert db.get(Job, job_id).run_id == run.id
+        assert db.scalar(select(JobPage.job_id)) is None
+
+
+def test_decision_budget_counts_unprocessed_messages_across_pages(client, monkeypatch):
+    api, _, get_db = client
+    payload = volume_draft(get_db, 51)
+    graph = payload["definition"]
+    graph["nodes"][-1] = {"kind": "semantic", "id": "check", "rule": "Order?", "x": 0, "y": 0}
+    seen = []
+
+    async def decide(context, rule):
+        seen.append(context)
+        return "match"
+
+    monkeypatch.setattr(convoflow, "BATCH_SIZE", 3)
+    monkeypatch.setattr(convoflow, "DECISION_CALL_LIMIT", 1)
+    monkeypatch.setattr(convoflow, "classify_workflow_context", decide)
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    run = api.post(f"{WORKFLOWS}/{key}/runs", json={"revision": 1}).json()
+    assert run["status"] == "partial"
+    assert len(seen) == 1 and seen[0].count("T02") == 6
+    assert run["logic"][0]["coverage"] == {
+        "total": 51, "incomplete": 45, "reasons": {"budget": 25, "context": 20},
+    }
+
+
+def test_large_report_retains_citation_and_never_auto_sends_partial_input(client, monkeypatch):
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    volume_draft(get_db, 501)
+    payload["definition"]["nodes"][1]["thread_id"] = None
+    payload["definition"]["nodes"][3]["words"] = ["T02"]
+    seen = []
+
+    async def summarize(excerpts, **kwargs):
+        seen.extend(row["id"] for row in excerpts)
+        return {"status": "ready", "input_ids": [100], "limited": True,
+                "points": [{"text": "example", "message_ids": [100]}]}
+
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    monkeypatch.setattr(convoflow, "send_report", lambda *args: pytest.fail("partial report sent"))
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{key}"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1, "deliver": True}
+    assert api.put(path + "/schedule", json=config).status_code == 200
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    run = api.get(path + "/runs/latest").json()
+    assert seen == list(reversed(range(100, 601)))
+    assert run["status"] == api.get(path + "/schedule").json()["last"]["status"] == "partial"
+    assert run["logic"][0]["coverage"]["incomplete"] == 500
+    assert len(run["messages"]) == 50 and run["messages"][-1]["id"] == 100
+    with get_db() as db:
+        db.get(HubLineMessage, 100).status = "removed"
+    assert api.get(path + "/runs/latest").json()["logic"][0]["summary"]["status"] == "source_unavailable"
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_batch_slice_preserves_checkpoint_and_rechecks_withdrawals(client, monkeypatch, withdraw):
+    api, _, get_db = client
+    payload = volume_draft(get_db, 51)
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{key}/schedule"
+    assert api.put(path, json={"enabled": True, "local_time": "19:01", "revision": 1}).status_code == 200
+    monkeypatch.setattr(convoflow, "BATCH_SIZE", 50)
+    monkeypatch.setattr(convoflow, "BATCH_SLICE_SECONDS", 0)
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    job = convoflow_worker.claim(due)
+    convoflow_worker.process(job)
+    last = api.get(path).json()["last"]
+    assert last["status"] == "queued" and last["batches"] == {"done": 1, "total": 2}
+    if withdraw:
+        with get_db() as db:
+            db.get(HubLineMessage, 150).status = "removed"
+    assert convoflow_worker.claim(due + timedelta(seconds=1)) == job
+    convoflow_worker.process(job)
+    last = api.get(path).json()["last"]
+    assert last["status"] == ("blocked" if withdraw else "succeeded")
+    assert (last["run_id"] is None) == withdraw
+    with get_db() as db:
+        assert db.scalar(select(JobPage.job_id)) is None
+
+
+def test_worker_loss_after_dispatch_never_resumes_as_input_batch(client, monkeypatch):
+    class PowerLoss(BaseException):
+        pass
+
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    key = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{key}/schedule"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1, "deliver": True}
+    assert api.put(path, json=config).status_code == 200
+    calls = []
+
+    async def send(config, arguments, delivery_key):
+        calls.append(delivery_key)
+        raise PowerLoss()
+
+    monkeypatch.setattr(convoflow, "send_report", send)
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    job_id = convoflow_worker.claim(due)
+    with pytest.raises(PowerLoss):
+        convoflow_worker.process(job_id)
+    later = due + convoflow_worker.LEASE
+    convoflow_worker.enqueue_due(later)
+    assert convoflow_worker.claim(later) is None
+    assert len(calls) == 1
+    with get_db() as db:
+        job = db.get(Job, job_id)
+        assert job.status == "interrupted"
+        assert db.get(Delivery, job.run_id).key == calls[0]
+        assert db.scalar(select(JobPage.job_id)) is None

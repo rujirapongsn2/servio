@@ -10,6 +10,7 @@ export type ChoiceDecision = {
   min_probability: number | null;
   min_margin: number | null;
 };
+export const maxMessageThreshold = 2_147_483_647;
 export type ConditionRule =
   | { kind: "count"; minimum: number }
   | { kind: "keyword"; term: string; match: "contains" | "not_contains" }
@@ -122,7 +123,7 @@ function parseChoiceDecision(value: unknown): ChoiceDecision | null {
 
 function parseConditionRule(value: unknown): ConditionRule {
   if (isRow(value)) {
-    if (value.kind === "count" && id(value.minimum) && value.minimum <= 50) return { kind: "count", minimum: value.minimum };
+    if (value.kind === "count" && id(value.minimum) && value.minimum <= maxMessageThreshold) return { kind: "count", minimum: value.minimum };
     if (value.kind === "keyword" && typeof value.term === "string" && (value.match === "contains" || value.match === "not_contains")) {
       return { kind: "keyword", term: value.term, match: value.match };
     }
@@ -345,6 +346,18 @@ function parseAction(value: unknown) {
   return { status, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
 }
 
+function parseCoverage(value: unknown) {
+  if (value == null) return null;
+  if (!isRow(value) || !id(value.total) || !id(value.incomplete) || value.incomplete > value.total
+    || !isRow(value.reasons)) throw new Error("Invalid message coverage");
+  const reasons = Object.entries(value.reasons).map(([reason, count]) => {
+    if (!id(count)) throw new Error("Invalid coverage count");
+    return { reason, count };
+  });
+  if (reasons.reduce((sum, item) => sum + item.count, 0) !== value.incomplete) throw new Error("Incomplete breakdown");
+  return { total: value.total, incomplete: value.incomplete, reasons };
+}
+
 function parseLogic(value: unknown) {
   if (!isRow(value) || typeof value.node_id !== "string" || typeof value.skipped !== "boolean"
     || (value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
@@ -358,6 +371,7 @@ function parseLogic(value: unknown) {
   });
   const kind: Extract<StepKind, "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
   return { id: value.node_id, kind, skipped: value.skipped, branches, conditionGroup: value.condition_group === true,
+    coverage: parseCoverage(value.coverage),
     inputCount: typeof value.input_count === "number" ? value.input_count : null,
     summary: value.summary == null ? null : parseSummary(value.summary),
     action: value.action == null ? null : parseAction(value.action),

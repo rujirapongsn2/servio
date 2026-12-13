@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import { ChevronRight, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { nodeBranchName, nodeOutputs, type ConditionGroup, type ConditionRule, type Step } from "./model";
+import { maxMessageThreshold, nodeBranchName, nodeOutputs, type ConditionGroup, type ConditionRule, type Step } from "./model";
 
 type Translate = (th: string, en: string) => string;
 const control = "min-w-0 w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm";
@@ -70,8 +70,8 @@ export function ConditionSettings({ minimum, conditions, upstream, title, onChan
           </select>
         </label>
         {rule.kind === "count" && <label className="grid gap-1">{tr("จำนวนข้อความขั้นต่ำ", "Minimum messages")}
-          <input type="number" className={control} min={1} max={50} value={rule.minimum} onChange={event =>
-            update(index, { ...rule, minimum: Math.min(50, Math.max(1, Math.trunc(event.target.valueAsNumber) || 1)) })} />
+          <input type="number" className={control} min={1} max={maxMessageThreshold} value={rule.minimum} onChange={event =>
+            update(index, { ...rule, minimum: Math.min(maxMessageThreshold, Math.max(1, Math.trunc(event.target.valueAsNumber) || 1)) })} />
         </label>}
         {rule.kind === "keyword" && <>
           <label className="grid gap-1">{tr("การค้นหา", "Match")}
