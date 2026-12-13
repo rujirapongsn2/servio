@@ -23,7 +23,7 @@ from app.convohub_registry import router as convohub_registry_router
 from app.convohub_registry_line import public_router as convohub_registry_line_public, router as convohub_registry_line_router
 from app.convohub_whatsapp import public_router as convohub_whatsapp_public, router as convohub_whatsapp_router
 from app.convohub_whatsapp_agent import router as convohub_whatsapp_agent_router
-from app.convohub_whatsapp_inbox import router as convohub_whatsapp_inbox_router
+from app.convohub_whatsapp_inbox import numbers_router as convohub_whatsapp_numbers_router, router as convohub_whatsapp_inbox_router
 from app.convohub_whatsapp_media import router as convohub_whatsapp_media_router
 from app.convohub_whatsapp_send import router as convohub_whatsapp_send_router
 from app.omnichannel_consent import router as omnichannel_consent_router
@@ -112,6 +112,7 @@ router.include_router(convohub_registry_router)
 router.include_router(convohub_registry_line_router)
 router.include_router(convohub_whatsapp_router)
 router.include_router(convohub_whatsapp_inbox_router)
+router.include_router(convohub_whatsapp_numbers_router)
 router.include_router(convohub_whatsapp_agent_router)
 router.include_router(convohub_whatsapp_media_router)
 router.include_router(convohub_whatsapp_send_router)

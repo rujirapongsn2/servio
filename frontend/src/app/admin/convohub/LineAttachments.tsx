@@ -13,13 +13,14 @@ type Attachment = ReturnType<typeof parseAttachment>;
 type AttachmentPage = ReturnType<typeof parseAttachmentList>;
 export type AttachmentTarget = { threadId: number; messageId: number };
 
-export function LineAttachmentCard({ file, path, compact = false }: {
-  file: Attachment; path: string; compact?: boolean;
+export function LineAttachmentCard({ file, path, compact = false, onRetry }: {
+  file: Attachment; path: string; compact?: boolean; onRetry?: () => Promise<unknown>;
 }) {
   const { locale } = useAdminLocale();
   const thai = locale === "th";
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [retryFailed, setRetryFailed] = useState(false);
   const { kind, status, name, size } = file;
 
   async function download() {
@@ -57,8 +58,14 @@ export function LineAttachmentCard({ file, path, compact = false }: {
     {status !== "ready" && <p className="text-xs text-slate-600">{status === "pending"
       ? (thai ? "กำลังจัดเก็บไฟล์" : "Saving attachment")
       : status === "unsupported" ? (thai ? "ไฟล์ภายนอกหรือเกินขนาดที่รองรับ" : "External or oversized attachment")
-        : (thai ? "จัดเก็บไฟล์ไม่สำเร็จ" : "Could not save attachment")}</p>}
+        : (thai ? "จัดเก็บไฟล์ไม่สำเร็จ" : "Could not save attachment")}
+      {status === "failed" && onRetry && <button type="button" disabled={busy} className="ms-2 underline disabled:opacity-60" onClick={() => {
+        setBusy(true);
+        setRetryFailed(false);
+        void onRetry().catch(() => setRetryFailed(true)).finally(() => setBusy(false));
+      }}>{thai ? "ลองจัดเก็บอีกครั้ง" : "Try again"}</button>}</p>}
     {failed && <p role="alert" className="text-xs text-red-700">{thai ? "ดาวน์โหลดไฟล์ไม่ได้" : "Could not download the attachment."}</p>}
+    {retryFailed && <p role="alert" className="text-xs text-red-700">{thai ? "เริ่มจัดเก็บใหม่ไม่ได้" : "Could not retry saving the file."}</p>}
   </div>;
 }
 

@@ -193,3 +193,24 @@ def test_a_request_waiting_for_the_number_lock_sees_who_took_the_room(sender):
         "a reply that waited for the lock must not go out after the room changed hands"
     pool.shutdown()
     assert meta.requests == []
+
+
+def test_each_person_lists_only_the_numbers_they_can_open(sender):
+    api, actor, get_db, account, _ = sender
+    channels = [number["channel_id"] for number in account["numbers"]]
+    listed = api.get("/api/admin/whatsapp/channels").json()
+    assert [(row["channel_id"], row["role"], row["workspace_name"], row["account_name"]) for row in listed] == [
+        (channels[0], "owner", "Shop A", "Sales WhatsApp"), (channels[1], "owner", "Shop A", "Sales WhatsApp")]
+    assert listed[0]["display_phone_number"] == account["numbers"][0]["display_phone_number"]
+    assert {row["account_id"] for row in listed} == {account["id"]}, "the inbox needs the account to list its templates"
+    templates = api.get(f"{ROOT}/accounts/{listed[0]['account_id']}/templates")
+    assert templates.status_code == 200
+    actor[0] = "other"
+    assert api.get("/api/admin/whatsapp/channels").json() == []
+    grant(get_db, account, 2, "operator")
+    assert [(row["channel_id"], row["role"]) for row in api.get("/api/admin/whatsapp/channels").json()] == [
+        (channels[0], "operator")]
+    actor[0] = "owner"
+    assert api.delete(f"{ROOT}/accounts/{account['id']}/numbers/{channels[1]}").status_code == 204
+    assert [row["channel_id"] for row in api.get("/api/admin/whatsapp/channels").json()] == [channels[0]], \
+        "a removed number is not listed"

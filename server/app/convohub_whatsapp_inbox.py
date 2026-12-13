@@ -20,9 +20,9 @@ from sqlalchemy.orm import Mapped, aliased, mapped_column
 
 from app.auth import get_current_user
 from app.convohub_line import public_time
-from app.convohub_registry import HubChannel, RegistryBase, WorkspaceChannel, channel_role, principal
+from app.convohub_registry import HubChannel, RegistryBase, Workspace, WorkspaceChannel, channel_role, principal
 from app.convohub_whatsapp import (
-    SEND_WINDOW, WhatsAppMedia, WhatsAppMessage, WhatsAppNumber, WhatsAppThread, delivery_status, now,
+    SEND_WINDOW, WhatsAppAccount, WhatsAppMedia, WhatsAppMessage, WhatsAppNumber, WhatsAppThread, delivery_status, now,
 )
 from app.convohub_whatsapp_media import media_status
 from app.convohub_whatsapp_send import conversation
@@ -32,6 +32,7 @@ from app.orm_models import Admin
 from app.workspace_teams import TeamDraft, WorkspaceTeam, bindable_teams
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/whatsapp", tags=["convohub"])
+numbers_router = APIRouter(prefix="/whatsapp", tags=["convohub"])
 REPLIERS = frozenset({"owner", "manager", "operator"})
 REPLIED = ("accepted", "delivered", "read")
 PAGE = 50
@@ -117,6 +118,28 @@ def window_closes_at(db, thread_id: int) -> datetime | None:
     last = db.scalar(select(func.max(WhatsAppMessage.occurred_at)).where(
         WhatsAppMessage.thread_id == thread_id, WhatsAppMessage.role == "user"))
     return last + CAPABILITIES["whatsapp"].session_window if last else None
+
+
+@numbers_router.get("/channels")
+def my_numbers(user: str = Depends(get_current_user)):
+    """Every connected WhatsApp number the user has a role on, across Workspaces, for the unified inbox."""
+    with get_db() as db:
+        actor = principal(db, user)
+        rows = db.execute(select(HubChannel, WhatsAppNumber, WhatsAppAccount, Workspace).join(
+            WhatsAppNumber, WhatsAppNumber.channel_id == HubChannel.id,
+        ).join(WhatsAppAccount, WhatsAppAccount.id == WhatsAppNumber.account_id).join(
+            Workspace, Workspace.id == WhatsAppAccount.workspace_id,
+        ).where(HubChannel.deleted_at.is_(None), WhatsAppNumber.phone_number_id.is_not(None),
+                WhatsAppAccount.deleted_at.is_(None)).order_by(Workspace.name, HubChannel.name, HubChannel.id))
+        items = []
+        for channel, number, account, workspace in rows:
+            role = channel_role(db, channel, actor, operator_only=True)
+            if role is not None:
+                items.append({"workspace_id": workspace.id, "workspace_name": workspace.name, "channel_id": channel.id,
+                              "name": channel.name, "display_phone_number": number.display_phone_number,
+                              "account_id": account.id, "account_name": account.name, "enabled": account.enabled,
+                              "role": role})
+        return items
 
 
 @router.get("/channels/{channel_id}/conversations")

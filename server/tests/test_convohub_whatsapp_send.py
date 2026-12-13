@@ -43,6 +43,7 @@ def sender(hub, monkeypatch):
     for module in (send, inbox):
         monkeypatch.setattr(module, "get_db", get_db)
         api.app.include_router(module.router, prefix="/api/admin")
+    api.app.include_router(inbox.numbers_router, prefix="/api/admin")
     meta = FakeMeta()
     for name in ("post_message", "upload_media"):
         original = getattr(send, name)

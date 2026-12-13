@@ -1,23 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Image from "next/image";
-import { Inbox, MessageCircle, Monitor, Paperclip, Radio, RefreshCw, Search } from "lucide-react";
+import { Inbox, MessageCircle, Monitor, Paperclip, Phone, Radio, RefreshCw, Search } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { isRow, parseQueue } from "@/lib/convohub-inbox";
+import { isRow, parseQueue, parseWhatsAppNumbers, type WhatsAppLink, type WhatsAppNumber } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 import { parseRegistryChannels } from "./ChannelRegistry";
 import { LineChatAvatar } from "./LineChatAvatar";
 import { responder, ResponderBadge, ResponderSummary, type Responder } from "./ResponderBadge";
 import { useLiveInbox } from "./live-inbox";
 
-type Source = { key: string; id: number; name: string; line: boolean; path: string; apiKeyId?: number };
+type Kind = "line" | "web" | "whatsapp";
+/** `path` lists the source's rooms; a room lives at `${rooms}/${id}`, which is the same place except for WhatsApp. */
+type Source = { key: string; id: number; name: string; kind: Kind; path: string; rooms: string; apiKeyId?: number; whatsapp?: WhatsAppNumber };
 type Queue = ReturnType<typeof parseQueue>;
-type Row = Queue["items"][number] & { key: string; line: boolean; channel: Source; path: string };
-type Filter = "all" | "line" | "web";
-const filters = ["all", "line", "web"] satisfies Filter[];
+export type Room = { key: string; id: number; kind: Kind; channel: Source; path: string };
+type Row = Queue["items"][number] & Room;
+type Filter = "all" | Kind;
+const filters = ["all", "line", "whatsapp", "web"] satisfies Filter[];
+const kindNames: Record<Kind, string> = { line: "LINE", web: "Web Chat", whatsapp: "WhatsApp" };
+
+function room(channel: Source, id: number): Room {
+  return { key: `${channel.key}:${id}`, id, kind: channel.kind, channel, path: `${channel.rooms}/${id}` };
+}
 
 function queueRows(channel: Source, items: Queue["items"]): Row[] {
-  return items.map(item => ({ ...item, key: `${channel.key}:${item.id}`, line: channel.line, channel,
-    path: `${channel.path}/${item.id}` }));
+  return items.map(item => ({ ...item, ...room(channel, item.id) }));
+}
+
+function whatsappSource(number: WhatsAppNumber): Source {
+  return { key: number.key, id: number.channelId, name: number.name, kind: "whatsapp", path: number.queuePath,
+    rooms: number.threadsPath, whatsapp: number };
 }
 
 function getSources(registry: ReturnType<typeof parseRegistryChannels>): Source[] {
@@ -26,13 +38,13 @@ function getSources(registry: ReturnType<typeof parseRegistryChannels>): Source[
     if (channel.status !== "linked") continue;
     if (channel.type === "line") {
       const key = `line:${channel.id}`;
-      unique.set(key, { key, id: channel.id, name: channel.name, line: true,
-        path: `/convohub/registry/${channel.id}/line/conversations` });
+      const path = `/convohub/registry/${channel.id}/line/conversations`;
+      unique.set(key, { key, id: channel.id, name: channel.name, kind: "line", path, rooms: path });
     } else if (channel.source) {
       const { teamId, id } = channel.source;
       const key = `web:${teamId}:${id}`;
-      unique.set(key, { key, id: channel.id, name: channel.name, line: false, apiKeyId: id,
-        path: `/team-agents/${teamId}/convohub/channels/${id}/conversations` });
+      const path = `/team-agents/${teamId}/convohub/channels/${id}/conversations`;
+      unique.set(key, { key, id: channel.id, name: channel.name, kind: "web", apiKeyId: id, path, rooms: path });
     }
   }
   return [...unique.values()];
@@ -44,8 +56,8 @@ function parseWebSources(value: unknown): Source[] {
     if (!isRow(row) || typeof row.team_id !== "number" || typeof row.id !== "number" || typeof row.name !== "string") {
       throw new Error("Invalid Web Chat source");
     }
-    return { key: `web:${row.team_id}:${row.id}`, id: row.id, name: row.name, line: false, apiKeyId: row.id,
-      path: `/team-agents/${row.team_id}/convohub/channels/${row.id}/conversations` };
+    const path = `/team-agents/${row.team_id}/convohub/channels/${row.id}/conversations`;
+    return { key: `web:${row.team_id}:${row.id}`, id: row.id, name: row.name, kind: "web", apiKeyId: row.id, path, rooms: path };
   });
 }
 
@@ -104,9 +116,12 @@ function useThrottled(value: number, gap: number) {
   return shown;
 }
 
-export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
+export function UnifiedInbox({ thai, locale, openAttachments, renderChat, target }: {
   thai: boolean; locale: string; openAttachments: (channel: { id: number; name: string }) => void;
-  renderChat: (row: Row, revision: number, onBack: () => void, onRead: (id: number) => void) => ReactNode;
+  renderChat: (room: Room, revision: number, onBack: () => void, onRead: (id: number) => void,
+    focus: { anchor?: number; onLatest: () => void }) => ReactNode;
+  /** A room opened from a link; it opens even when it is not in the first page of its queue. */
+  target?: WhatsAppLink;
 }) {
   const t = (th: string, en: string) => thai ? th : en;
   const [sources, setSources] = useState<Source[] | null>(null);
@@ -126,8 +141,10 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   const [search, setSearch] = useState("");
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [latestFirst, setLatestFirst] = useState(true);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [mobileChat, setMobileChat] = useState(false);
+  const targetKey = target && `whatsapp:${target.channelId}:${target.threadId}`;
+  const [selected, setSelected] = useState<string | null>(targetKey ?? null);
+  const [anchor, setAnchor] = useState(target?.messageId);
+  const [mobileChat, setMobileChat] = useState(Boolean(target));
   const [chatTick, setChatTick] = useState(0);
   const [workspaceOnly] = useState(() => typeof window !== "undefined" && localStorage.getItem("isWorkspaceOnly") === "1");
   const live = useLiveInbox(undefined, !workspaceOnly);
@@ -150,16 +167,19 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     // Team Web Chat sources that were never registered as channels are still operated through their team.
     const teamSources = localStorage.getItem("isWorkspaceOnly") !== "1"
       ? workflowRequest("/convohub/registry/team-sources", options).then(parseWebSources) : Promise.resolve([]);
-    Promise.allSettled([workflowRequest("/convohub/registry", options).then(parseRegistryChannels), teamSources]).then(([registry, web]) => {
-      if (controller.signal.aborted) return;
-      const sources = registry.status === "fulfilled" ? getSources(registry.value) : [];
-      if (web.status === "fulfilled") {
-        const keys = new Set(sources.map(source => source.key));
-        sources.push(...web.value.filter(source => !keys.has(source.key)));
-      }
-      setSources(sources);
-      setRegistryError(registry.status === "rejected" || web.status === "rejected");
-    });
+    const whatsapp = workflowRequest("/whatsapp/channels", options).then(parseWhatsAppNumbers);
+    Promise.allSettled([workflowRequest("/convohub/registry", options).then(parseRegistryChannels), teamSources, whatsapp])
+      .then(([registry, web, numbers]) => {
+        if (controller.signal.aborted) return;
+        const sources = registry.status === "fulfilled" ? getSources(registry.value) : [];
+        if (web.status === "fulfilled") {
+          const keys = new Set(sources.map(source => source.key));
+          sources.push(...web.value.filter(source => !keys.has(source.key)));
+        }
+        if (numbers.status === "fulfilled") sources.push(...numbers.value.map(whatsappSource));
+        setSources(sources);
+        setRegistryError([registry, web, numbers].some(result => result.status === "rejected"));
+      });
     return () => controller.abort();
   }, []);
 
@@ -190,28 +210,31 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
     const ids = new Set(page.items.map(item => item.id));
     return queueRows(channel, [...page.items, ...(history.get(channel.key)?.items ?? []).filter(item => !ids.has(item.id))]);
   }), [sources, pages, history]);
-  const matches = (line: boolean, type: Filter) => type === "all" || line === (type === "line");
+  const matches = (kind: Kind, type: Filter) => type === "all" || kind === type;
   const inView = (row: Row) => (row.mode === "OFFLINE") === (view === "history");
-  const viewRows = rows.filter(row => matches(row.line, filter) && inView(row));
+  const viewRows = rows.filter(row => matches(row.kind, filter) && inView(row));
   const normalized = search.trim().toLocaleLowerCase();
   const visible = viewRows.filter(row => (view === "history" || !who || responder(row.mode, row.operator) === who)
     && (!unreadOnly || row.unreadCount > 0)
-    && (!normalized || `${row.title ?? ""} ${row.preview} ${row.channel.name} #${row.id}`.toLocaleLowerCase().includes(normalized)))
+    && (!normalized || `${row.title ?? ""} ${row.preview} ${row.channel.whatsapp?.label ?? row.channel.name} #${row.id}`.toLocaleLowerCase().includes(normalized)))
     .sort((a, b) => (latestFirst ? 1 : -1) * (Date.parse(b.at) - Date.parse(a.at)) || a.key.localeCompare(b.key));
-  const active = rows.find(row => row.key === selected);
-  const activeAt = active?.at;
+  const targetSource = target && sources?.find(source => source.key === `whatsapp:${target.channelId}`);
+  const active: Room | undefined = rows.find(row => row.key === selected)
+    ?? (targetSource && selected === targetKey ? room(targetSource, target.threadId) : undefined);
+  const targetMissing = Boolean(target && sources && !targetSource && selected === targetKey);
+  const activeAt = rows.find(row => row.key === selected)?.at;
   const seenActivity = useRef<{ key: string | null; at?: string }>({ key: null });
   useEffect(() => {
     const previous = seenActivity.current;
     seenActivity.current = { key: selected, at: activeAt };
     if (previous.key === selected && previous.at && activeAt && previous.at !== activeAt) setChatTick(value => value + 1);
   }, [selected, activeAt]);
-  const pageable = (sources ?? []).filter(source => pages.has(source.key) && matches(source.line, filter))
+  const pageable = (sources ?? []).filter(source => pages.has(source.key) && matches(source.kind, filter))
     .flatMap(source => {
       const before = (history.get(source.key) ?? pages.get(source.key))?.before;
       return before ? [{ source, before }] : [];
     });
-  const channelFilter = filters.filter(type => type === "all" || sources?.some(source => matches(source.line, type)));
+  const channelFilter = filters.filter(type => type === "all" || sources?.some(source => matches(source.kind, type)));
 
   async function loadOlder() {
     if (!pageable.length || loadingMore) return;
@@ -254,9 +277,9 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
   return <>
     <nav className="flex flex-wrap items-center gap-2" aria-label={t("กรองตามช่องทาง", "Filter by channel")}>
       {channelFilter.map(type => {
-        const Icon = type === "all" ? MessageCircle : Monitor;
-        const label = type === "all" ? t("ทั้งหมด", "All") : type === "line" ? "LINE" : "Web Chat / Bubble";
-        const count = rows.filter(row => matches(row.line, type) && inView(row)).length;
+        const Icon = type === "all" ? MessageCircle : type === "whatsapp" ? Phone : Monitor;
+        const label = type === "all" ? t("ทั้งหมด", "All") : type === "web" ? "Web Chat / Bubble" : kindNames[type];
+        const count = rows.filter(row => matches(row.kind, type) && inView(row)).length;
         return <Button key={type} size="sm" className="h-9" variant={filter === type ? "primary" : "outline"} aria-pressed={filter === type}
           onClick={() => { setFilter(type); setMobileChat(false); }}>
           {type === "line"
@@ -274,11 +297,13 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
         title={t("Web Chat อัปเดตทันทีที่มีความเคลื่อนไหว", "Web Chat updates as soon as something changes")}>
         <Radio size={14} className="text-emerald-600" aria-hidden />{t("อัปเดตสด", "Live updates")}
       </span>}
-      {active?.line && <Button size="sm" variant="ghost" className="ms-auto" onClick={() => openAttachments(active.channel)}>
+      {active?.kind === "line" && <Button size="sm" variant="ghost" className="ms-auto" onClick={() => openAttachments(active.channel)}>
         <Paperclip aria-hidden />{t("ไฟล์แนบ LINE", "LINE attachments")}
       </Button>}
     </nav>
     {registryError && <p role="alert" className="text-sm text-danger">{t("โหลดช่องทางไม่สำเร็จ", "Could not load channels.")}</p>}
+    {targetMissing && <p role="alert" className="text-sm text-danger">{t("เปิดห้อง WhatsApp นี้ไม่ได้ หมายเลขอาจถูกตัดการเชื่อมต่อ หรือคุณไม่มีสิทธิ์",
+      "This WhatsApp conversation cannot be opened. The number may be disconnected or outside your access.")}</p>}
     <div className="flex min-h-[24rem] min-w-0 flex-1 overflow-hidden rounded-xl border border-border bg-surface">
       <section aria-label={t("คิวสนทนา", "Conversation queue")}
         className={`${mobileChat && active ? "hidden lg:flex" : "flex"} min-h-0 w-full flex-col lg:w-72 lg:shrink-0 lg:border-e lg:border-border`}>
@@ -289,7 +314,7 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
                 onClick={() => { setView(name); setWho(null); }}
                 className={`rounded-md px-2.5 py-1 font-medium ${view === name ? "bg-surface text-fg shadow-sm" : "text-fg-2 hover:text-fg"}`}>
                 {name === "active" ? t("กำลังดูแล", "Open") : t("ประวัติ", "History")}
-                <span className="ms-1 text-xs tabular-nums text-fg-2">{rows.filter(row => matches(row.line, filter) && (row.mode === "OFFLINE") === (name === "history")).length}</span>
+                <span className="ms-1 text-xs tabular-nums text-fg-2">{rows.filter(row => matches(row.kind, filter) && (row.mode === "OFFLINE") === (name === "history")).length}</span>
               </button>)}
             </div>
             <Button size="iconSmall" variant="ghost" onClick={() => setRevision(value => value + 1)}
@@ -326,16 +351,17 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
               const title = row.title || row.preview || t(`บทสนทนา #${row.id}`, `Conversation #${row.id}`);
               const ended = row.mode === "OFFLINE";
               return <button key={row.key} type="button" aria-current={row.key === selected ? "true" : undefined}
-                onClick={() => { setSelected(row.key); setMobileChat(true); }}
+                onClick={() => { setSelected(row.key); setAnchor(undefined); setMobileChat(true); }}
                 className={`flex w-full items-center gap-2.5 px-3 py-2.5 text-start hover:bg-hover ${row.key === selected ? "bg-selected" : ""} ${ended && row.key !== selected ? "opacity-70" : ""}`}>
-                {row.line ? <LineChatAvatar path={row.path} group={row.sourceKind === "group"} />
+                {row.kind === "line" ? <LineChatAvatar path={row.path} group={row.sourceKind === "group"} />
+                  : row.kind === "whatsapp" ? <span className="grid size-8 shrink-0 place-items-center rounded-full bg-emerald-100 text-emerald-800"><Phone size={16} aria-hidden /></span>
                   : <span className="grid size-8 shrink-0 place-items-center rounded-full bg-selected text-brand"><Monitor size={17} aria-hidden /></span>}
                 <span className="min-w-0 flex-1">
                   <span className={`block truncate text-sm ${row.unreadCount ? "font-semibold" : "font-medium"}`} title={title}>{title}</span>
                   {row.preview && row.preview !== title && <span className="block truncate text-xs text-fg">{row.preview}</span>}
                   <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-fg-2">
                     {!ended && <ResponderBadge mode={row.mode} operator={row.operator} thai={thai} />}
-                    <span className="min-w-0 truncate">{row.channel.name} · {row.line ? "LINE" : "Web Chat"}</span>
+                    <span className="min-w-0 truncate" title={row.channel.whatsapp?.label}>{row.channel.whatsapp?.label ?? row.channel.name} · {kindNames[row.kind]}</span>
                   </span>
                 </span>
                 <span className="grid shrink-0 justify-items-end gap-0.5 text-xs text-fg-2">
@@ -358,7 +384,8 @@ export function UnifiedInbox({ thai, locale, openAttachments, renderChat }: {
         </div>
       </section>
       {active ? <div className={`${mobileChat ? "flex" : "hidden lg:flex"} min-h-0 min-w-0 flex-1`}>
-        {renderChat(active, revision + chatTick + (active.line ? 0 : liveChatTick), () => setMobileChat(false), onRead)}
+        {renderChat(active, revision + chatTick + (active.kind === "web" ? liveChatTick : 0), () => setMobileChat(false), onRead,
+          { anchor, onLatest: () => setAnchor(undefined) })}
       </div> : <div className="hidden flex-1 place-content-center justify-items-center gap-2 text-sm text-fg-2 lg:grid">
         <Inbox size={24} aria-hidden />{t("เลือกบทสนทนา", "Select a conversation")}
       </div>}
