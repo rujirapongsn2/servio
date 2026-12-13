@@ -22,7 +22,9 @@ Checked on **2026-12-13** against Meta's developer documentation. This record ex
 
 - Whether the signature covers the raw request body byte for byte. Servio signs and checks the raw body, as the generic Graph webhook guide describes.
 - The steps to revoke or rotate a system user token, and how to rotate the App Secret in the Meta dashboard.
-- Template name, language and component rules (P2.3).
+- Template name, language and component rules (P2.3). Servio sends body variables only, as `components: [{type: body, parameters: [{type: text, text}]}]`. Header, button and media components are not supported yet.
+- The send response shape. Servio reads the wamid from `messages[0].id`. Any other success body counts as `unconfirmed`, never as `accepted`.
+- Meta's template status API. Templates are entered by hand in `servio_whatsapp_templates` until it is checked.
 - WhatsApp-specific differences in endpoint setup.
 - The exact rates for the target countries. Read the current rate card.
 - The inbound field names Servio reads for `location` (`latitude`, `longitude`, `name`, `address`, `url`), `button` (`text`, `payload`) and `interactive` (`button_reply` / `list_reply` with `id`, `title`, `description`). They follow the webhook payload reference but have not been seen from a real account. Servio type-checks each field and keeps a placeholder when one is missing.
@@ -35,6 +37,7 @@ Checked on **2026-12-13** against Meta's developer documentation. This record ex
 - Messages are deduplicated per number by wamid. Status callbacks are deduplicated per number, wamid and status, and are merged with `merge_status` so a late `sent` never overwrites `read`. A row lock on the account serializes overlapping deliveries.
 - Media is stored as a reference only (`id`, `mime_type`, `sha256`, `filename`, `caption`). It is not downloaded and not analysed by AI.
 - Before any send, `omnichannel_policy.check()` applies the 24-hour window from `CAPABILITIES`. A template needs a recorded opt-in in `servio_contact_consent`. That is a conservative Servio rule, not a Meta value. An opted-out contact receives nothing.
+- Sending (`POST /api/admin/workspaces/{id}/whatsapp/threads/{thread_id}/messages`) first reserves a row by `request_id`, then calls Meta once. A 2xx with a wamid is `accepted`. A 4xx is `failed` and keeps Meta's error code. A timeout, a 5xx or a body without a wamid is `unconfirmed`. Servio never retries on its own, because Meta documents no idempotency key. Status callbacks that arrive before Meta's response are merged when the wamid is known. The one-message-per-6-seconds pair limit (131056) is not enforced before the call; Meta's error is shown instead.
 - Location, button and list or button replies keep readable text in `text` and the structured fields in `details`. The ledger never copies `details`.
 - Credentials are encrypted with a key derived from `JWT_SECRET_KEY`, as LINE credentials are. Rotating `JWT_SECRET_KEY` makes every stored WhatsApp and LINE credential unreadable: webhooks then answer 503 and the account list shows `credentials_available: false`. Disconnect and reconnect each account after rotating that key.
 
