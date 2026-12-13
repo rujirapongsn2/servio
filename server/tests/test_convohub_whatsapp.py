@@ -243,7 +243,7 @@ def test_whatsapp_events_join_the_ledger_and_reconcile(hub):
     assert [(event.channel_type, event.provider_event_id, event.customer_ref, event.message_type) for event in events] == [
         ("whatsapp", "wamid.SAME", "15551110000", "text"), ("whatsapp", "wamid.SAME", "15551110000", "image")]
     assert len({event.channel_id for event in events}) == 2
-    assert all(channel["convosight"] is None for channel in report["channels"])
+    assert [channel["convosight"] for channel in report["channels"]] == [{"incoming": 1, "human": 0, "ai": 0}] * 2
 
     number = account["numbers"][1]["channel_id"]
     api.delete(f"/api/admin/workspaces/1/whatsapp/accounts/{account['id']}/numbers/{number}")

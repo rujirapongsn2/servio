@@ -6,7 +6,7 @@ import { AlarmClock, Bot, Clock3, Download, Inbox, MessageSquare, RefreshCw, Tim
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/Button";
 import { useAdminLocale } from "@/lib/admin-locale";
-import { isRow } from "@/lib/convohub-inbox";
+import { isRow, whatsappRoomHref } from "@/lib/convohub-inbox";
 import { workflowFetch, workflowRequest } from "@/lib/team-workflow";
 
 import { WebReportSources } from "./components/WebReportSources";
@@ -30,11 +30,17 @@ function storedTarget(workspace: string): TargetMinutes {
   }
 }
 
+type SourceKind = "line" | "web_chat" | "whatsapp";
+const sourceKinds: readonly SourceKind[] = ["line", "web_chat", "whatsapp"];
+const parseKind = (value: unknown) => sourceKinds.find(kind => kind === value);
+
 type QueueOpen =
   | { kind: "line"; lineChannelId: number; threadId: number; messageId: number }
-  | { kind: "web_chat"; teamAgentId: number; webSourceId: number; conversationId: number; messageId: number };
+  | { kind: "web_chat"; teamAgentId: number; webSourceId: number; conversationId: number; messageId: number }
+  | { kind: "whatsapp"; channelId: number; threadId: number; messageId: number };
 
 function convohubHref(open: QueueOpen) {
+  if (open.kind === "whatsapp") return whatsappRoomHref(open);
   const params = open.kind === "line"
     ? { line_channel_id: open.lineChannelId, thread_id: open.threadId, message_id: open.messageId }
     : { team_agent_id: open.teamAgentId, web_source_id: open.webSourceId, conversation_id: open.conversationId, message_id: open.messageId };
@@ -45,7 +51,7 @@ const isNullableNumber = (value: unknown): value is number | null => value === n
 
 function parseChannel(value: unknown) {
   if (!isRow(value) || typeof value.id !== "number" || typeof value.name !== "string") throw new Error("Invalid channel");
-  return { id: value.id, name: value.name, kind: value.kind === "web_chat" ? "web_chat" : "line",
+  return { id: value.id, name: value.name, kind: parseKind(value.kind) ?? "line",
     canManageSources: value.can_manage_sources === true };
 }
 
@@ -77,17 +83,22 @@ function parseOpen(value: unknown): QueueOpen {
     return { kind: "web_chat", teamAgentId: value.team_agent_id, webSourceId: value.web_source_id,
       conversationId: value.conversation_id, messageId: value.message_id };
   }
+  if (isRow(value) && value.kind === "whatsapp" && typeof value.whatsapp_channel_id === "number"
+    && typeof value.thread_id === "number" && typeof value.message_id === "number") {
+    return { kind: "whatsapp", channelId: value.whatsapp_channel_id, threadId: value.thread_id, messageId: value.message_id };
+  }
   throw new Error("Invalid queue link");
 }
 
 function parseQueueItem(value: unknown) {
+  const kind = isRow(value) ? parseKind(value.kind) : undefined;
   if (!isRow(value) || typeof value.channel_id !== "number" || typeof value.channel_name !== "string"
-    || (value.kind !== "line" && value.kind !== "web_chat") || typeof value.thread_id !== "number"
+    || !kind || typeof value.thread_id !== "number"
     || !(value.title === null || typeof value.title === "string") || typeof value.waiting_since !== "string"
     || typeof value.waiting_seconds !== "number" || typeof value.pending !== "number"
     || !(value.assignee === null || typeof value.assignee === "string")
     || !(value.overdue === null || typeof value.overdue === "boolean")) throw new Error("Invalid queue item");
-  return { channelId: value.channel_id, channelName: value.channel_name, kind: value.kind, threadId: value.thread_id,
+  return { channelId: value.channel_id, channelName: value.channel_name, kind, threadId: value.thread_id,
     title: value.title, waitingSeconds: value.waiting_seconds, pending: value.pending, assignee: value.assignee,
     overdue: value.overdue, open: parseOpen(value.open) };
 }
@@ -105,13 +116,22 @@ function parseHourly(value: unknown) {
   });
 }
 
+/** An account the report could not read. Type and name are null when the viewer may not read the account. */
+function parseExclusion(value: unknown) {
+  if (!isRow(value) || !isNullableNumber(value.channel_id) || typeof value.reason !== "string"
+    || !(value.name === null || typeof value.name === "string")) throw new Error("Invalid exclusion");
+  return { channelId: value.channel_id, name: value.name, kind: parseKind(value.channel_type), reason: value.reason };
+}
+
 function parseReport(value: unknown) {
   if (!isRow(value) || !Array.isArray(value.channels) || !Array.isArray(value.daily) || !Array.isArray(value.breakdown)
+    || typeof value.complete !== "boolean" || !Array.isArray(value.excluded)
     || typeof value.first_day !== "string" || typeof value.last_day !== "string"
     || typeof value.as_of !== "string" || typeof value.timezone !== "string" || !isNullableNumber(value.target_seconds)) {
     throw new Error("Invalid report");
   }
   return {
+    complete: value.complete, excluded: value.excluded.map(parseExclusion),
     targetSeconds: value.target_seconds, hourly: parseHourly(value.hourly), queue: parseQueue(value.queue),
     workspace: parseChannel(value.workspace), channels: value.channels.map(parseChannel), totals: parseMetrics(value.totals),
     firstDay: value.first_day, lastDay: value.last_day, timezone: value.timezone, asOf: value.as_of,
@@ -161,7 +181,14 @@ export default function ConvoSightPage() {
   const refreshing = Boolean(data) && report?.revision !== refresh;
   const channels = String(report?.data.workspace.id) === workspace ? report?.data.channels : undefined;
   const canManageSources = workspaces?.some(row => String(row.id) === workspace && row.canManageSources);
-  const sourceName = (kind: string) => kind === "web_chat" ? "Web Chat" : "LINE";
+  const sourceName = (kind: string) => kind === "web_chat" ? "Web Chat" : kind === "whatsapp" ? "WhatsApp" : "LINE";
+  const exclusionReason = (reason: string) => ({
+    no_permission: tr("ไม่มีสิทธิ์อ่านแล้ว", "no longer readable by you"),
+    inactive: tr("ถูกหยุดหรือยกเลิกการเชื่อมต่อ", "paused or disconnected"),
+  })[reason] ?? tr("ไม่พบ", "not found");
+  const exclusionName = (item: ReturnType<typeof parseExclusion>) => item.name
+    ? `${item.name}${item.kind ? ` · ${sourceName(item.kind)}` : ""}`
+    : item.channelId === null ? tr("กลุ่มบัญชีที่เลือก", "The selected account group") : `#${item.channelId}`;
   const duration = (seconds: number | null) => {
     if (seconds === null) return "—";
     if (seconds < 60) return `${number.format(seconds)} ${tr("วิ", "sec")}`;
@@ -357,6 +384,11 @@ export default function ConvoSightPage() {
     </p>}
 
     {data && !error && <>
+      {!data.complete && <div role="status" className="rounded-xl border border-amber-500/40 bg-surface p-4 text-sm">
+        <p className="m-0 font-medium">{tr("รายงานนี้ไม่ครบ ตัวเลขไม่รวมบัญชีต่อไปนี้", "This report is partial. Its numbers leave out these accounts:")}</p>
+        <ul className="m-0 mt-1 list-disc pl-5 text-fg-2">{data.excluded.map((item, index) =>
+          <li key={`${item.channelId}:${index}`}>{exclusionName(item)} ({exclusionReason(item.reason)})</li>)}</ul>
+      </div>}
       {data.breakdown.length === 0 ? <p className={`${card} p-4 text-sm text-fg-2`}>
         {tr("ยังไม่มีช่องทางในรายงาน Workspace นี้", "No reporting channels in this workspace yet.")}
       </p> : <>

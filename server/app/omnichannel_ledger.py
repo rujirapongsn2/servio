@@ -1,4 +1,4 @@
-"""Rerunnable projection of legacy LINE and Web Chat messages into the omnichannel event ledger (PRD P2.1).
+"""Rerunnable projection of LINE, Web Chat and WhatsApp messages into the omnichannel event ledger (PRD P2.1).
 
 The ledger keeps references and metadata only. Message text stays in the source tables, so a withdrawal or
 deletion there is never outlived by a copy. Reading paths still use the legacy tables until reconcile() matches.
@@ -15,7 +15,7 @@ from app.convohub_line_attachments import LineAttachment
 from app.convohub_registry import HubChannel, RegistryBase, WorkspaceChannel, WorkspaceWebSource
 from app.convohub_registry_line import HubLineMessage, HubLineThread, WorkspaceLineReplyTeam
 from app.convohub_whatsapp import WhatsAppMessage, WhatsAppNumber, WhatsAppThread, delivery_status
-from app.convosight import COUNT_KEYS, report_ledger, utc_now, web_clock
+from app.convosight_events import COUNT_KEYS, REPLIED, report_ledger, utc_now, web_clock
 from app.omnichannel import ChannelType, ConversationEvent, MessageType
 from app.orm_models import Admin, Conversation, ConversationMessage
 
@@ -183,18 +183,15 @@ class Adapter(NamedTuple):
     rows: Callable[[ScopedChannel], Any]
     # Returns the row mapper for one channel, so per-run context such as the Web Chat clock is read once.
     mapper: Callable[[ScopedChannel], Callable[[Any], ConversationEvent]]
-    in_convosight: bool
     # The rows() column that identifies the room (conversation) a message belongs to.
     room: str
 
 
 ADAPTERS: dict[ChannelType, Adapter] = {
     "line": Adapter(HubLineMessage, lambda scope: line_rows(scope.channel_id),
-                    lambda scope: lambda row: line_event(scope, row), True, "thread_id"),
-    "web_chat": Adapter(ConversationMessage, web_rows, web_mapper, True, "conversation_id"),
-    # ConvoSight reads WhatsApp from P2.5; until then only source and ledger rows are compared.
-    "whatsapp": Adapter(WhatsAppMessage, whatsapp_rows, lambda scope: lambda row: whatsapp_event(scope, row), False,
-                        "thread_id"),
+                    lambda scope: lambda row: line_event(scope, row), "thread_id"),
+    "web_chat": Adapter(ConversationMessage, web_rows, web_mapper, "conversation_id"),
+    "whatsapp": Adapter(WhatsAppMessage, whatsapp_rows, lambda scope: lambda row: whatsapp_event(scope, row), "thread_id"),
 }
 
 
@@ -258,7 +255,7 @@ def sync(db: Session, workspace_id: int | None = None) -> dict:
 def ledger_speaker():
     record = ConversationEventRecord
     counted = or_(and_(record.sender_type == "customer", record.delivery_status == "received"),
-                  and_(record.sender_type != "customer", record.delivery_status == "accepted"))
+                  and_(record.sender_type != "customer", record.delivery_status.in_(REPLIED)))
     return counted, {"incoming": record.sender_type == "customer", "human": record.sender_type == "operator",
                      "ai": record.sender_type == "ai"}
 
@@ -279,14 +276,14 @@ def reconcile(db: Session, workspace_id: int | None = None, *, end: datetime | N
         ledger_rows = db.scalar(select(func.count()).where(mine))
         missing = db.scalar(select(func.count(ids)).where(ids.not_in(select(record.source_id).where(mine))))
         stale = db.scalar(select(func.count()).where(mine, record.source_id.not_in(select(ids))))
-        expected = convosight_counts(db, scope, end) if ADAPTERS[scope.channel_type].in_convosight else None
+        expected = convosight_counts(db, scope, end)
         actual = db.execute(select(*(func.count().filter(test).label(key) for key, test in speakers.items()))
                             .where(mine, counted, record.withdrawn.is_(None), record.occurred_at < end)).one()
         actual = {key: getattr(actual, key) for key in COUNT_KEYS}
         channels.append({"workspace_id": scope.workspace_id, "channel_id": scope.channel_id,
                          "channel_type": scope.channel_type, "source_rows": source_rows, "ledger_rows": ledger_rows,
                          "missing": missing, "stale": stale, "convosight": expected, "ledger": actual,
-                         "match": missing == 0 and stale == 0 and expected in (None, actual)})
+                         "match": missing == 0 and stale == 0 and expected == actual})
     # Rows left behind by a deleted, unlinked, paused or moved channel would leak into a switched reader.
     everything = select(func.count()).select_from(record)
     if workspace_id is not None:

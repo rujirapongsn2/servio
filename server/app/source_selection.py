@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -126,15 +126,18 @@ class Resolution:
         return not self.excluded
 
 
-def readable_workspace(db: Session, actor: Admin, workspace_id: int) -> Workspace:
+def readable_workspaces(actor_id: int):
     """Owners, and managers of at least one account in the Workspace, may select Sources in it."""
-    workspace = db.get(Workspace, workspace_id)
-    managed = select(WorkspaceAccess.channel_id).join(
-        WorkspaceChannel, WorkspaceChannel.channel_id == WorkspaceAccess.channel_id,
-    ).join(HubChannel, HubChannel.id == WorkspaceAccess.channel_id).where(
-        WorkspaceChannel.workspace_id == workspace_id, WorkspaceAccess.user_id == actor.id,
-        WorkspaceAccess.role == "manager", HubChannel.deleted_at.is_(None))
-    if workspace is None or (workspace.owner_id != actor.id and db.execute(managed.limit(1)).first() is None):
+    managed = select(WorkspaceChannel.workspace_id).join(
+        WorkspaceAccess, WorkspaceAccess.channel_id == WorkspaceChannel.channel_id,
+    ).join(HubChannel, HubChannel.id == WorkspaceChannel.channel_id).where(
+        WorkspaceAccess.user_id == actor_id, WorkspaceAccess.role == "manager", HubChannel.deleted_at.is_(None))
+    return select(Workspace).where(or_(Workspace.owner_id == actor_id, Workspace.id.in_(managed)))
+
+
+def readable_workspace(db: Session, actor: Admin, workspace_id: int) -> Workspace:
+    workspace = db.scalar(readable_workspaces(actor.id).where(Workspace.id == workspace_id))
+    if workspace is None:
         raise HTTPException(404, "Workspace not found")
     return workspace
 

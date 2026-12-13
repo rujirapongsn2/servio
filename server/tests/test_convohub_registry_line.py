@@ -1375,7 +1375,8 @@ def test_convosight_queue_targets_percentiles_and_hours_follow_channel_scope(fix
     exported = api.get(path + "/export", params={"target_minutes": 60})
     rows = {row["source_type"]: row for row in csv.DictReader(StringIO(exported.content.decode("utf-8-sig")))}
     added = ["overdue_now", "target_seconds", "p50_first_reply_seconds", "p90_first_reply_seconds"]
-    assert list(rows["line"])[-4:] == added
+    assert list(rows["line"])[-6:] == [*added, "report_complete", "excluded_reason"]
+    assert (rows["line"]["report_complete"], rows["line"]["excluded_reason"]) == ("true", "")
     assert [rows["line"][key] for key in added] == ["2", "3600", "300", "600"]
     assert [rows["web_chat"][key] for key in added] == ["1", "3600", "60", "1200"]
     assert "private" not in exported.text
