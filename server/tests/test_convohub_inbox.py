@@ -262,6 +262,24 @@ def test_release_keeps_manual_mode_and_allows_another_operator_to_take_over(work
     assert client.get(CHAT).json()["operator"] == "bob"
 
 
+def test_a_team_admin_releases_a_room_held_by_someone_else_but_not_mid_reply(workspace, monkeypatch):
+    client, app, manager, _ = workspace
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 200
+    monkeypatch.setattr(inbox, "has_team_access", lambda user, team, role: team == 1 and (
+        role == "operator" and user in ("alice", "bob", "carol") or role == "admin" and user == "carol"))
+    app.dependency_overrides[get_current_user] = lambda: "bob"
+    assert client.delete(CHAT + "/operator").status_code == 409
+    app.dependency_overrides[get_current_user] = lambda: "carol"
+    manager.sessions["live-10"].operator_reply_in_progress = True
+    assert client.delete(CHAT + "/operator").status_code == 409
+    assert client.get(CHAT).json()["operator"] == "alice"
+    manager.sessions["live-10"].operator_reply_in_progress = False
+    assert client.delete(CHAT + "/operator").json() == {"mode": "MANUAL"}
+    assert client.get(CHAT).json()["operator"] is None
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).json() == {"mode": "MANUAL"}
+    assert client.get(CHAT).json()["can_reply"]
+
+
 def test_failure_clears_send_lock_without_reporting_success_or_leaking_errors(workspace):
     client, _, manager, helper = workspace
     assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 200

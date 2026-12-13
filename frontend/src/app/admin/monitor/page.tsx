@@ -47,11 +47,31 @@ function renderMessageContent(content: any): string {
     return String(content);
 }
 
+type Mode = "AI" | "MANUAL";
+type RefusedAction = "admin_message" | "set_mode";
+type Refusal = { action: RefusedAction; reasons: string[]; override: Mode | null };
+
+const REFUSAL_TEXT: Record<string, [th: string, en: string]> = {
+    held_by_other: ["ผู้ดูแลคนอื่นกำลังดูแลห้องนี้อยู่", "another operator is handling this room."],
+    reply_busy: ["กำลังส่งคำตอบอยู่ ลองอีกครั้งในอีกสักครู่", "a reply is being sent. Try again in a moment."],
+    not_manual: ["เปลี่ยนเป็นโหมด Manual ก่อนส่งข้อความ", "switch to Manual Mode before sending."],
+    unavailable: ["ห้องนี้ไม่พร้อมให้ทำรายการนี้", "this action is not available for this conversation."],
+    opted_out: ["ผู้เยี่ยมชมรายนี้ไม่รับข้อความแล้ว", "this visitor opted out of messages."],
+};
+
+function refusalText({ action, reasons }: Refusal, th: boolean) {
+    const reason = reasons.find(item => item in REFUSAL_TEXT);
+    const [thai, english] = reason ? REFUSAL_TEXT[reason]
+        : ["ข้อความนี้ส่งในบทสนทนานี้ไม่ได้", "this message is not allowed for this conversation."];
+    if (action === "set_mode") return th ? `ยังไม่ได้เปลี่ยนโหมด: ${thai}` : `Mode not changed: ${english}`;
+    return th ? `ยังไม่ได้ส่ง: ${thai}` : `Not sent: ${english}`;
+}
+
 interface Session {
     session_id: string;
     start_time: number;
     last_message_time: number;
-    mode: "AI" | "MANUAL";
+    mode: Mode;
     source: "text_widget" | "voice_widget" | "phone";
     last_message_preview: string;
     messages: any[];
@@ -81,9 +101,11 @@ function LiveSessions() {
     const [sessions, setSessions] = useState<Session[]>([]);
     const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
     const [messages, setMessages] = useState<any[]>([]);
-    const [mode, setMode] = useState<"AI" | "MANUAL">("AI");
+    const { locale } = useAdminLocale();
+    const th = locale === "th";
+    const [mode, setMode] = useState<Mode>("AI");
     const [inputMessage, setInputMessage] = useState("");
-    const [refused, setRefused] = useState<string | null>(null);
+    const [refused, setRefused] = useState<Refusal | null>(null);
     const [isConnected, setIsConnected] = useState(false);
     const apiBaseUrl = getApiBaseUrl();
     const websocketBase = getWebsocketBaseUrl();
@@ -171,11 +193,14 @@ function LiveSessions() {
             } else if (data.type === "new_message") {
                 setMessages(prev => [...prev, data.message]);
             } else if (data.type === "admin_message.refused" && data.session_id === selectedSessionId) {
-                setRefused(data.reasons?.includes("opted_out")
-                    ? "Not sent: this visitor opted out of messages."
-                    : "Not sent: this message is not allowed for this conversation.");
+                setRefused({ action: "admin_message", reasons: data.reasons ?? [],
+                    override: data.alternatives?.includes("take_over") ? "MANUAL" : null });
                 setInputMessage(current => current || data.content);
+            } else if (data.type === "set_mode.refused" && data.session_id === selectedSessionId) {
+                setRefused({ action: "set_mode", reasons: data.reasons ?? [],
+                    override: data.alternatives?.includes("take_over") ? data.mode : null });
             } else if (data.type === "mode_update") {
+                setRefused(null);
                 setMode(data.mode);
                 // Update session list too
                 setSessions(prev => prev.map(s => s.session_id === selectedSessionId ? { ...s, mode: data.mode } : s));
@@ -210,15 +235,18 @@ function LiveSessions() {
         setInputMessage("");
     };
 
-    const toggleMode = () => {
+    const changeMode = (newMode: Mode, force = false) => {
         if (!wsRef.current) return;
-        const newMode = mode === "AI" ? "MANUAL" : "AI";
+        setRefused(null);
         wsRef.current.send(JSON.stringify({
             type: "set_mode",
             session_id: selectedSessionId,
-            mode: newMode
+            mode: newMode,
+            ...(force && { force: true }),
         }));
     };
+
+    const override = refused?.override ?? null;
 
     return (
         <div className="h-[calc(100vh-6rem)] flex gap-6">
@@ -326,7 +354,7 @@ function LiveSessions() {
                                 </div>
                                 <Button
                                     variant={mode === "AI" ? "outline" : "primary"}
-                                    onClick={toggleMode}
+                                    onClick={() => changeMode(mode === "AI" ? "MANUAL" : "AI")}
                                     className={mode === "AI" ? "border-yellow-500 text-yellow-600 hover:bg-yellow-50" : "bg-green-600 hover:bg-green-700"}
                                 >
                                     {mode === "AI" ? "Switch to Manual Mode" : "Switch to AI Mode"}
@@ -356,7 +384,13 @@ function LiveSessions() {
 
                         {/* Input Area */}
                         <div className="p-4 border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
-                            {refused && <p role="alert" className="mb-2 text-sm text-red-600 dark:text-red-400">{refused}</p>}
+                            {refused && <div role="alert" className="mb-2 flex flex-wrap items-center gap-2 text-sm text-red-600 dark:text-red-400">
+                                <span>{refusalText(refused, th)}</span>
+                                {override && <Button size="sm" variant="outline" onClick={() => changeMode(override, true)}>
+                                    {override === "MANUAL" ? (th ? "รับช่วงดูแลห้องนี้" : "Take over this room")
+                                        : (th ? "ให้ AI ตอบแทน" : "Return to AI anyway")}
+                                </Button>}
+                            </div>}
                             {mode === "MANUAL" ? (
                                 <form
                                     onSubmit={(e) => {

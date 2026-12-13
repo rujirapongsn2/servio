@@ -25,20 +25,19 @@ def monitor(monkeypatch):
         session_manager.admin_connections.pop("monitor-test", None)
 
 
-def set_mode(mode):
+def set_mode(mode, monitor):
     token = create_access_token({"sub": "admin"})
     with TestClient(server.app).websocket_connect(f"/ws/admin/monitor?session_id=monitor-test&token={token}") as ws:
         ws.receive_json()
         ws.receive_json()
         ws.send_json({"type": "set_mode", "session_id": "monitor-test", "mode": mode})
         assert ws.receive_json() == {"type": "mode_update", "mode": mode}
+        return monitor.mode, monitor.operator_username
 
 
 def test_monitor_takeover_makes_the_admin_the_operator(monitor):
-    set_mode("MANUAL")
-    assert (monitor.mode, monitor.operator_username) == ("MANUAL", "admin")
-    set_mode("AI")
-    assert (monitor.mode, monitor.operator_username) == ("AI", None)
+    assert set_mode("MANUAL", monitor) == ("MANUAL", "admin")
+    assert set_mode("AI", monitor) == ("AI", None)
 
 
 def test_only_the_holder_writes_and_writing_in_a_released_room_takes_it_over(monitor, monkeypatch):
@@ -64,5 +63,102 @@ def test_only_the_holder_writes_and_writing_in_a_released_room_takes_it_over(mon
         ws.send_json({"type": "admin_message", "session_id": "monitor-test", "content": "hello"})
         first = ws.receive_json()["type"]
         assert first == "new_message" or ws.receive_json()["type"] == "new_message"
+        assert (monitor.mode, monitor.operator_username) == ("MANUAL", "admin")
     helper.send_admin_message.assert_awaited_once_with("hello")
-    assert (monitor.mode, monitor.operator_username) == ("MANUAL", "admin")
+
+
+def connect(client, user="admin"):
+    token = create_access_token({"sub": user})
+    ws = client.websocket_connect(f"/ws/admin/monitor?session_id=monitor-test&token={token}")
+    session = ws.__enter__()
+    session.receive_json()
+    session.receive_json()
+    return ws, session
+
+
+def refusal_for(ws, message):
+    ws.send_json({"session_id": "monitor-test", **message})
+    return ws.receive_json()
+
+
+def test_monitor_says_why_an_action_was_refused_and_hides_rooms_it_cannot_reach(monitor, monkeypatch):
+    client = TestClient(server.app)
+    monitor.mode, monitor.operator_username = "MANUAL", "someone else"
+    context, ws = connect(client)
+    try:
+        assert refusal_for(ws, {"type": "set_mode", "mode": "AI"}) == {
+            "type": "set_mode.refused", "session_id": "monitor-test", "mode": "AI",
+            "reasons": ["held_by_other"], "alternatives": ["take_over"]}
+        assert refusal_for(ws, {"type": "admin_message", "content": "typed"}) == {
+            "type": "admin_message.refused", "session_id": "monitor-test", "content": "typed",
+            "reasons": ["held_by_other"], "alternatives": ["take_over"]}
+        monitor.response_in_progress = True
+        assert refusal_for(ws, {"type": "set_mode", "mode": "MANUAL", "force": True})["reasons"] == ["reply_busy"]
+        assert refusal_for(ws, {"type": "admin_message", "content": "typed"})["reasons"] == ["reply_busy"]
+        monitor.response_in_progress = False
+        monitor.mode, monitor.operator_username = "AI", None
+        assert refusal_for(ws, {"type": "admin_message", "content": "typed"})["reasons"] == ["not_manual"]
+        monkeypatch.setattr(database, "has_team_access", lambda user, team, role="viewer": False)
+        monitor.operator_username = "someone else"
+        assert refusal_for(ws, {"type": "set_mode", "mode": "MANUAL"}) == {
+            "type": "set_mode.refused", "session_id": "monitor-test", "mode": "MANUAL",
+            "reasons": ["unavailable"], "alternatives": []}
+    finally:
+        context.__exit__(None, None, None)
+    assert (monitor.mode, monitor.operator_username) == ("AI", "someone else")
+
+
+def test_an_admin_can_take_over_a_room_held_by_someone_else(monitor):
+    monitor.mode, monitor.operator_username = "MANUAL", "someone else"
+    context, ws = connect(TestClient(server.app))
+    try:
+        ws.send_json({"type": "set_mode", "session_id": "monitor-test", "mode": "MANUAL", "force": True})
+        assert ws.receive_json() == {"type": "mode_update", "mode": "MANUAL"}
+        assert monitor.operator_username == "admin"
+    finally:
+        context.__exit__(None, None, None)
+
+
+def test_closing_the_holders_last_monitor_releases_the_room_it_claimed(monitor):
+    client = TestClient(server.app)
+    first, ws = connect(client)
+    ws.send_json({"type": "set_mode", "session_id": "monitor-test", "mode": "MANUAL"})
+    assert ws.receive_json() == {"type": "mode_update", "mode": "MANUAL"}
+    second, _ = connect(client)
+    first.__exit__(None, None, None)
+    assert (monitor.mode, monitor.operator_username) == ("MANUAL", "admin"), "another monitor of the holder stays open"
+    second.__exit__(None, None, None)
+    assert (monitor.mode, monitor.operator_username) == ("MANUAL", None)
+
+
+def test_closing_a_monitor_keeps_holds_it_did_not_claim_or_that_are_mid_reply(monitor):
+    client = TestClient(server.app)
+    monitor.mode, monitor.operator_username = "MANUAL", "admin"  # Claimed in the ConvoHub inbox.
+    context, _ = connect(client)
+    context.__exit__(None, None, None)
+    assert monitor.operator_username == "admin"
+
+    context, ws = connect(client)
+    ws.send_json({"type": "set_mode", "session_id": "monitor-test", "mode": "MANUAL"})
+    ws.receive_json()
+    monitor.background_responses = 1
+    context.__exit__(None, None, None)
+    assert monitor.operator_username == "admin"
+    assert monitor.operator_socket is None, "a hold kept mid-reply no longer points at the closed socket"
+
+
+def test_a_monitor_closed_during_its_handshake_leaves_no_registration(monitor, monkeypatch):
+    connect_admin = session_manager.connect_admin
+
+    async def closed_while_loading(websocket, *args, **kwargs):
+        await connect_admin(websocket, *args, **kwargs)
+        raise RuntimeError("the client closed while the page loaded")
+    monkeypatch.setattr(session_manager, "connect_admin", closed_while_loading)
+    token = create_access_token({"sub": "admin"})
+    with pytest.raises(Exception):
+        with TestClient(server.app).websocket_connect(f"/ws/admin/monitor?session_id=monitor-test&token={token}") as ws:
+            ws.receive_json()
+            ws.receive_json()
+    assert ("admin", "monitor-test") not in session_manager.monitor_users.values(), \
+        "a socket that never reached the loop cannot later take over a release"
+    assert not session_manager.admin_connections.get("monitor-test")

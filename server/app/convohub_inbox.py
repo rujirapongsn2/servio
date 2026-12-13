@@ -269,7 +269,11 @@ async def change_mode(team_id: int, channel_id: int, conversation_id: int,
 async def release_operator(team_id: int, channel_id: int, conversation_id: int,
                            user: str = Depends(require_operator)):
     live = require_live(team_id, channel_id, conversation_id)
-    if live.mode != "MANUAL" or live.operator_username != user or live.reply_busy:
+    if live.reply_busy:
+        raise HTTPException(409, "A reply is in progress. Try again in a moment.")
+    # A team admin or super admin may release another operator's room, so no room stays held after its holder leaves.
+    may_release = live.operator_username == user or has_team_access(user, team_id, "admin")
+    if live.mode != "MANUAL" or not may_release:
         raise HTTPException(409, "Conversation cannot be released")
     session_manager.set_mode(live.session_id, "MANUAL")
     return {"mode": live.mode}
