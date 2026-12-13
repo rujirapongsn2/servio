@@ -39,3 +39,30 @@ def test_monitor_takeover_makes_the_admin_the_operator(monitor):
     assert (monitor.mode, monitor.operator_username) == ("MANUAL", "admin")
     set_mode("AI")
     assert (monitor.mode, monitor.operator_username) == ("AI", None)
+
+
+def test_only_the_holder_writes_and_writing_in_a_released_room_takes_it_over(monitor, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    helper = AsyncMock()
+    monkeypatch.setitem(session_manager.active_helpers, "monitor-test", helper)
+    monkeypatch.setattr(server, "web_send_check", lambda *_: SimpleNamespace(allowed=True))
+    token = create_access_token({"sub": "admin"})
+    url = f"/ws/admin/monitor?session_id=monitor-test&token={token}"
+    monitor.mode, monitor.operator_username = "MANUAL", "someone else"
+    with TestClient(server.app).websocket_connect(url) as ws:
+        ws.receive_json()
+        ws.receive_json()
+        ws.send_json({"type": "admin_message", "session_id": "monitor-test", "content": "not mine"})
+    helper.send_admin_message.assert_not_awaited()
+
+    monitor.operator_username = None
+    with TestClient(server.app).websocket_connect(url) as ws:
+        ws.receive_json()
+        ws.receive_json()
+        ws.send_json({"type": "admin_message", "session_id": "monitor-test", "content": "hello"})
+        first = ws.receive_json()["type"]
+        assert first == "new_message" or ws.receive_json()["type"] == "new_message"
+    helper.send_admin_message.assert_awaited_once_with("hello")
+    assert (monitor.mode, monitor.operator_username) == ("MANUAL", "admin")

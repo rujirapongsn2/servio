@@ -1,8 +1,9 @@
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from fastapi import FastAPI
@@ -283,3 +284,120 @@ def test_operator_mode_is_sent_to_dashboard_over_existing_live_protocol(workspac
     event = dashboard.send_json.await_args.args[0]
     assert event["type"] == "sessions_list"
     assert [(item["api_key_id"], item["mode"]) for item in event["sessions"]] == [(10, "MANUAL")]
+
+
+class Customer:
+    """The live Web Chat connection: everything sent here reaches the customer."""
+
+    def __init__(self):
+        self.history = []
+        self.received = []
+
+    async def show_user_input(self, text):
+        self.history.append({"role": "user", "content": text})
+        return list(self.history), "agent"
+
+    async def handle_new_item(self, _):
+        pass
+
+    async def stream_response(self, tokens, is_text=False):
+        self.received.append(("ai", tokens))
+
+    async def text_output_complete(self, output, **_):
+        self.history.append({"role": "assistant", "content": output.text})
+
+    async def send_audio_chunk(self, _):
+        self.received.append(("ai audio", None))
+
+    async def send_admin_message(self, text):
+        self.received.append(("staff", text))
+
+
+@pytest.fixture
+def web_ai(workspace, monkeypatch):
+    import httpx
+    import server
+
+    client, app, manager, _ = workspace
+    customer = Customer()
+    manager.active_helpers["live-10"] = customer
+    generating, answer = asyncio.Event(), asyncio.Event()
+    runs = []
+
+    class Stream:
+        text = "AI answer"
+
+        async def stream_events(self):
+            generating.set()
+            await answer.wait()
+            yield SimpleNamespace(data=SimpleNamespace(delta=self.text))
+
+    def stream_agent(*_):
+        runs.append(1)
+        return Stream()
+
+    monkeypatch.setattr(server, "session_manager", manager)
+    monkeypatch.setattr(server, "stream_agent", stream_agent)
+    monkeypatch.setattr(server, "execution_scope", lambda *_: nullcontext())
+    monkeypatch.setattr(server, "is_text_output", lambda event: True)
+    monkeypatch.setattr(server.intent_service, "analyze_and_update", AsyncMock())
+    workflow = server.Workflow(customer, "live-10")
+
+    async def staff(method, path, **kwargs):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            return await http.request(method, path, **kwargs)
+
+    return server, workflow, customer, staff, generating, answer, runs
+
+
+def test_t05_web_takeover_waits_for_the_streaming_answer_and_then_only_staff_reply(web_ai):
+    server, workflow, customer, staff, generating, answer, runs = web_ai
+
+    async def scenario():
+        ai = asyncio.create_task(server.respond(workflow, customer, "live-10", "question"))
+        await asyncio.wait_for(generating.wait(), 5)
+        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).status_code == 409, \
+            "the answer is already streaming to the customer, so the takeover waits"
+        assert (await staff("POST", CHAT + "/replies", json={"text": "too early"})).status_code == 409
+        answer.set()
+        await asyncio.wait_for(ai, 5)
+        assert customer.received == [("ai", "AI answer")]
+        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).json() == {"mode": "MANUAL"}
+        assert (await staff("POST", CHAT + "/replies", json={"text": "Staff here"})).json() == {"status": "sent"}
+        await server.respond(workflow, customer, "live-10", "after takeover")
+
+    asyncio.run(scenario())
+    assert customer.received == [("ai", "AI answer"), ("staff", "Staff here")]
+    assert len(runs) == 1, "a room an operator holds is not answered by AI"
+
+
+def test_t05_web_takeover_waits_for_the_spoken_answer(web_ai, monkeypatch):
+    from app import chat_media
+    import wave
+
+    server, workflow, customer, staff, _, answer, _ = web_ai
+    speaking, spoken = asyncio.Event(), asyncio.Event()
+    audio = BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setnchannels(1), wav.setsampwidth(2), wav.setframerate(24000), wav.writeframes(b"\0\0" * 4)
+
+    async def speech(_):
+        speaking.set()
+        await spoken.wait()
+        return audio.getvalue()
+
+    monkeypatch.setattr(chat_media, "speech", speech)
+    answer.set()
+
+    async def scenario():
+        ai = asyncio.create_task(server.respond(workflow, customer, "live-10", "question", speak=True))
+        await asyncio.wait_for(speaking.wait(), 5)
+        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).status_code == 409, \
+            "the audio of the answer has not been sent yet"
+        spoken.set()
+        await asyncio.wait_for(ai, 5)
+        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).status_code == 200
+        assert (await staff("POST", CHAT + "/replies", json={"text": "Staff here"})).status_code == 200
+
+    asyncio.run(scenario())
+    assert customer.received == [("ai", "AI answer"), ("ai audio", None), ("staff", "Staff here")]

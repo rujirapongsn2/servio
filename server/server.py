@@ -248,6 +248,31 @@ class Workflow(VoiceWorkflowBase):
              asyncio.create_task(intent_service.analyze_and_update(self.session_id, self.connection.history))
 
 
+async def respond(workflow: Workflow, connection: WebsocketHelper, session_id: str, user_input: str, *, speak=False):
+    """Streams the AI answer and, when asked, speaks it.
+
+    Web Chat sends the answer while it is generated, so a takeover is refused while the room is busy (the same 409
+    LINE and WhatsApp give while a send is in flight). A spoken answer keeps the room busy until its audio is sent.
+    """
+    live = session_manager.sessions.get(session_id)
+    # A room already with staff gets no AI answer, so nothing is spoken and staff replies are not held up.
+    holding = speak and live is not None and live.mode != "MANUAL"
+    if holding:
+        live.background_responses += 1
+    try:
+        async for new_output_tokens in workflow.run(user_input):
+            await connection.stream_response(new_output_tokens, is_text=True)
+        if speak and (live is None or holding):
+            from app.chat_media import speech
+            import io, wave
+            spoken = await speech(str(connection.history[-1].get('content', '')))
+            with wave.open(io.BytesIO(spoken)) as wav:
+                await connection.send_audio_chunk(VoiceStreamEventAudio(data=np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)))
+    finally:
+        if holding:
+            live.background_responses -= 1
+
+
 # In-memory store for pending stream tokens
 # Format: {token: timestamp}
 PENDING_STREAM_TOKENS: Dict[str, float] = {}
@@ -495,16 +520,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                     except (ValueError, OSError):
                         await websocket.send_json({'type': 'error', 'message': 'Invalid or unsupported attachment'})
                         continue
-                    async for new_output_tokens in workflow.run(user_input):
-                        await connection.stream_response(new_output_tokens, is_text=True)
-                    live = session_manager.sessions.get(session_id)
-                    if request.speak and (not live or live.mode != "MANUAL"):
-                        from app.chat_media import speech
-                        import io, wave
-                        spoken = await speech(str(connection.history[-1].get('content', '')))
-                        if not live or live.mode != "MANUAL":
-                            with wave.open(io.BytesIO(spoken)) as wav:
-                                await connection.send_audio_chunk(VoiceStreamEventAudio(data=np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)))
+                    await respond(workflow, connection, session_id, user_input, speak=request.speak)
                 elif is_new_text_message(message):
                     try:
                         user_input = process_inputs(message, connection)
@@ -960,6 +976,9 @@ async def admin_monitor_endpoint(
                         await websocket.send_json({"type": "admin_message.refused", "session_id": target_session_id,
                                                    "content": content, **refusal(decision)})
                         continue
+                    if target_session.operator_username is None:
+                        # Only the holder sends: writing in a released room takes it over, as the monitor has no separate claim.
+                        session_manager.set_mode(target_session_id, "MANUAL", operator=current_user)
                     target_session.operator_reply_in_progress = True
                     try:
                         await session_manager.send_to_user(target_session_id, content)

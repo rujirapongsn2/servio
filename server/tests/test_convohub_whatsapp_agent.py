@@ -1,5 +1,7 @@
 """P2.4.2 WhatsApp AI replies: binding a Workspace Team Agent, answering in AI mode, discarding stale answers."""
+import asyncio
 import json
+import threading
 import time
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -14,7 +16,7 @@ from app.omnichannel_consent import record_consent
 from app.orm_models import Admin
 from app.workspace_teams import WorkspaceTeam
 from test_convohub_whatsapp_send import (  # noqa: F401  hub and sender are fixtures
-    CUSTOMER, hub, inbound, outbound, post, sender, take_over, thread_id,
+    CUSTOMER, hub, inbound, outbound, post, postgres_only, sender, take_over, thread_id,
 )
 
 ROOT = "/api/admin/workspaces/1/whatsapp"
@@ -204,3 +206,106 @@ def test_the_newest_message_is_the_one_the_customer_sent_last(bot):
     assert post(api, account, texts(("wamid.OLD", "late delivery", 60))).json()["messages"] == 1
     assert model.await_count == 1, "a message delivered after a newer one is not answered on its own"
     assert len(meta.requests) == 1
+
+
+async def held_until(started, release):
+    started.set()
+    while not release.is_set():
+        await asyncio.sleep(0.01)
+
+
+def staff_reply(api, thread, text="Staff here"):
+    return api.post(f"{ROOT}/threads/{thread}/messages", json={"request_id": str(uuid4()), "text": text})
+
+
+def test_t05_whatsapp_takeover_during_generation_discards_the_answer_and_the_holder_replies(bot):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    api, _, get_db, account, meta, model = bot
+    inbound(api, account, "wamid.IN0")
+    thread = thread_id(get_db)
+    started, release = threading.Event(), threading.Event()
+
+    async def thinking(*_):
+        await held_until(started, release)
+        return LineAgentReply("Do not send this answer")
+
+    model.side_effect = thinking
+    with ThreadPoolExecutor(1) as pool:
+        incoming = pool.submit(inbound, api, account, "wamid.IN1")
+        try:
+            assert started.wait(5)
+            assert take_over(api, thread).json() == {"mode": "MANUAL"}, "staff take over while the AI is still generating"
+        finally:
+            release.set()
+        incoming.result(10)
+    assert sent_bodies(meta) == ["Agent answer"], "the answer started before the takeover never reaches Meta"
+    assert staff_reply(api, thread).json()["status"] == "accepted"
+    assert sent_bodies(meta) == ["Agent answer", "Staff here"]
+    assert [row.text for row in outbound(get_db)] == ["Agent answer", "Staff here"]
+
+
+def test_t05_whatsapp_takeover_waits_while_an_ai_answer_is_being_sent(bot, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    api, _, get_db, account, meta, _ = bot
+    inbound(api, account, "wamid.IN0")
+    thread = thread_id(get_db)
+    started, release = threading.Event(), threading.Event()
+    post_message = agent.send.post_message
+
+    async def slow_post(*args, **kwargs):
+        await held_until(started, release)
+        return await post_message(*args, **kwargs)
+
+    monkeypatch.setattr(agent.send, "post_message", slow_post)
+    with ThreadPoolExecutor(1) as pool:
+        incoming = pool.submit(inbound, api, account, "wamid.IN1")
+        try:
+            assert started.wait(5)
+            assert take_over(api, thread).status_code == 409, "the room cannot change hands while the AI answer may still go out"
+        finally:
+            release.set()
+        incoming.result(10)
+    monkeypatch.setattr(agent.send, "post_message", post_message)
+    assert take_over(api, thread).status_code == 200
+    assert staff_reply(api, thread).json()["status"] == "accepted"
+    assert sent_bodies(meta) == ["Agent answer", "Agent answer", "Staff here"]
+
+
+def wait_for_lock_waiter(db):
+    """Returns once another session waits on a row lock this session holds, so the race is set up, not timed."""
+    from sqlalchemy import text
+    for _ in range(200):
+        if db.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()")):
+            return
+        time.sleep(0.05)
+    raise AssertionError("the AI reply never waited for the row lock")
+
+
+@postgres_only
+def test_t05_whatsapp_ai_waiting_for_the_number_lock_sees_the_takeover(bot, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    api, _, get_db, account, meta, _ = bot
+    jobs = []
+    monkeypatch.setattr(agent, "reply_all", AsyncMock(side_effect=jobs.extend))
+    inbound(api, account, "wamid.IN1")
+    thread, channel = thread_id(get_db), account["numbers"][0]["channel_id"]
+    thinking, model = threading.Event(), agent.reply_workspace_team
+
+    async def answer(*args):
+        thinking.set()
+        return await model(*args)
+    monkeypatch.setattr(agent, "reply_workspace_team", answer)
+    with ThreadPoolExecutor(1) as pool:
+        with get_db() as db:
+            db.get(wa.WhatsAppNumber, channel, with_for_update=True)
+            answering = pool.submit(asyncio.run, agent.reply_with_agent(jobs[0]))
+            assert thinking.wait(10), "the AI read the room as AI before the takeover"
+            wait_for_lock_waiter(db)
+            room = db.get(wa.WhatsAppThread, thread)
+            room.operator_id, room.mode, room.generation = 1, "MANUAL", str(uuid4())
+        answering.result(10)
+    assert meta.requests == [], "an answer reserved after the takeover committed must not go out"
+    assert staff_reply(api, thread).json()["status"] == "accepted"
+    assert sent_bodies(meta) == ["Staff here"]
