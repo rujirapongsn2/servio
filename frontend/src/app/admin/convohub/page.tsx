@@ -8,6 +8,7 @@ import { ProductCarousel } from "@/components/ProductCarousel";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { useTeam } from "@/lib/team-context";
 import { ChannelRegistry, parseRegistryChannels, type RegistryChannel } from "./ChannelRegistry";
+import { WhatsAppSettings } from "./WhatsAppSettings";
 import { workflowRequest } from "@/lib/team-workflow";
 import { isRow, parseChannels, parseConversation, parseQueue, parseWhatsAppLink, whatsappMediaKind, type WhatsAppLink, type WhatsAppNumber } from "@/lib/convohub-inbox";
 import { findServioSticker, SERVIO_STICKERS, ServioSticker } from "@/components/messages/ServioSticker";
@@ -924,7 +925,10 @@ export default function ConvoHubPage() {
     </p>}
     {linked ? <InboxWorkspace key={`linked:${linked.teamId}:${linked.id}`} teamId={linked.teamId} sourceId={linked.id} target={linked.target} />
       : linkedLine ? <StandaloneLineInbox key={linkedLine.id} channel={linkedLine} initialTarget={lineTarget} startWithAttachments={openLineLibrary} />
-      : view === "registry" ? <ChannelRegistry onOpen={channel => go("registry", channel)} />
+      : view === "registry" ? <div className="space-y-8">
+        <ChannelRegistry onOpen={channel => go("registry", channel)} />
+        <WhatsAppSettings />
+      </div>
       : view === "inbox" ? <UnifiedInbox key={whatsappTarget ? whatsappRoomKey(whatsappTarget) : "inbox"} target={whatsappTarget ?? undefined}
         thai={th} locale={locale} openAttachments={channel => go("inbox", { ...channel, type: "line", source: null }, true)}
         renderChat={(room, revision, onBack, onRead, { anchor, onLatest }) => <Chat key={`${room.key}:${anchor ?? "latest"}`}

@@ -94,8 +94,8 @@ export function parseAttachmentList(value: unknown) {
 }
 
 export type WhatsAppNumber = {
-  key: string; workspaceId: number; channelId: number; accountId: number; name: string; label: string; enabled: boolean;
-  queuePath: string; threadsPath: string; templatesPath: string;
+  key: string; workspaceId: number; workspaceName: string; channelId: number; accountId: number; name: string; label: string;
+  enabled: boolean; role: string; queuePath: string; threadsPath: string; templatesPath: string;
 };
 
 /** Numbers from GET /whatsapp/channels. The queue lives under the number, but a room is addressed by thread alone. */
@@ -104,14 +104,15 @@ export function parseWhatsAppNumbers(value: unknown): WhatsAppNumber[] {
   return value.map((item: unknown) => {
     if (!isRow(item) || !isId(item.workspace_id) || !isId(item.channel_id) || !isId(item.account_id)
       || typeof item.name !== "string" || typeof item.account_name !== "string" || typeof item.enabled !== "boolean"
+      || typeof item.workspace_name !== "string" || typeof item.role !== "string"
       || !(item.display_phone_number === null || typeof item.display_phone_number === "string")) {
       throw new Error("Invalid WhatsApp number");
     }
     const root = `/workspaces/${item.workspace_id}/whatsapp`;
     const parts = [item.name, item.display_phone_number, item.account_name];
     const label = parts.filter((part, index) => part && parts.indexOf(part) === index).join(" · ");
-    return { key: `whatsapp:${item.channel_id}`, workspaceId: item.workspace_id, channelId: item.channel_id,
-      accountId: item.account_id, name: item.name, label, enabled: item.enabled,
+    return { key: `whatsapp:${item.channel_id}`, workspaceId: item.workspace_id, workspaceName: item.workspace_name,
+      channelId: item.channel_id, accountId: item.account_id, name: item.name, label, enabled: item.enabled, role: item.role,
       queuePath: `${root}/channels/${item.channel_id}/conversations`, threadsPath: `${root}/threads`,
       templatesPath: `${root}/accounts/${item.account_id}/templates` };
   });
