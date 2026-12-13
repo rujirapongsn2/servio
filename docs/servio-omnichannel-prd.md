@@ -244,7 +244,7 @@
 
 | Phase | สถานะ | เริ่มจาก | หลักฐานล่าสุด |
 |---|---|---|---|
-| P1 | In Progress | P1.1–P1.2 ผ่าน T01–T02 บนฐานทดสอบ ถัดไป P1.3 / T04 | 464808d, 111e944 · ดูบันทึกด้านล่าง |
+| P1 | In Progress | P1.1–P1.3 ผ่าน T01, T02, T04 บนฐานทดสอบ ถัดไป P1.4 / T03 | 464808d, 111e944, baaec69 · ดูบันทึกด้านล่าง |
 | P2 | Planned | P2.1 mapping หลังตกลง event contract | — |
 | P3 | Planned | P3.2 scope หลังตกลงสัญญาข้อมูล | — |
 | P4 | Planned | P4.1 schema และ fixture T07 | — |
@@ -312,3 +312,13 @@ schema, migration, config, feature flags, วิธี rollback:
 - PostgreSQL 15 ชั่วคราว ผ่าน 136/136 (5 deprecation warnings) ด้วยคำสั่ง pytest หัวข้อ 9 ทั้ง ConvoFlow และ ConvoHub ทดสอบติดตั้ง schema ซ้ำสองครั้งแล้ว ปิดฐานชั่วคราวแล้ว Frontend npm run test:regression ผ่าน 329/329 รวม 15 ConvoFlow tests, TypeScript, ESLint เฉพาะไฟล์ที่แก้ และ build ในสำเนาแยกผ่าน ไม่ได้ทดสอบ browser, E2E หรือ provider จริง ไม่มีการส่งจริงหรือแก้ฐานใช้งาน
 - **ก่อนเปิดใช้** ติดตั้งตาราง `convoflow_job_pages` ตาม [คู่มือติดตั้งและ rollback](convoflow-design.md) ก่อนอัปเดต worker และ backend ห้ามนำ worker เก่ากับใหม่มารับงานชุดเดียวกัน
 - **ถัดไป P1.3 / T04** เพิ่ม heartbeat, retry จำกัดจำนวนและ backoff, คิวตรวจงานล้มเหลว และทดสอบแย่ง claim จริงหลาย worker ให้ครอบคลุมจุดตัดหลังเรียกโมเดลหรือปลายทางก่อนบันทึกผล P1.2 ยังไม่กู้ผล AI ที่ไม่บันทึกหรือ retry งาน failed อัตโนมัติ ห้ามส่งซ้ำกรณีผลกำกวม รักษา T01–T02 และพฤติกรรมการถอยกลับเมื่อถอนสิทธิ์
+
+### Checkpoint 2026-12-13 · M1 / P1.3 · Codex
+
+- สาขา `codex/convohub-line` จาก `a3cade5` ถึง `baaec69` บันทึกในเครื่อง ยังไม่ push หรือ deploy ไม่มีไฟล์งานค้างหลัง commit เอกสาร ไม่แตะ `.claude/`
+- **T04 ผ่านบนฐานทดสอบ** [เทสต์](../server/tests/test_convoflow.py) ใช้สอง worker แข่งขันผ่าน PostgreSQL 15 มีผู้รับงานหนึ่งราย ทดสอบ heartbeat ระหว่างรอปลายทาง, API ตรวจ lease หมดขณะ worker หยุด, token เก่าใช้ต่อไม่ได้, เปลี่ยน revision ก่อนลองใหม่แล้วถูกระงับ และจำกัดการเข้าถึงคิวตาม Workflow
+- [Worker](../server/app/convoflow_worker.py) ต่อ lease 5 นาทีทุก 30 วินาที ลองใหม่เฉพาะกรณีกู้ได้หลัง 30 และ 120 วินาที จากนั้นส่งเข้าคิวตรวจสอบพร้อมรหัสสาเหตุ หน้า Workflow แสดงสถานะรอบล่าสุด แผงตารางเวลาแสดงคิวแบบอ่านอย่างเดียวครั้งละ 10 รายการ
+- จำลองการหยุดหลัง AI ก่อนบันทึก Run แล้วพักตรวจสอบ หากมี Run แล้วใช้ผลเดิมต่อ หากมี receipt แล้วใช้สถานะที่บันทึก กรณีหยุดระหว่างส่งเปลี่ยนจาก interrupted ใน P1.2 เป็น unconfirmed ไม่มีการส่งซ้ำในเทสต์ ป้องกันการเรียก AI ซ้ำโดยพักงานที่อาจเข้าขั้น AI แม้ยังไม่มีหลักฐานว่าเรียกจริง
+- pytest ตามหัวข้อ 9 เพิ่ม `--offline` ผ่าน 144/144 (5 warnings) ติดตั้ง schema ทับ P1.2 สองครั้งด้วย `DATABASE_AUTO_INIT=false .venv/bin/python -m scripts.install_convoflow_schema --apply` แล้วหยุด PostgreSQL ชั่วคราว Frontend `npm run test:regression` ผ่าน 330/330 ไม่มีข้ามหรือไม่ผ่าน TypeScript, ESLint เฉพาะส่วน และ build ในสำเนาแยกผ่าน ยังไม่ได้ทดสอบ browser, E2E, Docker stack, rollback หรือ provider จริง ใช้ปลายทางจำลองเท่านั้น
+- **ก่อนเปิดใช้** ทำตาม [คู่มือติดตั้งและ rollback](convoflow-design.md) เพิ่มคอลัมน์ Job ก่อนเปิดรุ่นใหม่ ห้ามผสม worker คนละรุ่น ยังไม่ได้แก้ฐานใช้งาน
+- **ถัดไป P1.4 / T03** เปลี่ยน baseline `test_late_slot_is_visible_in_schedule_history` ให้ครอบคลุมนโยบายรอบตกหล่น 08:00 → 08:06 และหยุดหลายวัน ตรวจ slot ไม่ซ้ำเมื่อมี worker สองตัว แยกเกณฑ์รอบล่าช้าออกจาก lease รักษา T01, T02, T04 ส่วนการแจ้งเตือนภายนอกเมื่อไม่มี worker รับงานและสุขภาพทั้งระบบอยู่ P1.5
