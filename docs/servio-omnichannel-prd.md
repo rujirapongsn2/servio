@@ -244,7 +244,7 @@
 
 | Phase | สถานะ | เริ่มจาก | หลักฐานล่าสุด |
 |---|---|---|---|
-| P1 | In Progress | P1.1–P1.3 ผ่าน T01, T02, T04 บนฐานทดสอบ ถัดไป P1.4 / T03 | 464808d, 111e944, baaec69 · ดูบันทึกด้านล่าง |
+| P1 | In Progress | P1.1–P1.4 ผ่าน T01–T04 บนฐานทดสอบ ถัดไป P1.5 | 464808d, 111e944, baaec69, 866e7be · ดูบันทึกด้านล่าง |
 | P2 | Planned | P2.1 mapping หลังตกลง event contract | — |
 | P3 | Planned | P3.2 scope หลังตกลงสัญญาข้อมูล | — |
 | P4 | Planned | P4.1 schema และ fixture T07 | — |
@@ -322,3 +322,12 @@ schema, migration, config, feature flags, วิธี rollback:
 - pytest ตามหัวข้อ 9 เพิ่ม `--offline` ผ่าน 144/144 (5 warnings) ติดตั้ง schema ทับ P1.2 สองครั้งด้วย `DATABASE_AUTO_INIT=false .venv/bin/python -m scripts.install_convoflow_schema --apply` แล้วหยุด PostgreSQL ชั่วคราว Frontend `npm run test:regression` ผ่าน 330/330 ไม่มีข้ามหรือไม่ผ่าน TypeScript, ESLint เฉพาะส่วน และ build ในสำเนาแยกผ่าน ยังไม่ได้ทดสอบ browser, E2E, Docker stack, rollback หรือ provider จริง ใช้ปลายทางจำลองเท่านั้น
 - **ก่อนเปิดใช้** ทำตาม [คู่มือติดตั้งและ rollback](convoflow-design.md) เพิ่มคอลัมน์ Job ก่อนเปิดรุ่นใหม่ ห้ามผสม worker คนละรุ่น ยังไม่ได้แก้ฐานใช้งาน
 - **ถัดไป P1.4 / T03** เปลี่ยน baseline `test_late_slot_is_visible_in_schedule_history` ให้ครอบคลุมนโยบายรอบตกหล่น 08:00 → 08:06 และหยุดหลายวัน ตรวจ slot ไม่ซ้ำเมื่อมี worker สองตัว แยกเกณฑ์รอบล่าช้าออกจาก lease รักษา T01, T02, T04 ส่วนการแจ้งเตือนภายนอกเมื่อไม่มี worker รับงานและสุขภาพทั้งระบบอยู่ P1.5
+
+### Checkpoint 2026-12-13 · M1 / P1.4 · Codex
+
+- สาขา `codex/convohub-line` จาก `ce71833` ถึง `866e7be` บันทึกในเครื่อง ยังไม่ push หรือ deploy ไม่มีไฟล์งานค้างหลัง commit เอกสาร ไม่แตะ `.claude/`
+- **T03 ผ่านบน PostgreSQL 15 ชั่วคราว** [ชุดทดสอบ](../server/tests/test_convoflow.py) จาก 7 กรณีแรกที่ล้มเหลวก่อนแก้เป็นผ่าน นัด 08:00 Asia/Bangkok เริ่ม 08:06 และจำลองพลาด 3 รอบ ใช้ worker สองตัวพร้อมกัน ได้ 3 slot ไม่ซ้ำ จำนวนการส่งไปปลายทางจำลองตาม backfill / run_once / coalesce / skip เท่ากับ 3 / 1 / 1 / 0 เมื่อผลครบ หาก AI จำลองอ่านเพียงข้อความแรกของรอบรวม ได้ partial และไม่ส่ง
+- [Scheduler](../server/app/convoflow_schedule_types.py) ใช้ช่วง [เริ่ม, สิ้นสุด) สิ้นสุดตามกำหนดเดิม run_once ใช้เฉพาะรอบล่าสุด coalesce รวมเฉพาะช่วงที่พลาดโดยไม่ดึงข้อมูลในช่องว่างรายสัปดาห์ เกณฑ์ข้ามตั้งแต่ 5 นาทีแยกจาก lease เลิกข้ามเพราะรอบก่อนยังทำงาน ให้ต่อคิวตามลำดับแม้รอ retry ประวัติแสดงเหตุผลและรอบที่รวมทีละ 10 รายการ เมื่อเปลี่ยนตารางก่อน worker กลับมา บันทึกข้ามรอบเดิมตามสิทธิ์ที่หมดไป
+- **ก่อนเปิดใช้** ทำตาม [คู่มือติดตั้งและ rollback](convoflow-design.md) เพิ่ม missed_policy, slot_reason, merged_into_at ก่อนอัปเดตบริการ ตารางเดิมใช้ skip ต่อไป ตารางใหม่ผ่าน API ใช้ backfill โดยปริยาย อาจส่งหลายรายงานเมื่อเปิดส่งจริง ห้ามผสม worker คนละรุ่น
+- pytest ตามหัวข้อ 9 เพิ่ม `--offline` ผ่าน 157/157 (5 deprecation warnings) ทดสอบพิมพ์ DDL และรัน `DATABASE_AUTO_INIT=false .venv/bin/python -m scripts.install_convoflow_schema --apply` บน schema P1.3 สองครั้ง ตรวจค่าเริ่มต้น skip แล้วปิดฐานชั่วคราว Frontend `npm run test:regression` ผ่าน 331/331 ไม่มีข้ามหรือไม่ผ่าน TypeScript, ESLint เฉพาะไฟล์ที่แก้, build ในสำเนาแยก และ git diff --check ผ่าน ยังไม่ได้ทดสอบ browser, E2E, Docker stack, rollback หรือ provider จริง ไม่มีการส่งจริงหรือแก้ฐานใช้งาน
+- **ถัดไป P1.5** เพิ่มประวัติ revision และผู้ให้สิทธิ์ต่อ run เชื่อม audit จาก trigger ถึง delivery เพิ่มการตรวจสุขภาพและเตือนจากภายนอกแม้ worker ทุกตัวหยุด ตรวจวิธีเริ่มใน Docker และ Dev รักษา T01–T04 ก่อนปิด P1
