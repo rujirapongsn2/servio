@@ -1,15 +1,21 @@
-"""WhatsApp conversations for staff (PRD P2.4.1): queue, history, takeover and read markers.
+"""WhatsApp conversations for staff (PRD P2.4.1, P2.4.2): queue, history, takeover, read markers and response mode.
 
 The shapes match the LINE registry inbox so the unified inbox can render both. Only the operator who took a
 conversation over may send to it. Taking over, releasing and sending all lock the number's row, so a reply is never
 reserved after another operator took the conversation.
+
+A room answers with AI when its number is connected to a Workspace Team Agent and nobody took the room over or set it
+to manual. Taking over or returning the room to AI renews its generation, and binding a team or editing it renews
+the agent's, so an AI answer started before a handover is discarded even when the room is back on AI.
 """
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import ForeignKey, func, select
+from sqlalchemy import ForeignKey, String, func, select
 from sqlalchemy.orm import Mapped, aliased, mapped_column
 
 from app.auth import get_current_user
@@ -23,6 +29,7 @@ from app.convohub_whatsapp_send import conversation
 from app.db_config import get_db
 from app.omnichannel import CAPABILITIES
 from app.orm_models import Admin
+from app.workspace_teams import TeamDraft, WorkspaceTeam, bindable_teams
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/whatsapp", tags=["convohub"])
 REPLIERS = frozenset({"owner", "manager", "operator"})
@@ -37,6 +44,41 @@ class WhatsAppRead(RegistryBase):
     thread_id: Mapped[int] = mapped_column(ForeignKey(WhatsAppThread.id, ondelete="CASCADE"), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey(Admin.id, ondelete="CASCADE"), primary_key=True)
     last_seen_id: Mapped[int]
+
+
+class WhatsAppAgent(RegistryBase):
+    __tablename__ = "servio_workspace_whatsapp_agents"
+
+    channel_id: Mapped[int] = mapped_column(ForeignKey(WhatsAppNumber.channel_id, ondelete="CASCADE"), primary_key=True)
+    team_id: Mapped[int] = mapped_column(ForeignKey(WorkspaceTeam.id, ondelete="CASCADE"), index=True)
+    generation: Mapped[str] = mapped_column(String(36))
+
+
+@dataclass(frozen=True)
+class ActiveAgent:
+    team_id: int
+    generation: str
+    team: TeamDraft
+
+
+def active_agent(db, channel_id: int, *, lock_team: bool = False) -> ActiveAgent | None:
+    """The Team Agent answering on this number, if it is still bound and usable. Its generation changes with the
+    binding and with every edit of the team."""
+    link = db.get(WorkspaceChannel, channel_id)
+    binding = db.get(WhatsAppAgent, channel_id)
+    if link is None or binding is None:
+        return None
+    query = bindable_teams(link).where(WorkspaceTeam.id == binding.team_id)
+    team = db.scalar(query.with_for_update() if lock_team else query)
+    if team is None:
+        return None
+    return ActiveAgent(team.id, f"{binding.generation}:{team.revision}", TeamDraft(name=team.name, members=team.members))
+
+
+def response_mode(db, thread: WhatsAppThread, agent: ActiveAgent | None) -> Literal["AI", "MANUAL"]:
+    if agent is None or thread.mode == "MANUAL" or current_operator(db, thread) is not None:
+        return "MANUAL"
+    return "AI"
 
 
 class ModeChange(BaseModel):
@@ -103,10 +145,12 @@ def queue(workspace_id: int, channel_id: int, before: int | None = Query(None, g
         if before:
             query = query.where(WhatsAppMessage.id < before)
         rows = list(db.execute(query.order_by(WhatsAppMessage.id.desc()).limit(PAGE + 1)))
+        agent = active_agent(db, channel_id)
         items = []
         for thread, _, at, text, waiting_count, unread_count in rows[:PAGE]:
             operator = current_operator(db, thread)
-            items.append({"id": thread.id, "mode": "MANUAL", "operator": operator.username if operator else None,
+            items.append({"id": thread.id, "mode": response_mode(db, thread, agent),
+                          "operator": operator.username if operator else None,
                           "last_message": text, "last_at": public_time(at), "title": title(thread),
                           "source_kind": "user", "waiting_count": waiting_count, "unread_count": unread_count})
         return {"items": items, "next_before": rows[PAGE - 1][1] if len(rows) > PAGE else None}
@@ -140,8 +184,12 @@ def history(workspace_id: int, thread_id: int, before: int | None = Query(None, 
         senders = {row.sender_id for row, _ in page if row.sender_id}
         names = dict(db.execute(select(Admin.id, Admin.username).where(Admin.id.in_(senders))).tuples().all()) if senders else {}
         closes = window_closes_at(db, thread.id)
-        return {"mode": "MANUAL", "operator": operator.username if operator else None,
-                "can_operate": role in REPLIERS, "can_enable_ai": False,
+        agent = active_agent(db, thread.channel_id)
+        mode = response_mode(db, thread, agent)
+        return {"mode": mode, "operator": operator.username if operator else None,
+                "can_operate": role in REPLIERS,
+                "can_enable_ai": bool(role in REPLIERS and agent and mode == "MANUAL"
+                                      and (operator is None or operator.id == actor.id)),
                 "can_reply": role in REPLIERS and operator is not None and operator.id == actor.id,
                 "title": title(thread), "source_kind": "user", "note_count": 0,
                 "window_closes_at": public_time(closes) if closes else None,
@@ -171,10 +219,11 @@ def operating(db, workspace_id: int, thread_id: int, user: str):
 def take_over(workspace_id: int, thread_id: int, action: ModeChange, user: str = Depends(get_current_user)):
     with get_db() as db:
         actor, thread = operating(db, workspace_id, thread_id, user)
-        if action.mode == "AI":
+        if action.mode == "AI" and active_agent(db, thread.channel_id) is None:
             raise HTTPException(409, "No AI agent is connected to this WhatsApp number")
-        thread.operator_id = actor.id
-    return {"mode": "MANUAL"}
+        thread.operator_id = actor.id if action.mode == "MANUAL" else None
+        thread.mode, thread.generation = action.mode, str(uuid4())
+    return {"mode": action.mode}
 
 
 @router.delete("/threads/{thread_id}/operator")
@@ -182,6 +231,7 @@ def release(workspace_id: int, thread_id: int, user: str = Depends(get_current_u
     with get_db() as db:
         _, thread = operating(db, workspace_id, thread_id, user)
         thread.operator_id = None
+        thread.mode = "MANUAL"
     return {"mode": "MANUAL"}
 
 

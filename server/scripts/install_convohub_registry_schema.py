@@ -7,7 +7,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.convohub_whatsapp_send import WhatsAppTemplate  # noqa: F401  registers the template table
-from app.convohub_whatsapp_inbox import WhatsAppRead  # noqa: F401  registers the read-marker table
+from app.convohub_whatsapp_inbox import WhatsAppAgent, WhatsAppRead  # noqa: F401  registers inbox tables
 from app.omnichannel_consent import ContactConsent  # noqa: F401  registers the consent table
 from app.omnichannel_ledger import RegistryBase
 
@@ -38,6 +38,11 @@ UPGRADES = (
     END $$""",
     # P2.4.1: the operator who took a WhatsApp conversation over.
     "ALTER TABLE convohub_whatsapp_threads ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES admins(id) ON DELETE SET NULL",
+    # P2.4.2: per-room response mode and state generation for WhatsApp AI replies.
+    "ALTER TABLE convohub_whatsapp_threads ADD COLUMN IF NOT EXISTS mode VARCHAR(6)",
+    "ALTER TABLE convohub_whatsapp_threads ADD COLUMN IF NOT EXISTS generation VARCHAR(36)",
+    # Rooms taken over before modes existed stay with people, even if the holder later loses access.
+    "UPDATE convohub_whatsapp_threads SET mode = 'MANUAL' WHERE operator_id IS NOT NULL AND mode IS NULL",
 )
 
 
