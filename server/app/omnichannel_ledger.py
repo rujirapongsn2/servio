@@ -14,7 +14,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.convohub_line_attachments import LineAttachment
 from app.convohub_registry import HubChannel, RegistryBase, WorkspaceChannel, WorkspaceWebSource
 from app.convohub_registry_line import HubLineMessage, HubLineThread, WorkspaceLineReplyTeam
-from app.convohub_whatsapp import WhatsAppMessage, WhatsAppNumber, WhatsAppThread
+from app.convohub_whatsapp import WhatsAppMessage, WhatsAppNumber, WhatsAppThread, delivery_status
 from app.convosight import COUNT_KEYS, report_ledger, utc_now, web_clock
 from app.omnichannel import ChannelType, ConversationEvent, MessageType
 from app.orm_models import Admin, Conversation, ConversationMessage
@@ -163,9 +163,10 @@ def whatsapp_event(scope: ScopedChannel, row) -> ConversationEvent:
         conversation_id=str(message.thread_id), event_key=f"whatsapp:{message.id}",
         source_table=WhatsAppMessage.__tablename__, source_id=message.id,
         provider_event_id=message.wamid, message_id=message.wamid, customer_ref=row.wa_id,
-        sender_type="customer" if inbound else "ai", operator_id=None, agent_ref=None,
+        sender_type="customer" if inbound else "operator" if message.sender_id else "ai",
+        operator_id=None if inbound else message.sender_id, agent_ref=None,
         message_type=message.message_type, occurred_at=message.occurred_at,
-        received_at=message.received_at if inbound else None, reply_to=None, delivery_status=message.status,
+        received_at=message.received_at if inbound else None, reply_to=None, delivery_status=delivery_status(message),
         metadata={"media": message.media} if message.media else {},
     )
 

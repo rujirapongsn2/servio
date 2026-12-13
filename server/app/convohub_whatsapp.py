@@ -5,7 +5,7 @@ Sending, media download and templates belong to P2.3.
 """
 import asyncio
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
 import json
 import os
@@ -78,12 +78,18 @@ class WhatsAppThread(RegistryBase):
 
 class WhatsAppMessage(RegistryBase):
     __tablename__ = "convohub_whatsapp_messages"
-    __table_args__ = (UniqueConstraint("channel_id", "wamid"),)
+    __table_args__ = (
+        UniqueConstraint("channel_id", "wamid"),
+        UniqueConstraint("channel_id", "request_id", name="uq_convohub_whatsapp_messages_request"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     channel_id: Mapped[int] = mapped_column(ForeignKey(WhatsAppNumber.channel_id, ondelete="CASCADE"))
     thread_id: Mapped[int] = mapped_column(ForeignKey(WhatsAppThread.id, ondelete="CASCADE"), index=True)
-    wamid: Mapped[str] = mapped_column(String(128))
+    # NULL while an outbound send is reserved and Meta has not returned its id.
+    wamid: Mapped[str | None] = mapped_column(String(128))
+    request_id: Mapped[str | None] = mapped_column(String(36))
+    sender_id: Mapped[int | None]
     role: Mapped[str] = mapped_column(String(12))
     message_type: Mapped[str] = mapped_column(String(16))
     text: Mapped[str] = mapped_column(Text)
@@ -140,6 +146,15 @@ class NumberDraft(BaseModel):
 
 def now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# A send reservation older than this whose call never finished counts as unconfirmed, for every reader.
+SEND_WINDOW = timedelta(seconds=60)
+
+
+def delivery_status(message: "WhatsAppMessage") -> str:
+    stale = message.status == "sending" and now() - message.occurred_at >= SEND_WINDOW
+    return "unconfirmed" if stale else message.status
 
 
 def cipher() -> Fernet:

@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
+from app.convohub_whatsapp_send import WhatsAppTemplate  # noqa: F401  registers the template table
 from app.omnichannel_consent import ContactConsent  # noqa: F401  registers the consent table
 from app.omnichannel_ledger import RegistryBase
 
@@ -22,6 +23,16 @@ UPGRADES = (
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_convohub_channels_kind') THEN
         ALTER TABLE convohub_channels ADD CONSTRAINT ck_convohub_channels_kind
           CHECK (kind IN ('team_agent', 'line', 'facebook', 'whatsapp'));
+      END IF;
+    END $$""",
+    # P2.3.2: outbound rows are reserved before Meta returns a wamid, and are deduplicated by request_id.
+    "ALTER TABLE convohub_whatsapp_messages ALTER COLUMN wamid DROP NOT NULL",
+    "ALTER TABLE convohub_whatsapp_messages ADD COLUMN IF NOT EXISTS request_id VARCHAR(36)",
+    "ALTER TABLE convohub_whatsapp_messages ADD COLUMN IF NOT EXISTS sender_id INTEGER",
+    """DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_convohub_whatsapp_messages_request') THEN
+        ALTER TABLE convohub_whatsapp_messages ADD CONSTRAINT uq_convohub_whatsapp_messages_request
+          UNIQUE (channel_id, request_id);
       END IF;
     END $$""",
 )
