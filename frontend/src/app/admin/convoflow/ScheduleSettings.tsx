@@ -46,7 +46,7 @@ const initial: Schedule = {
 };
 const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm";
 
-function reasonLabel(reason: string | null, tr: Translate) {
+export function reasonLabel(reason: string | null, tr: Translate) {
   switch (reason) {
     case "backfill": return tr("ย้อนหลังตามเวลาเดิม", "Backfilled");
     case "run_once": return tr("เฉพาะรอบล่าสุด", "Latest slot only");
@@ -189,7 +189,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
       <summary className="cursor-pointer font-medium">{title}</summary>
       <ul className="divide-y divide-border">
         {rows.map(item => <li key={item.id} className="flex flex-wrap items-center gap-2 py-2">
-          <span>{scheduleDate(item.at)}</span>
+          <span>Job #{item.id} · {scheduleDate(item.at)}</span>
           <span className={runTone(item.status)}>{runLabel(item.status, tr)}</span>
           {item.mergedInto ? <span>→ {scheduleDate(item.mergedInto)}</span> : <span>{reasonLabel(item.reason, tr)}</span>}
           {item.failures > 0 && <span>{tr(`ล้มเหลว ${item.failures} ครั้ง`, `${item.failures} failures`)}</span>}

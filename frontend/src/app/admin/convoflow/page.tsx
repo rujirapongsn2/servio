@@ -15,6 +15,7 @@ import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 
 import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
+import { AuditHistory, WorkerHealth } from "./Operations";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
 import { workflowIssues } from "./readiness";
@@ -1418,6 +1419,7 @@ function Editor({ initial, channels, onBack, onSaved, tr, locale, scope, workspa
     </>}
     {panel !== "editor" && <div className="grid gap-3 p-3 sm:p-4">
     {panel === "files" && saved && <ArtifactHistory key={saved.id} workflowId={saved.id} latestRunId={lastRun?.id} date={date} tr={tr} />}
+    {panel === "runs" && saved && <AuditHistory key={saved.id} workflowId={saved.id} runId={lastRun?.id} tr={tr} date={date} />}
     {panel === "runs" && recent.length > 0 && <label className="grid w-fit max-w-full gap-1 text-sm">
       {tr("รอบการทำงานล่าสุด", "Recent runs")}
       <select className={control} value={lastRun?.id ?? ""} disabled={loadingRun} onChange={event => {
@@ -1596,6 +1598,7 @@ export default function ConvoFlowPage() {
         <WorkspaceDestinations key={`${workspace.id}:${createChannel}`} workspaceId={workspace.id}
           channelId={Number(createChannel)} tr={tr} />}
     </div>}
+    {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
     {deleteError && <p role="alert" className="text-sm text-danger">{deleteError}</p>}
     {failed ? <p role="alert">{tr("เปิด ConvoFlow ไม่สำเร็จ", "Could not open ConvoFlow.")}</p>
       : loading ? <p role="status">{tr("กำลังโหลด", "Loading…")}</p>

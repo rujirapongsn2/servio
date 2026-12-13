@@ -88,6 +88,8 @@ services:
       - EMBEDDING_CHUNK_OVERLAP_CHARS=${EMBEDDING_CHUNK_OVERLAP_CHARS:-200}
       - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-voice_agents}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - CONVOFLOW_WORKER_ENABLED=${CONVOFLOW_WORKER_ENABLED:-false}
+      - CONVOFLOW_MONITOR_ENABLED=${CONVOFLOW_MONITOR_ENABLED:-true}
       - UV_CACHE_DIR=/tmp/uv_cache
     volumes:
       - ./server/data:/app/data:rw

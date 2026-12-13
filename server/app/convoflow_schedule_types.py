@@ -62,6 +62,7 @@ class Job(Base):
     workflow_id: Mapped[int] = mapped_column(ForeignKey("convoflow_workflows.id", ondelete="CASCADE"), index=True)
     revision: Mapped[int]
     generation: Mapped[str] = mapped_column(String(32))
+    actor_id: Mapped[int | None]
     due_at: Mapped[datetime]
     slot_reason: Mapped[str | None] = mapped_column(String(32))
     merged_into_at: Mapped[datetime | None]
@@ -75,6 +76,40 @@ class Job(Base):
     failure_reason: Mapped[str | None] = mapped_column(String(48))
     model_started: Mapped[bool] = mapped_column(default=False, server_default=false())
     run_id: Mapped[int | None] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="SET NULL"))
+
+
+class WorkerPulse(Base):
+    """Latest successful check-in across workers sharing this queue."""
+
+    __tablename__ = "convoflow_worker_pulse"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    seen_at: Mapped[datetime]
+
+
+class AuditEvent(Base):
+    """Append-only execution metadata. Never persist payloads, credentials or exception text."""
+
+    __tablename__ = "convoflow_audit_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workflow_id: Mapped[int] = mapped_column(ForeignKey("convoflow_workflows.id", ondelete="CASCADE"), index=True)
+    revision: Mapped[int]
+    actor_id: Mapped[int | None]
+    job_id: Mapped[int | None] = mapped_column(index=True)
+    run_id: Mapped[int | None] = mapped_column(index=True)
+    at: Mapped[datetime]
+    due_at: Mapped[datetime | None]
+    stage: Mapped[str] = mapped_column(String(24))
+    node_id: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32))
+    reason: Mapped[str | None] = mapped_column(String(48))
+
+
+def audit_job(db, job, at, stage):
+    db.add(AuditEvent(workflow_id=job.workflow_id, revision=job.revision, actor_id=job.actor_id,
+                      job_id=job.id, run_id=job.run_id, at=at, due_at=job.due_at, stage=stage,
+                      status=job.status, reason=job.slot_reason if stage == "schedule" else job.failure_reason))
 
 
 class JobPage(Base):
@@ -117,7 +152,7 @@ LATE_AFTER = timedelta(minutes=5)
 ACTIVE = ("queued", "running", "retrying")
 
 
-def record_slots(db, schedule: Schedule, now: datetime, *, retiring=False):
+def record_slots(db, schedule: Schedule, now: datetime, *, owner_id, retiring=False):
     """Advance the locked schedule and record each civil-time slot in the same transaction."""
     if not schedule.enabled or schedule.next_at is None or schedule.next_at > now:
         return
@@ -134,6 +169,7 @@ def record_slots(db, schedule: Schedule, now: datetime, *, retiring=False):
         Job.workflow_id == schedule.workflow_id, Job.status.in_(ACTIVE)).limit(1)) is not None
     policy = schedule.missed_policy
     latest = slots[-1]
+    jobs = []
     for slot in slots:
         late = slot <= now - LATE_AFTER
         status, reason, target = "queued", "wait_previous" if busy else None, None
@@ -147,5 +183,10 @@ def record_slots(db, schedule: Schedule, now: datetime, *, retiring=False):
             status, reason, target = "merged", "merged_into", latest
         elif late or (len(slots) > 1 and policy != "skip"):
             reason = policy
-        db.add(Job(workflow_id=schedule.workflow_id, revision=schedule.revision, generation=schedule.generation,
-                   due_at=slot, deliver=schedule.deliver, status=status, slot_reason=reason, merged_into_at=target))
+        jobs.append(Job(actor_id=schedule.run_as_id or owner_id, workflow_id=schedule.workflow_id,
+                        revision=schedule.revision, generation=schedule.generation, due_at=slot,
+                        deliver=schedule.deliver, status=status, slot_reason=reason, merged_into_at=target))
+    db.add_all(jobs)
+    db.flush()
+    for job in jobs:
+        audit_job(db, job, now, "schedule")

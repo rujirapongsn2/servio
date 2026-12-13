@@ -9,16 +9,21 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from app.convoflow import Run, StepRun, Workflow, WorkspaceWorkflow
 from app.convoflow_action import WorkspaceDestination
 from app.convoflow_artifacts import ArtifactFile
-from app.convoflow_schedule_types import Delivery, Job, JobPage, Schedule
+from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Schedule, WorkerPulse
 
 TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, StepRun.__table__, Schedule.__table__, Job.__table__,
-          JobPage.__table__, Delivery.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__]
+          JobPage.__table__, Delivery.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__,
+          AuditEvent.__table__, WorkerPulse.__table__]
 SCHEDULE_ACTOR_UPGRADE = (
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS run_as_id INTEGER REFERENCES admins(id) ON DELETE SET NULL"
 )
 
 
 QUEUE_UPGRADES = [
+    "ALTER TABLE convoflow_audit_events ADD COLUMN IF NOT EXISTS node_id VARCHAR(64)",
+    "ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
+    "ALTER TABLE convoflow_step_runs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
+    "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS missed_policy VARCHAR(16) NOT NULL DEFAULT 'skip'",
 ] + [
     "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS " + column for column in (

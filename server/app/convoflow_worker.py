@@ -14,7 +14,10 @@ from app.convoflow import (
     BatchClaim, BatchPaused, Run, Workflow, WorkspaceWorkflow, build_run, deliver_run, now_utc,
     owned, require_editor, run_info,
 )
-from app.convoflow_schedule_types import ACTIVE, LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, record_slots
+from app.convoflow_monitor import pulse
+from app.convoflow_schedule_types import (
+    ACTIVE, LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, audit_job, record_slots,
+)
 from app.database import is_operator_only_user
 from app.db_config import get_db
 from app.orm_models import Admin
@@ -30,6 +33,7 @@ DELIVERY_OUTCOME = {
 def _release(db, job, status, reason=None):
     job.status, job.failure_reason = status, reason
     job.claim_token = None
+    audit_job(db, job, now_utc(), "job")
     if status != "retrying":
         job.retry_at = None
     if status not in {"queued", "retrying"}:
@@ -71,11 +75,13 @@ def enqueue_due(now):
                 _release(db, job, "interrupted", "legacy_claim")
             else:
                 _recover(db, job, now, "lease_expired")
-        due = db.scalars(select(Schedule).join(Workflow, Workflow.id == Schedule.workflow_id)
+        due = db.execute(select(Schedule, Workflow.owner_id, WorkspaceWorkflow.workflow_id)
+                         .join(Workflow, Workflow.id == Schedule.workflow_id)
+                         .outerjoin(WorkspaceWorkflow, Workflow.id == WorkspaceWorkflow.workflow_id)
                          .where(Schedule.enabled.is_(True), Schedule.next_at <= now)
                          .order_by(Schedule.next_at).limit(20).with_for_update(of=Schedule, skip_locked=True)).all()
-        for schedule in due:
-            record_slots(db, schedule, now)
+        for schedule, owner_id, scoped_id in due:
+            record_slots(db, schedule, now, owner_id=None if scoped_id else owner_id)
 
 
 def claim(now) -> BatchClaim | None:
@@ -89,11 +95,13 @@ def claim(now) -> BatchClaim | None:
         job = db.scalar(select(Job).where(~pending, or_(
             Job.status == "queued", and_(Job.status == "retrying", Job.retry_at <= now),
         )).order_by(Job.due_at, Job.id).limit(1).with_for_update(skip_locked=True))
+        pulse(db, now)
         if job is None:
             return None
         job.status, job.started_at, job.heartbeat_at = "running", now, now
         job.retry_at, job.failure_reason = None, None
         job.claim_token = uuid4().hex
+        audit_job(db, job, now, "claim")
         return BatchClaim(job.id, job.claim_token)
 
 
@@ -105,7 +113,10 @@ def _active(batch, now):
 def heartbeat(batch: BatchClaim, now) -> bool:
     with get_db() as db:
         result = db.execute(update(Job).where(*_active(batch, now), Job.heartbeat_at <= now).values(heartbeat_at=now))
-        return result.rowcount == 1
+        if result.rowcount == 1:
+            pulse(db, now)
+            return True
+        return False
 
 
 @contextmanager
@@ -143,6 +154,8 @@ def _execute(batch):
         generation = job.generation
         scoped = db.get(WorkspaceWorkflow, workflow_id) is not None
         actor_id = schedule.run_as_id if scoped else workflow.owner_id
+        if job.actor_id is not None and job.actor_id != actor_id:
+            raise HTTPException(403, "Schedule authority changed.")
         actor = db.get(Admin, actor_id) if actor_id is not None else None
         if actor is None:
             raise HTTPException(403, "Schedule account no longer exists.")

@@ -142,3 +142,21 @@ test("missed slot settings preserve supported policies and keep legacy schedules
   assert.equal(model.runLabel(rows[0].status, th => th), "รวมรอบ");
   assert.equal(rows[1].status, "lease_expired");
 });
+
+test("worker health requires a valid heartbeat for healthy status", () => {
+  const state = { status: "missing", required: true, oldest_at: "2026-12-13T01:00:00Z", last_seen_at: null };
+  assert.equal(model.parseHealth(state).oldest, state.oldest_at);
+  assert.throws(() => model.parseHealth({ ...state, status: "healthy" }));
+  assert.equal(model.parseHealth({ ...state, status: "stale", last_seen_at: state.oldest_at }).status, "stale");
+  assert.throws(() => model.parseHealth({ ...state, status: "unknown" }));
+});
+
+test("audit preserves execution references and discards extra fields", () => {
+  const event = { id: 4, revision: 2, stage: "delivery", status: "sent", at: "2026-12-13T01:00:00Z",
+    actor_id: 3, run_id: 7, job_id: 8, token: "private" };
+  const [row] = model.parseAudit({ more: false, events: [event] }).events;
+  assert.deepEqual([row.job, row.run, row.actor, row.revision], [8, 7, 3, 2]);
+  assert.equal(row.token, undefined);
+  assert.equal(model.runLabel(row.status, th => th), "ส่งแล้ว");
+  assert.equal(model.runTone("rejected"), "text-danger");
+});

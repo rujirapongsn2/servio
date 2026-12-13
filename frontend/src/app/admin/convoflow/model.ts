@@ -287,6 +287,11 @@ export function runLabel(status: string, tr: (th: string, en: string) => string)
     case "lease_expired": return tr("Worker ขาดการติดต่อ", "Worker heartbeat lost");
     case "retrying": return tr("รอลองใหม่", "Retry scheduled");
     case "dead_letter": return tr("รอตรวจสอบ", "Needs review");
+    case "started": return tr("เริ่มแล้ว", "Started");
+    case "preview": return tr("ตัวอย่าง", "Preview");
+    case "sending": return tr("กำลังส่ง", "Sending");
+    case "sent": return tr("ส่งแล้ว", "Sent");
+    case "rejected": return tr("ปลายทางปฏิเสธ", "Rejected");
     case "queued": return tr("รอรัน", "Queued");
     case "running": return tr("กำลังรัน", "Running");
     case "succeeded": return tr("สำเร็จ", "Completed");
@@ -308,11 +313,11 @@ export function runLabel(status: string, tr: (th: string, en: string) => string)
 export function runTone(status: string) {
   switch (status) {
     case "lease_expired": case "dead_letter":
-    case "failed": case "blocked": case "interrupted": case "delivery_failed":
+    case "rejected": case "failed": case "blocked": case "interrupted": case "delivery_failed":
       return "text-danger";
     case "retrying": case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
       return "text-amber-800 dark:text-amber-300";
-    case "succeeded": return "text-success";
+    case "sent": case "succeeded": return "text-success";
     default: return "text-fg-2";
   }
 }
@@ -640,5 +645,31 @@ export function arrangeSteps(graph: Definition, heights: Partial<Record<string, 
   return { ...graph, nodes: graph.nodes.map(node => {
     const { depth, lane } = placed.get(node.id)!;
     return direction === "right" ? { ...node, x: depth * COLUMN, y: lane } : { ...node, x: lane, y: rowTop[depth] ?? 0 };
+  }) };
+}
+
+export function parseHealth(value: unknown) {
+  if (!isRow(value) || typeof value.required !== "boolean" || typeof value.status !== "string"
+    || !["missing", "stale", "healthy", "expired", "overdue"].includes(value.status)) throw new Error("Invalid health");
+  const timestamp = (raw: unknown) => {
+    if (raw === null) return null;
+    if (typeof raw !== "string" || !Number.isFinite(Date.parse(raw))) throw new Error("Invalid time");
+    return raw;
+  };
+  const seen = timestamp(value.last_seen_at);
+  if (!seen && value.status === "healthy") throw new Error("Missing heartbeat");
+  return { status: value.status, required: value.required, seen, oldest: timestamp(value.oldest_at) };
+}
+
+export function parseAudit(value: unknown) {
+  if (!isRow(value) || !Array.isArray(value.events) || typeof value.more !== "boolean") throw new Error("Invalid history");
+  return { more: value.more, events: value.events.map(row => {
+    if (!isRow(row) || !id(row.id) || !id(row.revision) || typeof row.stage !== "string"
+      || typeof row.status !== "string" || typeof row.at !== "string") throw new Error("Invalid event");
+    return { id: row.id, revision: row.revision, stage: row.stage, status: row.status, at: row.at,
+      node: typeof row.node_id === "string" ? row.node_id : null,
+      due: typeof row.due_at === "string" ? row.due_at : null, reason: typeof row.reason === "string" ? row.reason : null,
+      actor: id(row.actor_id) ? row.actor_id : null, job: id(row.job_id) ? row.job_id : null,
+      run: id(row.run_id) ? row.run_id : null };
   }) };
 }

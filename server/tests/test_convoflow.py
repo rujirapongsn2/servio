@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 from app import admin_routes, convoflow, convoflow_action, convoflow_worker
 from app.convoflow_action import WorkspaceDestination
 from app.convoflow_artifacts import ArtifactFile, MIME_TYPES
-from app.convoflow_schedule_types import Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence
+from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Schedule, ScheduleInput, WorkerPulse, next_occurrence
 from app.auth import create_access_token
 from server import enforce_admin_scope
 from app.convohub_registry import Workspace, WorkspaceAccess, WorkspaceChannel, HubChannel, HubGrant, HubLineAccount, RegistryBase
@@ -43,7 +43,7 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, JobPage, Delivery, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
+        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
             model.__table__.create(engine)
         RegistryBase.metadata.create_all(engine)
 
@@ -901,7 +901,7 @@ def test_workspace_flow_pins_sources_and_rechecks_run_and_artifact_access(client
     assert [row["id"] for row in api.get(f"{path}/runs").json()] == [run["id"]]
 
 
-@pytest.mark.parametrize("revoked", ["manager_before_run", "destination_before_run", "destination_before_send", "tool_changed", None])
+@pytest.mark.parametrize("revoked", ["manager_before_run", "actor_changed", "destination_before_run", "destination_before_send", "tool_changed", None])
 def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
     api, actor, db_session = client
     payload = {**action_draft(api, db_session, monkeypatch), "workspace_id": 11}
@@ -941,11 +941,19 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
     convoflow_worker.enqueue_due(due)
     batch = convoflow_worker.claim(due)
 
+    assert api.get(URL + "/health?workspace_id=11").json()["oldest_at"] == convoflow.utc_string(due)
+    assert api.get(URL + "/health?workspace_id=22").status_code == 404
+    assert api.get(URL + "/health").json()["oldest_at"] is None
+    assert api.get(f"{WORKFLOWS}/{workflow_id}/audit").json()["events"][0]["actor_id"] == 3
+
     def revoke_destination():
         actor[0] = "owner"
         assert api.delete(grants + "/9").status_code == 204
         assert api.get(integration_list).json() == []
 
+    if revoked == "actor_changed":
+        with db_session() as db:
+            db.get(Schedule, workflow_id).run_as_id = 1
     if revoked == "manager_before_run":
         with db_session() as db:
             db.delete(db.get(WorkspaceAccess, (1, 3)))
@@ -975,6 +983,9 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
         job = db.get(Job, batch.job_id)
         expected_run = revoked in (None, "destination_before_send")
         assert job.status == ("succeeded" if revoked is None else "blocked")
+        assert job.actor_id == 3
+        if expected_run:
+            assert db.get(convoflow.Run, job.run_id).actor_id == 3
         assert db.get(Schedule, workflow_id).enabled == (revoked is None)
         assert (job.run_id is not None) == expected_run
         assert (db.scalar(select(convoflow.Run.id).where(convoflow.Run.workflow_id == workflow_id)) is not None) == expected_run
@@ -1274,6 +1285,10 @@ def test_schedule_distinguishes_incomplete_reports_and_delivery(client, monkeypa
     convoflow_worker.process(convoflow_worker.claim(due))
     assert api.get(path).json()["last"]["status"] == expected
     assert len(calls) == (0 if outcome == "limited" else 1)
+    if outcome == "limited":
+        events = api.get(f"{WORKFLOWS}/{key}/audit").json()["events"]
+        event = next(e for e in events if e["stage"] == "run")
+        assert event["node_id"] == "summary" and event["reason"] == "summary_limited"
 
 
 def volume_draft(get_db, count):
@@ -1658,6 +1673,9 @@ def test_transient_failure_backs_off_and_enters_review_queue(client, monkeypatch
     assert last["status"] == "dead_letter" and last["retry_at"] is None
     assert len(calls) == 3 and convoflow_worker.claim(current + timedelta(days=1)) is None
     assert state["review"][0]["reason"] == "connection_error"
+    audit = api.get(path + f"/audit?job_id={claim.job_id}").json()
+    assert "private connection" not in str(audit)
+    assert [e["status"] for e in audit["events"] if e["stage"] == "job"] == ["dead_letter", "retrying", "retrying"]
     assert api.get(WORKFLOWS).json()[0]["activity"]["last_job"]["status"] == "dead_letter"
     actor[0] = "other"
     assert api.get(path + "/schedule").status_code == 404
@@ -1905,3 +1923,109 @@ def test_two_workers_dispatch_missed_reports_once(client, monkeypatch, policy, c
         if policy == "coalesce":
             assert db.scalars(select(convoflow.Run)).one().message_ids == [201, 200, 5]
             assert api.get(path).json()["last"]["status"] == ("succeeded" if complete else "partial")
+
+
+def test_independent_monitor_detects_idle_worker_loss_and_recovery(client, monkeypatch, caplog):
+    from app import convoflow_monitor as monitor
+
+    api, actor, _ = client
+    path, due = queue_fixture(client)
+    health = URL + "/health"
+    assert api.get(health).json()["status"] == "missing"
+    assert api.get(health).json()["oldest_at"] == convoflow.utc_string(due)
+    actor[0] = "other"
+    assert api.get(health).json()["oldest_at"] is None
+    assert api.get(path + "/audit").status_code == 404
+    actor[0] = "owner"
+    clock = due
+    monkeypatch.setattr(convoflow_worker, "now_utc", lambda: clock)
+    monkeypatch.setattr(convoflow, "now_utc", lambda: clock)
+    assert convoflow_worker.work_once()
+    clock += timedelta(seconds=40)
+    assert not convoflow_worker.work_once()
+    assert api.get(health).json()["last_seen_at"] == convoflow.utc_string(clock)
+    assert api.get(health).json()["status"] == "healthy"
+    clock += timedelta(seconds=91)
+    assert api.get(health).json()["status"] == "stale"
+    with convoflow.get_db() as db:
+        state = monitor.check(db, clock, None)
+        assert state == "stale"
+        assert monitor.check(db, clock, state) == state
+    assert caplog.text.count("ConvoFlow alert") == 1
+    assert not convoflow_worker.work_once()
+    with convoflow.get_db() as db:
+        assert monitor.check(db, clock, state) == "healthy"
+
+
+def test_audit_links_trigger_run_delivery_without_payload_or_tokens(client, monkeypatch):
+    api, actor, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    path, due = queue_fixture(client, payload, deliver=True)
+    keys = []
+
+    async def send(config, args, key):
+        keys.append(key)
+        return "sent"
+
+    monkeypatch.setattr(convoflow, "send_report", send)
+    batch = convoflow_worker.claim(due)
+    convoflow_worker.process(batch)
+    run = api.get(path + "/runs/latest").json()
+    assert run["actor_id"] == 1 and run["revision"] == 1
+    assert api.put(path, json={**payload, "revision": 1}).status_code == 200
+    audit = api.get(path + f"/audit?run_id={run['id']}").json()
+    assert audit == api.get(path + f"/audit?job_id={batch.job_id}").json()
+    assert [e["stage"] for e in reversed(audit["events"])] == [
+        "schedule", "claim", "run", "delivery", "delivery", "job"]
+    assert all(e["revision"] == 1 and e["actor_id"] == 1 for e in audit["events"])
+    assert all(value not in str(audit) for value in [batch.token, keys[0], "fixture-secret", "Synthetic report"])
+    assert api.get(path + "/audit?run_id=9999").json()["events"] == []
+    actor[0] = "other"
+    assert api.get(path + "/audit").status_code == 404
+
+
+def test_manual_audit_and_unclaimed_overdue_slot(client, monkeypatch):
+    api, _, _ = client
+    path, due = schedule_at_eight(client)
+    workflow = path.removesuffix("/schedule")
+    result = api.post(workflow + "/runs", json={"revision": 1}).json()
+    assert result["actor_id"] == 1
+    events = api.get(workflow + f"/audit?run_id={result['id']}").json()["events"]
+    assert [e["stage"] for e in events] == ["run", "manual"]
+    assert not convoflow_worker.work_once()
+    monkeypatch.setattr(convoflow, "now_utc", lambda: due + timedelta(minutes=6))
+    state = api.get(URL + "/health").json()
+    assert state["oldest_at"] == convoflow.utc_string(due)
+    assert state["status"] == "stale"
+
+
+def test_monitor_detects_overdue_slots_and_expired_leases_with_other_workers_alive(client, monkeypatch):
+    from app.convoflow_monitor import pulse
+
+    api, _, get_db = client
+    _, due = schedule_at_eight(client)
+    now = due + timedelta(minutes=6)
+    monkeypatch.setattr(convoflow, "now_utc", lambda: now)
+    with get_db() as db:
+        pulse(db, now)
+        pulse(db, due)
+    info = api.get(URL + "/health").json()
+    assert info["status"] == "overdue" and info["last_seen_at"] == convoflow.utc_string(now)
+    convoflow_worker.enqueue_due(due)
+    convoflow_worker.claim(due)
+    assert api.get(URL + "/health").json()["status"] == "expired"
+
+
+def test_audit_cursor_and_scope(client):
+    api, _, _ = client
+    path, due = schedule_at_eight(client, "skip")
+    convoflow_worker.enqueue_due(due + timedelta(days=34, minutes=6))
+    url = path.removesuffix("/schedule") + "/audit"
+    first = api.get(url).json()
+    assert len(first["events"]) == 30 and first["more"]
+    last = api.get(url + f"?before={first['events'][-1]['id']}").json()
+    assert len(last["events"]) == 5 and not last["more"]
+    events = first["events"] + last["events"]
+    assert len({e["id"] for e in events}) == 35
+    assert all(e["status"] == "skipped" and e["reason"] == "late_skip" for e in events)
+    assert api.get(url + "?run_id=1&job_id=1").status_code == 422

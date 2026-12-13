@@ -76,6 +76,10 @@ from app.database import init_database
 @app.on_event("startup")
 async def startup_event():
     logger.info("Starting up server...")
+    # Supervise separately even when the scheduler runs in another process or fails to start.
+    if os.getenv("CONVOFLOW_MONITOR_ENABLED", "true").lower() == "true":
+        from app.convoflow_monitor import monitor_loop
+        app.state.convoflow_monitor = asyncio.create_task(monitor_loop())
     try:
         init_database()
         logger.info("Database initialized successfully")
@@ -92,7 +96,7 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_workers():
-    for name in ("video_worker", "convoflow_worker"):
+    for name in ("video_worker", "convoflow_worker", "convoflow_monitor"):
         task = getattr(app.state, name, None)
         if task is not None:
             task.cancel()
