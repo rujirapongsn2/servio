@@ -16,7 +16,7 @@ export type ConditionRule =
   | { kind: "keyword"; term: string; match: "contains" | "not_contains" }
   | { kind: "branch"; node_id: string | null; branch: string | null };
 export type ConditionGroup = { operator: "all" | "any"; rules: ConditionRule[] };
-type Membership = "static" | "include_new";
+export type Membership = "static" | "include_new";
 type Pinned = { membership: Membership; pinned: number[] | null };
 export type SourceChannelType = "line" | "whatsapp" | "web_chat";
 // A Workspace Source selection, kept exactly as the server stores it (server/app/source_selection.py).
@@ -170,10 +170,166 @@ export function parseSelection(value: unknown): SourceSelection {
   throw new Error("Invalid Source selection");
 }
 
-// The selection that reads one Workspace channel, or one conversation in it: what the editor can set until the
-// Source picker supports every selection kind.
+// The selection that reads one Workspace channel, or one conversation in it: a new Workspace workflow's first Source.
 export function channelSelection(channelId: number, roomId: number | null): SourceSelection {
   return roomId === null ? { kind: "accounts", channel_ids: [channelId] } : { kind: "rooms", rooms: [{ channel_id: channelId, room_id: roomId }] };
+}
+
+export type SelectionKind = SourceSelection["kind"];
+export const selectionKinds: SelectionKind[] = ["workspace", "channel_types", "account_group", "accounts", "rooms"];
+export const sourceChannelTypes: SourceChannelType[] = ["line", "whatsapp", "web_chat"];
+export type SourceAccount = { id: number; type: SourceChannelType; name: string; groupId: number | null };
+export type SourceOptions = { accounts: SourceAccount[]; groups: { id: number; name: string }[] };
+export type ExclusionReason = "no_permission" | "inactive" | "not_found" | "room_not_found";
+export type SourcePreview = {
+  membership: Membership;
+  pinned: number[] | null;
+  complete: boolean;
+  accounts: { id: number; type: SourceChannelType; name: string; rooms: number; messages: number; selectedRooms: { id: number; name: string | null }[] | null }[];
+  // Type and name are null when the user may not read the account.
+  excluded: { channelId: number | null; type: SourceChannelType | null; name: string | null; roomId: number | null; reason: ExclusionReason }[];
+  totals: { accounts: number; rooms: number; messages: number };
+};
+
+function channelType(value: unknown): value is SourceChannelType {
+  return typeof value === "string" && channelTypes.has(value);
+}
+
+function count(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function parseSourceOptions(value: unknown): SourceOptions {
+  if (!isRow(value) || !Array.isArray(value.accounts) || !Array.isArray(value.groups)) throw new Error("Invalid Source options");
+  const groups = value.groups.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.name !== "string") throw new Error("Invalid account group");
+    return { id: row.id, name: row.name };
+  });
+  const accounts = value.accounts.map((row: unknown) => {
+    if (!isRow(row) || !id(row.channel_id) || !channelType(row.channel_type) || typeof row.name !== "string"
+      || !(row.group_id === null || id(row.group_id))) throw new Error("Invalid Source account");
+    return { id: row.channel_id, type: row.channel_type, name: row.name, groupId: row.group_id };
+  });
+  return { accounts, groups };
+}
+
+export function parseSourceRooms(value: unknown) {
+  if (!isRow(value) || !Array.isArray(value.items) || !(value.next_after === null || id(value.next_after))) {
+    throw new Error("Invalid rooms");
+  }
+  const items = value.items.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || !(row.name === null || typeof row.name === "string")
+      || !(row.kind === null || row.kind === "group" || row.kind === "user")) throw new Error("Invalid room");
+    return { id: row.id, name: row.name, kind: row.kind };
+  });
+  return { items, next: value.next_after };
+}
+
+const reasons = new Set(["no_permission", "inactive", "not_found", "room_not_found"]);
+
+export function parseSourcePreview(value: unknown): SourcePreview {
+  if (!isRow(value) || (value.membership !== "static" && value.membership !== "include_new") || typeof value.complete !== "boolean"
+    || !(value.pinned === null || (Array.isArray(value.pinned) && value.pinned.every(id)))
+    || !Array.isArray(value.accounts) || !Array.isArray(value.excluded) || !isRow(value.totals)
+    || !count(value.totals.accounts) || !count(value.totals.rooms) || !count(value.totals.messages)) throw new Error("Invalid Source preview");
+  const accounts = value.accounts.map((row: unknown) => {
+    if (!isRow(row) || !id(row.channel_id) || !channelType(row.channel_type) || typeof row.name !== "string"
+      || !count(row.rooms) || !count(row.messages) || !(row.selected_rooms === null || (Array.isArray(row.selected_rooms)
+        && row.selected_rooms.every((room: unknown) => isRow(room) && id(room.id) && (room.name === null || typeof room.name === "string")))))
+      throw new Error("Invalid Source preview account");
+    return { id: row.channel_id, type: row.channel_type, name: row.name, rooms: row.rooms, messages: row.messages,
+      selectedRooms: row.selected_rooms === null ? null : row.selected_rooms.map((room: { id: number; name: string | null }) => ({ id: room.id, name: room.name })) };
+  });
+  const excluded = value.excluded.map((row: unknown) => {
+    if (!isRow(row) || typeof row.reason !== "string" || !reasons.has(row.reason) || !(row.channel_id === null || id(row.channel_id))
+      || !(row.channel_type === null || channelType(row.channel_type)) || !(row.name === null || typeof row.name === "string")
+      || !(row.room_id === null || id(row.room_id))) throw new Error("Invalid Source exclusion");
+    return { channelId: row.channel_id, type: row.channel_type, name: row.name, roomId: row.room_id, reason: row.reason as ExclusionReason };
+  });
+  return { membership: value.membership, pinned: value.pinned, complete: value.complete, accounts, excluded,
+    totals: { accounts: value.totals.accounts, rooms: value.totals.rooms, messages: value.totals.messages } };
+}
+
+function membershipOf(selection: SourceSelection | null): Membership {
+  return selection && "membership" in selection ? selection.membership : "static";
+}
+
+/** The selection after choosing another kind, keeping what still applies. Any change drops a published pin, so the
+ * next publish pins what the preview shows then. */
+export function selectionOfKind(kind: SelectionKind, current: SourceSelection | null, options: SourceOptions): SourceSelection {
+  const rule = { membership: membershipOf(current), pinned: null };
+  switch (kind) {
+    case "workspace": return { kind, ...rule };
+    case "channel_types": return { kind, channel_types: current?.kind === "channel_types" ? current.channel_types : [], ...rule };
+    case "account_group": return { kind, group_id: current?.kind === "account_group" ? current.group_id : options.groups[0]?.id ?? 0, ...rule };
+    case "accounts": return { kind, channel_ids: current?.kind === "accounts" ? current.channel_ids
+      : current?.kind === "rooms" ? [...new Set(current.rooms.map(room => room.channel_id))] : [] };
+    case "rooms": return { kind, rooms: current?.kind === "rooms" ? current.rooms : [] };
+  }
+}
+
+/** A rule selection with another membership. static reads only the accounts pinned at publish; include_new reads
+ * accounts that match later too. */
+export function withMembership(selection: SourceSelection, membership: Membership): SourceSelection {
+  return "membership" in selection ? { ...selection, membership, pinned: null } : selection;
+}
+
+export function toggleChannelType(selection: Extract<SourceSelection, { kind: "channel_types" }>, type: SourceChannelType): SourceSelection {
+  const chosen = new Set(selection.channel_types);
+  if (chosen.has(type)) chosen.delete(type);
+  else chosen.add(type);
+  return { ...selection, channel_types: sourceChannelTypes.filter(item => chosen.has(item)), pinned: null };
+}
+
+export function toggleAccount(selection: Extract<SourceSelection, { kind: "accounts" }>, channelId: number): SourceSelection {
+  return { ...selection, channel_ids: selection.channel_ids.includes(channelId)
+    ? selection.channel_ids.filter(item => item !== channelId) : [...selection.channel_ids, channelId] };
+}
+
+export function toggleRoom(selection: Extract<SourceSelection, { kind: "rooms" }>, channelId: number, roomId: number): SourceSelection {
+  const same = (room: { channel_id: number; room_id: number }) => room.channel_id === channelId && room.room_id === roomId;
+  return { ...selection, rooms: selection.rooms.some(same)
+    ? selection.rooms.filter(room => !same(room)) : [...selection.rooms, { channel_id: channelId, room_id: roomId }] };
+}
+
+/** Whether the server accepts the selection: the picker may hold an unfinished one while the user chooses. */
+export function selectionReady(selection: SourceSelection): boolean {
+  switch (selection.kind) {
+    case "workspace": return true;
+    case "channel_types": return selection.channel_types.length > 0;
+    case "account_group": return id(selection.group_id);
+    case "accounts": return selection.channel_ids.length > 0;
+    case "rooms": return selection.rooms.length > 0;
+  }
+}
+
+export type PublishBlocker = "incomplete" | "empty" | "partial";
+
+export function previewBlocker(preview: SourcePreview): PublishBlocker | null {
+  if (!preview.complete) return "partial";
+  return preview.accounts.length ? null : "empty";
+}
+
+/** What publishing saves: the previewed selection, with a static rule pinned to exactly the accounts the preview
+ * listed, so an account linked after the preview is not read without being shown first. */
+export function publishedSelection(selection: SourceSelection, preview: SourcePreview): SourceSelection {
+  return "membership" in selection && selection.membership === "static" && selection.pinned === null && preview.pinned
+    ? { ...selection, pinned: preview.pinned } : selection;
+}
+
+/** The selection without what the preview could not read, or null when nothing can be dropped. A pinned rule is
+ * pinned again at the next publish to the accounts readable then. */
+export function dropExcluded(selection: SourceSelection, preview: SourcePreview): SourceSelection | null {
+  if (!preview.excluded.length) return null;
+  const lost = new Set(preview.excluded.filter(item => item.roomId === null).map(item => item.channelId));
+  if ("membership" in selection) return selection.pinned === null ? null : { ...selection, pinned: null };
+  if (selection.kind === "accounts") {
+    const channel_ids = selection.channel_ids.filter(channelId => !lost.has(channelId));
+    return channel_ids.length ? { ...selection, channel_ids } : null;
+  }
+  const missing = new Set(preview.excluded.map(item => `${item.channelId}:${item.roomId}`));
+  const rooms = selection.rooms.filter(room => !lost.has(room.channel_id) && !missing.has(`${room.channel_id}:${room.room_id}`));
+  return rooms.length ? { ...selection, rooms } : null;
 }
 
 export function selectedChannel(step: Extract<Step, { kind: "source" }>): { channelId: number; roomId: number | null } | null {

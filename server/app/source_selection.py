@@ -7,9 +7,9 @@ Accounts that are selected but unreadable are returned as exclusions with a reas
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, null, or_, select
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -312,3 +312,62 @@ def preview_selection(workspace_id: int, body: PreviewRequest, response: Respons
     with get_db() as db:
         actor = principal(db, user)
         return preview(db, resolve(db, actor, workspace_id, body.selection))
+
+
+def readable_accounts(db: Session, actor: Admin, workspace: Workspace) -> list[ReadableAccount]:
+    """The accounts an `accounts` selection would read for this user now, without any exclusion."""
+    live = {scope.channel_id: scope for scope in scoped_channels(db, workspace.id)}
+    found = [result for result in (classify(db, actor, workspace, live, channel_id) for channel_id in live)
+             if isinstance(result, ReadableAccount)]
+    return sorted(found, key=lambda account: (account.name, account.scope.channel_id))
+
+
+@router.get("/options")
+def selection_options(workspace_id: int, response: Response, user: str = Depends(get_current_user)):
+    """What a Source picker may offer: only accounts this user reads now, and the WhatsApp Business accounts that
+    group at least one of them, so the picker never names an account or group the user cannot read."""
+    response.headers["Cache-Control"] = "private, no-store"
+    with get_db() as db:
+        actor = principal(db, user)
+        accounts = readable_accounts(db, actor, readable_workspace(db, actor, workspace_id))
+        numbers = {number.channel_id: number.account_id for number in db.scalars(select(WhatsAppNumber).where(
+            WhatsAppNumber.channel_id.in_([account.scope.channel_id for account in accounts])))}
+        groups = db.scalars(select(WhatsAppAccount).where(
+            WhatsAppAccount.id.in_(set(numbers.values())), WhatsAppAccount.workspace_id == workspace_id,
+            WhatsAppAccount.deleted_at.is_(None)).order_by(WhatsAppAccount.name, WhatsAppAccount.id)).all()
+        listed = {group.id for group in groups}
+        return {
+            "accounts": [{"channel_id": account.scope.channel_id, "channel_type": account.scope.channel_type,
+                          "name": account.name,
+                          "group_id": group if (group := numbers.get(account.scope.channel_id)) in listed else None}
+                         for account in accounts],
+            "groups": [{"id": group.id, "name": group.name} for group in groups],
+        }
+
+
+@router.get("/accounts/{channel_id}/rooms")
+def selection_rooms(workspace_id: int, channel_id: int, response: Response, after: int = Query(0, ge=0),
+                    user: str = Depends(get_current_user)):
+    """Rooms of one readable account, by id, for a `rooms` selection. The ids are the ones RoomRef names."""
+    response.headers["Cache-Control"] = "private, no-store"
+    with get_db() as db:
+        actor = principal(db, user)
+        workspace = readable_workspace(db, actor, workspace_id)
+        live = {scope.channel_id: scope for scope in scoped_channels(db, workspace_id)}
+        account = classify(db, actor, workspace, live, channel_id)
+        if not isinstance(account, ReadableAccount):
+            raise HTTPException(404, "Source account not found")
+        scope = account.scope
+        if scope.channel_type == "line":
+            query = select(HubLineThread.id, HubLineThread.display_name, HubLineThread.kind).where(
+                HubLineThread.channel_id == channel_id, HubLineThread.id > after).order_by(HubLineThread.id)
+        elif scope.channel_type == "whatsapp":
+            query = select(WhatsAppThread.id, WhatsAppThread.display_name, null()).where(
+                WhatsAppThread.channel_id == channel_id, WhatsAppThread.id > after).order_by(WhatsAppThread.id)
+        else:
+            query = select(Conversation.id, null(), null()).where(
+                Conversation.api_key_id == scope.api_key_id, Conversation.team_agent_id == scope.team_id,
+                Conversation.channel_type == "web_widget", Conversation.id > after).order_by(Conversation.id)
+        rows = db.execute(query.limit(101)).all()
+        return {"items": [{"id": row[0], "name": row[1], "kind": row[2]} for row in rows[:100]],
+                "next_after": rows[99][0] if len(rows) > 100 else None}

@@ -1,7 +1,7 @@
-import { nodeOutputs, upstreamBranchNodes, type Definition, type StepKind } from "./model";
+import { nodeOutputs, selectionReady, upstreamBranchNodes, type Definition, type StepKind } from "./model";
 
 type Issue = {
-  code: "missing" | "connect" | "channel" | "rule" | "integration" | "formats" | "keywords" | "choice_names" | "choice_thresholds" | "condition_keyword" | "condition_branch";
+  code: "missing" | "connect" | "channel" | "selection" | "rule" | "integration" | "formats" | "keywords" | "choice_names" | "choice_thresholds" | "condition_keyword" | "condition_branch";
   kind: StepKind;
   nodeId?: string;
   from?: StepKind;
@@ -41,7 +41,10 @@ export function workflowIssues(definition: Definition): Issue[] {
       issues.push({ ...issue, code: "connect", from: node.kind === "action" || node.kind === "artifacts" ? "summary" : undefined });
     }
     switch (node.kind) {
-      case "source": if (node.channel_id === null && !node.selection) issues.push({ ...issue, code: "channel" }); break;
+      case "source":
+        if (node.channel_id === null && !node.selection) issues.push({ ...issue, code: "channel" });
+        else if (node.selection && !selectionReady(node.selection)) issues.push({ ...issue, code: "selection" });
+        break;
       case "semantic": if (!node.rule.trim()) issues.push({ ...issue, code: "rule" }); break;
       case "condition": {
         if (!node.conditions) break;

@@ -359,3 +359,61 @@ def test_a_former_manager_loses_the_workspace(hub):
     with pytest.raises(HTTPException) as missing:
         resolve(tx, "manager", ids["a"], {"kind": "workspace", "membership": "include_new"})
     assert missing.value.status_code == 404
+
+
+def test_picker_options_and_rooms_offer_only_what_the_user_reads(hub, monkeypatch):
+    tx, ids = hub
+    monkeypatch.setattr(sources, "get_db", tx)
+    actor = ["owner"]
+    app = FastAPI()
+    app.include_router(sources.router, prefix="/api/admin")
+    app.dependency_overrides[sources.get_current_user] = lambda: actor[0]
+    root = f"/api/admin/workspaces/{ids['a']}/sources"
+    with TestClient(app) as api:
+        response = api.get(f"{root}/options")
+        assert response.status_code == 200 and response.headers["cache-control"] == "private, no-store"
+        assert response.json() == {
+            "accounts": [{"channel_id": ids["line_a"], "channel_type": "line", "name": "OA A", "group_id": None},
+                         {"channel_id": ids["web"], "channel_type": "web_chat", "name": "Shop Web", "group_id": None},
+                         {"channel_id": ids["wa_1"], "channel_type": "whatsapp", "name": "WA 1", "group_id": ids["group"]}],
+            "groups": [{"id": ids["group"], "name": "Sales WABA"}],
+        }
+        line_rooms = api.get(f"{root}/accounts/{ids['line_a']}/rooms").json()
+        assert line_rooms == {"items": [{"id": room, "name": f"OA A room {index}", "kind": "user"}
+                                        for index, room in enumerate(ids["line_a_rooms"])], "next_after": None}
+        assert api.get(f"{root}/accounts/{ids['wa_1']}/rooms").json()["items"] == [
+            {"id": ids["wa_1_room"], "name": "Wan", "kind": None}]
+        assert api.get(f"{root}/accounts/{ids['web']}/rooms").json()["items"] == [
+            {"id": ids["conversation"], "name": None, "kind": None}], "a Web Chat visitor identifier is never shown"
+        assert api.get(f"{root}/accounts/{ids['line_b']}/rooms").status_code == 404, "another Workspace's account"
+
+        actor[0] = "manager"
+        assert [item["channel_id"] for item in api.get(f"{root}/options").json()["accounts"]] == [ids["line_a"], ids["wa_1"]]
+        assert api.get(f"{root}/accounts/{ids['web']}/rooms").status_code == 404, "an operator cannot pick Web Chat rooms"
+        with tx() as db:
+            db.execute(delete(WorkspaceAccess).where(WorkspaceAccess.channel_id == ids["wa_1"], WorkspaceAccess.user_id == 2))
+        assert api.get(f"{root}/options").json() == {
+            "accounts": [{"channel_id": ids["line_a"], "channel_type": "line", "name": "OA A", "group_id": None}],
+            "groups": [],
+        }, "a group with no readable number is never offered"
+        assert api.get(f"{root}/accounts/{ids['wa_1']}/rooms").status_code == 404
+
+        actor[0] = "outsider"
+        assert api.get(f"{root}/options").status_code == 404
+        assert api.get(f"{root}/accounts/{ids['line_a']}/rooms").status_code == 404
+
+
+def test_picker_rooms_are_paged_by_id(hub, monkeypatch):
+    tx, ids = hub
+    monkeypatch.setattr(sources, "get_db", tx)
+    with tx() as db:
+        many, rooms = line(db, ids["a"], "Busy OA", rooms=101, messages=0)
+    app = FastAPI()
+    app.include_router(sources.router, prefix="/api/admin")
+    app.dependency_overrides[sources.get_current_user] = lambda: "owner"
+    url = f"/api/admin/workspaces/{ids['a']}/sources/accounts/{many}/rooms"
+    with TestClient(app) as api:
+        first = api.get(url).json()
+        assert [item["id"] for item in first["items"]] == rooms[:100] and first["next_after"] == rooms[99]
+        second = api.get(url, params={"after": first["next_after"]}).json()
+        assert [item["id"] for item in second["items"]] == rooms[100:] and second["next_after"] is None
