@@ -1240,11 +1240,17 @@ def upsert_channel_config(
     config: Dict[str, Any],
     is_active: bool,
     team_agent_id: Optional[int] = None,
+    keep: tuple = (),
 ) -> Dict[str, Any]:
+    """Replace the channel's config, except the `keep` keys, which hold their stored values."""
     with get_db() as db:
+        # The row lock stops a concurrent writer of a `keep` key from being overwritten with a stale value.
         channel = db.query(ChannelConfig).filter_by(
             type=channel_type, team_agent_id=team_agent_id
-        ).first()
+        ).with_for_update().first()
+        if channel:
+            stored = channel.config or {}
+            config = {**config, **{key: stored[key] for key in keep if key in stored}}
         if not channel:
             channel = ChannelConfig(
                 type=channel_type,

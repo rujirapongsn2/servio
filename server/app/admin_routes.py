@@ -172,7 +172,7 @@ def analytics_teams(current_user: str, team_agent_id: Optional[int]) -> Optional
     """The requested team, else every team the user can view; None means every conversation."""
     if team_agent_id is not None:
         require_team_access(current_user, team_agent_id, "viewer")
-        return TeamScope([team_agent_id], False)
+        return TeamScope([team_agent_id], team_agent_id == database.get_default_team_id())
     teams = database.get_accessible_team_ids(current_user, "viewer")
     if teams is None:
         return None
@@ -3021,13 +3021,14 @@ async def update_channel_config(
             detail="Unsupported channel type"
         )
 
-    config = {key: value for key, value in request.config.items() if key not in LINE_OBSERVATIONS} if channel_type == "line" else request.config
+    keep = LINE_OBSERVATIONS if channel_type == "line" else ()
     return database.upsert_channel_config(
         channel_type=channel_type,
         name=request.name,
-        config=config,
+        config={key: value for key, value in request.config.items() if key not in keep},
         is_active=request.is_active,
         team_agent_id=team_agent_id,
+        keep=keep,
     )
 
 

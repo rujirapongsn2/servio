@@ -3,6 +3,7 @@ import base64
 import csv
 from datetime import datetime, timedelta
 from io import StringIO
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hmac
 import json
@@ -11,7 +12,7 @@ import time
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import httpx
 import pytest
@@ -123,6 +124,58 @@ def webhook(api, endpoint, *events, bot=BOT, secret=SECRET):
     raw = json.dumps({"destination": bot, "events": events}).encode()
     signature = base64.b64encode(hmac.digest(secret.encode(), raw, "sha256")).decode()
     return api.post(endpoint, content=raw, headers={"X-Line-Signature": signature})
+
+
+def linked_webhook(api, get_db):
+    """A linked channel, its signed body and signature, and a session holding its row lock."""
+    channel_id = create(api)
+    assert api.put(f"{REGISTRY}/{channel_id}/line/settings",
+                   json={"secret": SECRET, "token": TOKEN, "enabled": True}).status_code == 200
+    raw = json.dumps({"destination": BOT, "events": [event(1, "Hello")]}).encode()
+    signature = base64.b64encode(hmac.digest(SECRET.encode(), raw, "sha256")).decode()
+
+    @contextmanager
+    def locked():
+        with get_db() as db:
+            db.get(registry.HubChannel, channel_id, with_for_update=True)
+            yield db
+    return channel_id, raw, signature, locked
+
+
+def wait_until_blocked(get_db, call):
+    while True:
+        with get_db() as probe:
+            if probe.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                 "AND wait_event_type = 'Lock'")):
+                return
+        assert not call.done(), call.result()
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locks need PostgreSQL")
+def test_unsigned_webhook_is_refused_without_waiting_for_the_channel_lock(fixture):
+    api, _, _, get_db = fixture
+    channel_id, raw, _, locked = linked_webhook(api, get_db)
+    with ThreadPoolExecutor(1) as pool, locked():
+        call = pool.submit(line.persist_webhook, channel_id, raw, "invalid")
+        with pytest.raises(HTTPException) as refused:
+            call.result(timeout=10)
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="row locks need PostgreSQL")
+def test_webhook_signed_with_a_secret_rotated_while_it_waited_is_refused(fixture):
+    api, _, _, get_db = fixture
+    channel_id, raw, signature, locked = linked_webhook(api, get_db)
+    with ThreadPoolExecutor(1) as pool:
+        with locked() as db:
+            call = pool.submit(line.persist_webhook, channel_id, raw, signature)
+            wait_until_blocked(get_db, call)
+            account = db.get(registry.HubLineAccount, channel_id)
+            account.credentials = line.cipher().encrypt(json.dumps(["rotated-secret", TOKEN]).encode()).decode()
+        with pytest.raises(HTTPException) as refused:
+            call.result(timeout=10)
+    assert refused.value.status_code == 401
+    assert api.get(f"{REGISTRY}/{channel_id}/line/conversations").json()["items"] == []
 
 
 def test_registry_line_webhook_and_operator_push_destinations(fixture):
