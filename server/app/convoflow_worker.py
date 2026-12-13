@@ -7,13 +7,14 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.orm import aliased
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from app.convoflow import (
     BatchClaim, BatchPaused, Run, Workflow, WorkspaceWorkflow, build_run, deliver_run, now_utc,
     owned, require_editor, run_info,
 )
-from app.convoflow_schedule_types import LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, next_occurrence
+from app.convoflow_schedule_types import ACTIVE, LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, record_slots
 from app.database import is_operator_only_user
 from app.db_config import get_db
 from app.orm_models import Admin
@@ -74,21 +75,18 @@ def enqueue_due(now):
                          .where(Schedule.enabled.is_(True), Schedule.next_at <= now)
                          .order_by(Schedule.next_at).limit(20).with_for_update(of=Schedule, skip_locked=True)).all()
         for schedule in due:
-            slot = schedule.next_at
-            schedule.next_at = next_occurrence(schedule, now)
-            existing = db.scalar(select(Job.id).where(Job.workflow_id == schedule.workflow_id, Job.due_at == slot))
-            if existing is not None:
-                continue
-            active = db.scalar(select(Job.id).where(Job.workflow_id == schedule.workflow_id,
-                                                    Job.status.in_(("queued", "running", "retrying"))).limit(1))
-            db.add(Job(workflow_id=schedule.workflow_id, revision=schedule.revision, generation=schedule.generation,
-                       due_at=slot, deliver=schedule.deliver,
-                       status="skipped" if active or slot <= now - LEASE else "queued"))
+            record_slots(db, schedule, now)
 
 
 def claim(now) -> BatchClaim | None:
     with get_db() as db:
-        job = db.scalar(select(Job).where(or_(
+        # A locked, paused or delayed predecessor must still block later slots of this workflow.
+        earlier = aliased(Job)
+        pending = select(earlier.id).where(
+            earlier.workflow_id == Job.workflow_id, earlier.due_at < Job.due_at,
+            earlier.status.in_(ACTIVE),
+        ).exists()
+        job = db.scalar(select(Job).where(~pending, or_(
             Job.status == "queued", and_(Job.status == "retrying", Job.retry_at <= now),
         )).order_by(Job.due_at, Job.id).limit(1).with_for_update(skip_locked=True))
         if job is None:

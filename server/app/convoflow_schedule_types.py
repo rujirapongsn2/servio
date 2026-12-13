@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import ForeignKey, JSON, String, UniqueConstraint, false
+from sqlalchemy import ForeignKey, JSON, String, UniqueConstraint, false, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.orm_models import Base
@@ -17,6 +17,7 @@ class ScheduleInput(BaseModel):
     local_time: Annotated[str, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] = "09:00"
     timezone: Annotated[str, StringConstraints(max_length=64)] = "Asia/Bangkok"
     weekday: Annotated[int, Field(ge=0, le=6)] = 0
+    missed_policy: Literal["backfill", "run_once", "coalesce", "skip"] = "backfill"
     deliver: bool = False
     revision: Annotated[int, Field(gt=0)]
 
@@ -44,6 +45,7 @@ class Schedule(Base):
     timezone: Mapped[str] = mapped_column(String(64))
     weekday: Mapped[int]
     deliver: Mapped[bool]
+    missed_policy: Mapped[str] = mapped_column(String(16), server_default="skip")
     next_at: Mapped[datetime | None] = mapped_column(index=True)
 
 
@@ -61,6 +63,8 @@ class Job(Base):
     revision: Mapped[int]
     generation: Mapped[str] = mapped_column(String(32))
     due_at: Mapped[datetime]
+    slot_reason: Mapped[str | None] = mapped_column(String(32))
+    merged_into_at: Mapped[datetime | None]
     deliver: Mapped[bool]
     status: Mapped[str] = mapped_column(String(24), index=True)
     started_at: Mapped[datetime | None]
@@ -107,3 +111,41 @@ def next_occurrence(schedule: Schedule | ScheduleInput, after: datetime) -> date
         if utc.astimezone(zone).replace(tzinfo=None) == wall_time and utc.replace(tzinfo=None) > after:
             return utc.replace(tzinfo=None)
     raise ValueError("No scheduled occurrence found.")
+
+
+LATE_AFTER = timedelta(minutes=5)
+ACTIVE = ("queued", "running", "retrying")
+
+
+def record_slots(db, schedule: Schedule, now: datetime, *, retiring=False):
+    """Advance the locked schedule and record each civil-time slot in the same transaction."""
+    if not schedule.enabled or schedule.next_at is None or schedule.next_at > now:
+        return
+    slots = []
+    while schedule.next_at <= now:
+        slots.append(schedule.next_at)
+        schedule.next_at = next_occurrence(schedule, schedule.next_at)
+    existing = set(db.scalars(select(Job.due_at).where(
+        Job.workflow_id == schedule.workflow_id, Job.due_at.between(slots[0], slots[-1]))))
+    slots = [slot for slot in slots if slot not in existing]
+    if not slots:
+        return
+    busy = db.scalar(select(Job.id).where(
+        Job.workflow_id == schedule.workflow_id, Job.status.in_(ACTIVE)).limit(1)) is not None
+    policy = schedule.missed_policy
+    latest = slots[-1]
+    for slot in slots:
+        late = slot <= now - LATE_AFTER
+        status, reason, target = "queued", "wait_previous" if busy else None, None
+        if retiring:
+            status, reason = "skipped", "schedule_changed"
+        elif policy == "skip" and late:
+            status, reason = "skipped", "late_skip"
+        elif policy == "run_once" and slot != latest:
+            status, reason = "skipped", "newer_slot"
+        elif policy == "coalesce" and slot != latest:
+            status, reason, target = "merged", "merged_into", latest
+        elif late or (len(slots) > 1 and policy != "skip"):
+            reason = policy
+        db.add(Job(workflow_id=schedule.workflow_id, revision=schedule.revision, generation=schedule.generation,
+                   due_at=slot, deliver=schedule.deliver, status=status, slot_reason=reason, merged_into_at=target))

@@ -37,6 +37,23 @@ export type WorkflowActivity = {
 };
 export type Workflow = { id: number; name: string; revision: number; definition: Definition; scope?: WorkflowScope; activity?: WorkflowActivity };
 
+export const missedPolicies = ["backfill", "run_once", "coalesce", "skip"] as const;
+export type MissedPolicy = typeof missedPolicies[number];
+
+export function missedPolicy(value: unknown): MissedPolicy {
+  return missedPolicies.find(policy => policy === value) ?? "skip";
+}
+
+export function scheduleRows(value: unknown) {
+  return Array.isArray(value) ? value.flatMap(item =>
+    isRow(item) && id(item.id) && typeof item.status === "string" && typeof item.at === "string"
+      ? [{ id: item.id, status: jobStatus(item.status, item.lease_expired), at: item.at,
+        runId: id(item.run_id) ? item.run_id : null,
+        mergedInto: typeof item.merged_into_at === "string" ? item.merged_into_at : null,
+        failures: typeof item.failures === "number" ? item.failures : 0,
+        reason: typeof item.reason === "string" ? item.reason : null }] : []) : [];
+}
+
 export function jobStatus(status: string, expired: unknown) {
   return status === "running" && expired === true ? "lease_expired" : status;
 }
@@ -276,6 +293,7 @@ export function runLabel(status: string, tr: (th: string, en: string) => string)
     case "failed": return tr("ล้มเหลว", "Failed");
     case "blocked": return tr("ถูกระงับ", "Blocked");
     case "skipped": return tr("ข้าม", "Skipped");
+    case "merged": return tr("รวมรอบ", "Merged");
     case "interrupted": return tr("หยุดระหว่างรัน", "Interrupted");
     case "delivery_issue": return tr("ตรวจสอบการส่ง", "Check delivery");
     case "delivery_failed": return tr("ส่งไม่สำเร็จ", "Delivery failed");

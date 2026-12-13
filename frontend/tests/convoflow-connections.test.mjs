@@ -128,3 +128,17 @@ test("scheduled job statuses distinguish expired leases, retries and manual revi
   assert.equal(model.runLabel("dead_letter", (_, en) => en), "Needs review");
   assert.equal(model.runTone("lease_expired"), "text-danger");
 });
+
+test("missed slot settings preserve supported policies and keep legacy schedules on skip", () => {
+  for (const value of ["backfill", "run_once", "coalesce", "skip"]) assert.equal(model.missedPolicy(value), value);
+  assert.equal(model.missedPolicy(undefined), "skip");
+  assert.equal(model.missedPolicy("unknown"), "skip");
+  const at = "2026-11-27T01:00:00Z";
+  const target = "2026-11-28T01:00:00Z";
+  const rows = model.scheduleRows([{ id: 3, at, status: "merged", merged_into_at: target },
+    { id: 4, at: target, status: "running", lease_expired: true }, null]);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].mergedInto, target);
+  assert.equal(model.runLabel(rows[0].status, th => th), "รวมรอบ");
+  assert.equal(rows[1].status, "lease_expired");
+});

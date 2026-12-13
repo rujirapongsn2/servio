@@ -18,11 +18,14 @@ SCHEDULE_ACTOR_UPGRADE = (
 )
 
 
-JOB_UPGRADES = [
+QUEUE_UPGRADES = [
+    "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS missed_policy VARCHAR(16) NOT NULL DEFAULT 'skip'",
+] + [
     "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS " + column for column in (
         "claim_token VARCHAR(32)", "heartbeat_at TIMESTAMP", "retry_at TIMESTAMP",
         "failures INTEGER NOT NULL DEFAULT 0", "failure_reason VARCHAR(48)",
         "model_started BOOLEAN NOT NULL DEFAULT false",
+        "slot_reason VARCHAR(32)", "merged_into_at TIMESTAMP",
     )
 ]
 
@@ -42,7 +45,7 @@ def main():
         print("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]';")
         print(schedule_status_upgrade + ";")
         print(SCHEDULE_ACTOR_UPGRADE + ";")
-        for statement in JOB_UPGRADES:
+        for statement in QUEUE_UPGRADES:
             print(statement + ";")
         return
 
@@ -64,7 +67,7 @@ def main():
             connection.execute(text("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]'"))
             connection.execute(text(schedule_status_upgrade))
             connection.execute(text(SCHEDULE_ACTOR_UPGRADE))
-            for statement in JOB_UPGRADES:
+            for statement in QUEUE_UPGRADES:
                 connection.execute(text(statement))
     finally:
         engine.dispose()

@@ -22,7 +22,9 @@ from app.convoflow_action import (
     WorkspaceDestination, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
 )
-from app.convoflow_schedule_types import LEASE, REVIEW_STATES, Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence
+from app.convoflow_schedule_types import (
+    ACTIVE, LEASE, REVIEW_STATES, Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence, record_slots,
+)
 from app.convoflow_summary import MAX_EXCERPT_CHARS, MAX_INPUT_CHARS, SourceExcerpt, summarize
 from app.convohub_registry import (
     HubChannel, HubGrant, HubLineAccount, Workspace, WorkspaceAccess, WorkspaceChannel,
@@ -383,7 +385,9 @@ def activity(db: Session, ids: list[int]) -> dict[int, dict]:
         return {}
     schedules = {row.workflow_id: row for row in db.scalars(select(Schedule).where(Schedule.workflow_id.in_(ids)))}
     last_runs = dict(db.execute(select(Run.workflow_id, func.max(Run.at)).where(Run.workflow_id.in_(ids)).group_by(Run.workflow_id)).all())
-    newest = select(func.max(Job.id)).where(Job.workflow_id.in_(ids)).group_by(Job.workflow_id)
+    # A newer queued slot must not hide a lost heartbeat or a retry at the head of the queue.
+    displayed = func.coalesce(func.min(Job.id).filter(Job.status.in_(ACTIVE)), func.max(Job.id))
+    newest = select(displayed).where(Job.workflow_id.in_(ids)).group_by(Job.workflow_id)
     jobs = {row.workflow_id: row for row in db.scalars(select(Job).where(Job.id.in_(newest)))}
     result = {}
     for key in ids:
@@ -599,7 +603,8 @@ def edit(workflow_id: int, draft: Edit, user: str = Depends(get_current_user)):
         row.name = draft.name
         row.definition = draft.definition.model_dump()
         row.revision += 1
-        if (schedule := db.get(Schedule, row.id)) and schedule.enabled:
+        if (schedule := db.get(Schedule, row.id, with_for_update=True)) and schedule.enabled:
+            record_slots(db, schedule, now_utc(), retiring=True)
             schedule.enabled = False
             schedule.paused_by_edit = True
             schedule.next_at = None
@@ -656,9 +661,14 @@ def visible_ids(db: Session, channel_id: int, thread_id: int | None, ids: list[i
     return {key for page in pages(ids) for key in db.scalars(query.where(HubLineMessage.id.in_(page)))}
 
 
-def read_matches(db: Session, source: Source, start: datetime, end: datetime, keyword: Keywords | None):
+def read_matches(db: Session, source: Source, start: datetime, end: datetime, keyword: Keywords | None, *, ranges=None):
     # One ordered statement gives one snapshot even when new, backdated events arrive.
-    query = match_query(source, start, end, keyword).order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())
+    query = match_query(source, start, end, keyword)
+    if ranges and len(ranges) > 1:
+        # Weekly triggers can have a one-day window. Keep gaps out of a combined report.
+        query = query.where(or_(*(and_(HubLineMessage.at >= left, HubLineMessage.at < right)
+                                  for left, right in ranges)))
+    query = query.order_by(HubLineMessage.at.desc(), HubLineMessage.id.desc())
     ids = list(db.scalars(query.execution_options(yield_per=BATCH_SIZE)))
     return ids
 
@@ -695,13 +705,28 @@ class BatchClaim:
         return job
 
 
-def frozen_pages(db, claim, workflow_id, source, start, end, keyword):
-    claim.lock(db, workflow_id)
+def scheduled_ranges(db, job, duration):
+    ends = []
+    if job.slot_reason == "coalesce":
+        ends = list(db.scalars(select(Job.due_at).where(
+            Job.workflow_id == job.workflow_id, Job.generation == job.generation,
+            Job.merged_into_at == job.due_at, Job.status == "merged",
+        ).order_by(Job.due_at)))
+    ranges = []
+    for end in [*ends, job.due_at]:
+        start = end - duration
+        if ranges and ranges[-1][1] >= start:
+            start = ranges.pop()[0]
+        ranges.append((start, end))
+    return ranges
+
+
+def frozen_pages(db, claim, source, ranges, keyword):
     saved = db.execute(select(JobPage.position, JobPage.message_ids).where(
         JobPage.job_id == claim.job_id).order_by(JobPage.position)).all()
     if saved:
         return [key for page in saved for key in page.message_ids], len(saved)
-    ids = read_matches(db, source, start, end, keyword)
+    ids = read_matches(db, source, ranges[0][0], ranges[-1][1], keyword, ranges=ranges)
     chunks = list(pages(ids)) or [[]]
     db.add_all(JobPage(job_id=claim.job_id, position=i, message_ids=chunk) for i, chunk in enumerate(chunks))
     return ids, len(chunks)
@@ -1157,7 +1182,10 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             progress(keyword.id, "running", [])
         workflow_key, revision, snapshot, name = workflow.id, workflow.revision, workflow.definition, workflow.name
         if claim:
-            ids, page_count = frozen_pages(db, claim, workflow_id, source, start, now, keyword)
+            job = claim.lock(db, workflow_id)
+            ranges = scheduled_ranges(db, job, timedelta(days=window.days))
+            start = ranges[0][0]
+            ids, page_count = frozen_pages(db, claim, source, ranges, keyword)
         else:
             ids = read_matches(db, source, start, now, keyword)
 
@@ -1448,7 +1476,7 @@ def schedule_reason(db: Session, job: Job) -> str | None:
     if job.failure_reason:
         return job.failure_reason
     if job.status not in {"failed", "partial"} or not job.run_id:
-        return None
+        return job.slot_reason
     logic = db.scalar(select(Run.logic).where(Run.id == job.run_id, Run.workflow_id == job.workflow_id))
     for entry in logic or []:
         if "budget" in entry.get("coverage", {}).get("reasons", {}):
@@ -1465,7 +1493,8 @@ def schedule_reason(db: Session, job: Job) -> str | None:
     return None
 
 
-def schedule_info(db: Session, schedule: Schedule | None, job: Job | None, review_before: int | None = None):
+def schedule_info(db: Session, schedule: Schedule | None, job: Job | None,
+                  review_before: int | None = None, slots_before: int | None = None):
     if schedule is None and job is None:
         return {"config": None, "last": None}
     config = None
@@ -1474,19 +1503,34 @@ def schedule_info(db: Session, schedule: Schedule | None, job: Job | None, revie
         config["paused_by_edit"] = schedule.paused_by_edit
         config["next_at"] = utc_string(schedule.next_at) if schedule.next_at else None
     batches = None
-    if job and job.status in {"running", "queued", "retrying"}:
+    if job:
+        head = db.scalar(select(Job).where(Job.workflow_id == job.workflow_id, Job.status.in_(ACTIVE))
+                         .order_by(Job.due_at).limit(1))
+        job = head or job
+    if job and job.status in ACTIVE:
         total, done = db.execute(select(func.count(), func.count(JobPage.results))
                                  .where(JobPage.job_id == job.id)).one()
         if total:
             batches = {"total": total, "done": done}
     checked = now_utc()
     review = []
+    slots = []
     if job:
+        history = select(Job).where(Job.workflow_id == job.workflow_id)
+        if slots_before is not None:
+            history = history.where(Job.id < slots_before)
+        slots = db.scalars(history.order_by(Job.id.desc()).limit(11)).all()
         query = select(Job).where(Job.workflow_id == job.workflow_id, Job.status.in_(REVIEW_STATES))
         if review_before is not None:
             query = query.where(Job.id < review_before)
         review = db.scalars(query.order_by(Job.id.desc()).limit(11)).all()
-    return {"config": config, "checked_at": utc_string(checked), "review_more": len(review) > 10, "review": [
+    return {"config": config, "checked_at": utc_string(checked),
+            "slots_more": len(slots) > 10, "slots": [
+        {"id": item.id, "at": utc_string(item.due_at), "status": item.status, "reason": item.slot_reason,
+         "lease_expired": lease_expired(item, checked), "run_id": item.run_id,
+         "merged_into_at": utc_string(item.merged_into_at) if item.merged_into_at else None}
+        for item in slots[:10]
+    ], "review_more": len(review) > 10, "review": [
         {"id": item.id, "status": item.status, "reason": item.failure_reason, "failures": item.failures,
          "at": utc_string(item.due_at), "run_id": item.run_id} for item in review[:10]
     ], "last": {
@@ -1501,11 +1545,12 @@ def schedule_info(db: Session, schedule: Schedule | None, job: Job | None, revie
 
 
 @router.get("/workflows/{workflow_id}/schedule")
-def read_schedule(workflow_id: int, user: str = Depends(get_current_user), review_before: int | None = None):
+def read_schedule(workflow_id: int, user: str = Depends(get_current_user),
+                  review_before: int | None = None, slots_before: int | None = None):
     with get_db() as db:
         owned(db, user, workflow_id)
         last = db.scalar(select(Job).where(Job.workflow_id == workflow_id).order_by(Job.id.desc()).limit(1))
-        return schedule_info(db, db.get(Schedule, workflow_id), last, review_before)
+        return schedule_info(db, db.get(Schedule, workflow_id), last, review_before, slots_before)
 
 
 @router.put("/workflows/{workflow_id}/schedule")
@@ -1523,15 +1568,21 @@ def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(
                 raise HTTPException(422, "Schedule delivery requires an Action node.")
             verify_action(db, user, definition, scope)
         schedule = db.get(Schedule, workflow_id, with_for_update=True)
+        saved_at = now_utc()
+        if schedule is not None:
+            record_slots(db, schedule, saved_at, retiring=True)
         if schedule is None:
             schedule = Schedule(workflow_id=workflow_id)
             db.add(schedule)
+        elif "missed_policy" not in request.model_fields_set:
+            # Older editors must not enable historical deliveries on existing schedules.
+            request.missed_policy = schedule.missed_policy
         for key, value in request.model_dump().items():
             setattr(schedule, key, value)
         schedule.paused_by_edit = False
         schedule.generation = uuid4().hex
         schedule.run_as_id = principal(db, user).id if scope and request.enabled else None
-        schedule.next_at = next_occurrence(request, now_utc()) if request.enabled else None
+        schedule.next_at = next_occurrence(request, saved_at) if request.enabled else None
         last = db.scalar(select(Job).where(Job.workflow_id == workflow_id).order_by(Job.id.desc()).limit(1))
         return schedule_info(db, schedule, last)
 

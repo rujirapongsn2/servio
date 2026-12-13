@@ -1323,17 +1323,97 @@ def test_volume_processing_and_step_preview(client, count):
     assert step.json()["entry"]["branches"] == run["logic"][0]["branches"]
 
 
-def test_late_slot_is_visible_in_schedule_history(client):
-    # Legacy skip policy. P1.4 adds configurable backfill.
+def schedule_at_eight(client, policy=None, **extra):
     api, _, _ = client
     key = api.post(WORKFLOWS, json=draft()).json()["id"]
     path = f"{WORKFLOWS}/{key}/schedule"
-    config = {"enabled": True, "local_time": "19:01", "revision": 1}
-    assert api.put(path, json=config).status_code == 200
-    convoflow_worker.enqueue_due(CLOCK + timedelta(minutes=7))
+    config = {"enabled": True, "local_time": "08:00", "revision": 1, **extra}
+    if policy:
+        config["missed_policy"] = policy
+    result = api.put(path, json=config)
+    assert result.status_code == 200, result.text
+    assert result.json()["config"]["missed_policy"] == (policy or "backfill")
+    return path, datetime(2026, 11, 27, 1)  # Bangkok 08:00
+
+
+def test_late_slot_is_visible_in_schedule_history(client):
+    api, _, _ = client
+    path, due = schedule_at_eight(client, "skip")
+    convoflow_worker.enqueue_due(due + timedelta(minutes=6))
     last = api.get(path).json()["last"]
     assert last["status"] == "skipped" and last["run_id"] is None
-    assert last["at"] == "2026-11-26T12:01:00+00:00"
+    assert last["at"] == convoflow.utc_string(due)
+    assert last["reason"] == "late_skip"
+
+
+@pytest.mark.parametrize("policy, expected", [
+    (None, ["queued"] * 3),
+    ("run_once", ["skipped", "skipped", "queued"]),
+    ("coalesce", ["merged", "merged", "queued"]),
+    ("skip", ["skipped"] * 3),
+])
+def test_missed_slots_preserve_windows_and_serialize_workers(client, policy, expected):
+    api, _, get_db = client
+    path, due = schedule_at_eight(client, policy)
+    day = timedelta(days=1)
+    now = due + 2 * day + timedelta(minutes=6)
+    with get_db() as db:
+        db.add_all(message(100 + i, 11, due + (i - 1) * day, "case 50%") for i in range(4))
+    if os.getenv("CONVOHUB_TEST_DATABASE_URL"):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(convoflow_worker.enqueue_due, [now, now]))
+    else:
+        convoflow_worker.enqueue_due(now)
+    convoflow_worker.enqueue_due(now)
+    state = api.get(path).json()
+    assert state["config"]["next_at"] == convoflow.utc_string(due + 3 * day)
+    assert [item["status"] for item in reversed(state["slots"])] == expected
+    assert all(item["reason"] for item in state["slots"])
+    with get_db() as db:
+        jobs = db.scalars(select(Job).order_by(Job.due_at)).all()
+        assert [j.due_at for j in jobs] == [due + i * day for i in range(3)]
+        ids = [j.id for j in jobs if j.status == "queued"]
+    for key in ids:
+        batch = convoflow_worker.claim(now)
+        assert batch.job_id == key
+        assert convoflow_worker.claim(now) is None
+        convoflow_worker.process(batch)
+    assert convoflow_worker.claim(now) is None
+    with get_db() as db:
+        runs = db.scalars(select(convoflow.Run).order_by(convoflow.Run.at)).all()
+        assert len(runs) == len(ids)
+        if policy == "coalesce":
+            assert (runs[0].start_at, runs[0].at) == (due - day, due + 2 * day)
+            assert runs[0].message_ids == [102, 101, 5, 100]
+        else:
+            for i, run in enumerate(runs, start=3 - len(ids)):
+                assert (run.start_at, run.at) == (due + (i - 1) * day, due + i * day)
+                assert run.message_ids == ([5, 100] if i == 0 else [100 + i])
+
+
+def test_coalesced_weekly_windows_exclude_gaps(client):
+    _, _, get_db = client
+    _, due = schedule_at_eight(client, "coalesce", frequency="weekly", weekday=4)
+    now = due + timedelta(days=7, minutes=6)
+    with get_db() as db:
+        db.add(message(100, 11, due + timedelta(days=3), "case 50%"))
+        db.add(message(101, 11, due + timedelta(days=6), "case 50%"))
+    convoflow_worker.enqueue_due(now)
+    convoflow_worker.process(convoflow_worker.claim(now))
+    with get_db() as db:
+        assert db.scalars(select(convoflow.Run)).one().message_ids == [101, 5]
+
+
+def test_active_slot_does_not_lose_next_slot_or_bypass_retry(client):
+    api, _, _ = client
+    path, due = schedule_at_eight(client)
+    convoflow_worker.enqueue_due(due)
+    first = convoflow_worker.claim(due)
+    tomorrow = due + timedelta(days=1)
+    convoflow_worker.enqueue_due(tomorrow)
+    assert [s["status"] for s in api.get(path).json()["slots"]] == ["queued", "retrying"]
+    assert convoflow_worker.claim(tomorrow) is None
+    assert convoflow_worker.claim(tomorrow + timedelta(seconds=30)).job_id == first.job_id
 
 
 def test_legacy_condition_evaluates_the_dataset_across_rooms(client):
@@ -1738,3 +1818,90 @@ def test_review_queue_pages_by_job_id(client):
     assert len(second["review"]) == 1 and not second["review_more"]
     assert second["review"][0]["status"] == "dead_letter"
     assert second["last"] == first["last"]
+
+
+def test_schedule_edit_records_missed_slots_and_preserves_legacy_policy(client, monkeypatch):
+    api, _, _ = client
+    path, due = schedule_at_eight(client, "skip")
+    monkeypatch.setattr(convoflow, "now_utc", lambda: due + timedelta(days=12))
+    state = api.put(path, json={"enabled": False, "revision": 1}).json()
+    assert state["config"]["missed_policy"] == "skip"
+    assert len(state["slots"]) == 10 and state["slots_more"]
+    cursor = state["slots"][-1]["id"]
+    rest = api.get(path + f"?slots_before={cursor}").json()
+    assert len(rest["slots"]) == 3 and not rest["slots_more"]
+    assert all(s["reason"] == "schedule_changed" for s in state["slots"] + rest["slots"])
+    assert convoflow_worker.claim(due + timedelta(days=13)) is None
+
+
+def test_on_time_slot_waits_behind_live_worker(client):
+    api, _, get_db = client
+    path, due = schedule_at_eight(client)
+    convoflow_worker.enqueue_due(due)
+    tomorrow = due + timedelta(days=1)
+    first = convoflow_worker.claim(tomorrow)
+    convoflow_worker.enqueue_due(tomorrow)
+    assert convoflow_worker.claim(tomorrow) is None
+    assert api.get(WORKFLOWS).json()[0]["activity"]["last_job"]["status"] == "running"
+    assert api.get(path).json()["slots"][0]["reason"] == "wait_previous"
+    convoflow_worker.process(first)
+    second = convoflow_worker.claim(tomorrow)
+    with get_db() as db:
+        assert db.get(Job, second.job_id).due_at == tomorrow
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="Requires concurrent PostgreSQL sessions")
+@pytest.mark.parametrize("policy, complete, deliveries", [
+    ("backfill", True, 3), ("coalesce", True, 1), ("run_once", True, 1), ("skip", True, 0),
+    ("coalesce", False, 0),
+])
+def test_two_workers_dispatch_missed_reports_once(client, monkeypatch, policy, complete, deliveries):
+    from threading import Barrier
+
+    api, _, get_db = client
+    payload = action_draft(api, get_db, monkeypatch)
+    workflow_id = api.post(WORKFLOWS, json=payload).json()["id"]
+    path = f"{WORKFLOWS}/{workflow_id}/schedule"
+    config = {"enabled": True, "local_time": "08:00", "revision": 1, "deliver": True, "missed_policy": policy}
+    assert api.put(path, json=config).status_code == 200
+    due = datetime(2026, 11, 27, 1)
+    now = due + timedelta(days=2, minutes=6)
+    with get_db() as db:
+        db.add_all(message(200 + i, 11, due + timedelta(days=i), "case 50%") for i in range(2))
+    monkeypatch.setattr(convoflow, "now_utc", lambda: now)
+    monkeypatch.setattr(convoflow_worker, "now_utc", lambda: now)
+    # action_draft normally simulates a model that only consumed the first excerpt.
+    original = convoflow.summarize
+
+    async def summarize(inputs, **kwargs):
+        report = await original(inputs, **kwargs)
+        if complete:
+            report["input_ids"] = [item["id"] for item in inputs]
+        return report
+
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    sent = []
+    start = Barrier(2)
+
+    async def send(config, args, key):
+        sent.append(key)
+        return "sent"
+
+    def work():
+        start.wait(timeout=5)
+        for _ in range(4):
+            convoflow_worker.work_once()
+
+    monkeypatch.setattr(convoflow, "send_report", send)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(work) for _ in range(2)]
+        for task in tasks:
+            task.result()
+    assert not convoflow_worker.work_once()
+    assert len(sent) == len(set(sent)) == deliveries
+    with get_db() as db:
+        assert db.scalars(select(Delivery.key).order_by(Delivery.run_id)).all() == sent
+        assert len(db.scalars(select(Job)).all()) == 3
+        if policy == "coalesce":
+            assert db.scalars(select(convoflow.Run)).one().message_ids == [201, 200, 5]
+            assert api.get(path).json()["last"]["status"] == ("succeeded" if complete else "partial")
