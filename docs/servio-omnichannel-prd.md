@@ -240,11 +240,11 @@
 
 ### สถานะการพัฒนา
 
-สถานะในตารางหมายถึงการตรวจรับตาม PRD นี้ ระบบเดิมมีความสามารถบางส่วนตามหัวข้อ 2 ยังไม่มี Phase ใดที่ตรวจรับครบ ให้แก้ตารางนี้ทุกครั้งที่ส่งต่องานพร้อมลิงก์หลักฐานใน repo
+สถานะในตารางหมายถึงการตรวจรับตาม PRD นี้ ระบบเดิมมีความสามารถบางส่วนตามหัวข้อ 2 P1 ผ่านเกณฑ์บนฐานทดสอบ ยังไม่ได้เปิดใช้งานจริง ให้แก้ตารางนี้ทุกครั้งที่ส่งต่องานพร้อมลิงก์หลักฐานใน repo
 
 | Phase | สถานะ | เริ่มจาก | หลักฐานล่าสุด |
 |---|---|---|---|
-| P1 | In Progress | P1.1–P1.4 ผ่าน T01–T04 บนฐานทดสอบ ถัดไป P1.5 | 464808d, 111e944, baaec69, 866e7be · ดูบันทึกด้านล่าง |
+| P1 | Verified in test | P1.1–P1.5 ผ่าน T01–T04 บนฐานทดสอบ ถัดไป P2.1 | 464808d, 111e944, baaec69, 866e7be, 170b584 · ดูบันทึกด้านล่าง |
 | P2 | Planned | P2.1 mapping หลังตกลง event contract | — |
 | P3 | Planned | P3.2 scope หลังตกลงสัญญาข้อมูล | — |
 | P4 | Planned | P4.1 schema และ fixture T07 | — |
@@ -331,3 +331,13 @@ schema, migration, config, feature flags, วิธี rollback:
 - **ก่อนเปิดใช้** ทำตาม [คู่มือติดตั้งและ rollback](convoflow-design.md) เพิ่ม missed_policy, slot_reason, merged_into_at ก่อนอัปเดตบริการ ตารางเดิมใช้ skip ต่อไป ตารางใหม่ผ่าน API ใช้ backfill โดยปริยาย อาจส่งหลายรายงานเมื่อเปิดส่งจริง ห้ามผสม worker คนละรุ่น
 - pytest ตามหัวข้อ 9 เพิ่ม `--offline` ผ่าน 157/157 (5 deprecation warnings) ทดสอบพิมพ์ DDL และรัน `DATABASE_AUTO_INIT=false .venv/bin/python -m scripts.install_convoflow_schema --apply` บน schema P1.3 สองครั้ง ตรวจค่าเริ่มต้น skip แล้วปิดฐานชั่วคราว Frontend `npm run test:regression` ผ่าน 331/331 ไม่มีข้ามหรือไม่ผ่าน TypeScript, ESLint เฉพาะไฟล์ที่แก้, build ในสำเนาแยก และ git diff --check ผ่าน ยังไม่ได้ทดสอบ browser, E2E, Docker stack, rollback หรือ provider จริง ไม่มีการส่งจริงหรือแก้ฐานใช้งาน
 - **ถัดไป P1.5** เพิ่มประวัติ revision และผู้ให้สิทธิ์ต่อ run เชื่อม audit จาก trigger ถึง delivery เพิ่มการตรวจสุขภาพและเตือนจากภายนอกแม้ worker ทุกตัวหยุด ตรวจวิธีเริ่มใน Docker และ Dev รักษา T01–T04 ก่อนปิด P1
+
+### Checkpoint 2026-12-13 · M1 / P1.5 · Codex
+
+- สาขา `codex/convohub-line` จาก `78df424` ถึง `170b584` บันทึกในเครื่อง ยังไม่ push หรือ deploy ไม่มีไฟล์งานค้างหลัง commit เอกสาร ไม่แตะ `.claude/`
+- **P1.1–P1.5 ผ่าน T01–T04 ในสภาพแวดล้อมทดสอบ** [เทสต์](../server/tests/test_convoflow.py) ตรวจการเปลี่ยนผู้ให้สิทธิ์ก่อนรับงาน การค้นประวัติด้วย Run ID หรือ Job ID หลังแก้ revision การแบ่งหน้า การปิดบัง token และ payload และการแยกสิทธิ์ Workspace บันทึก actor_id และ revision ในผลใหม่ ประวัติเดิมไม่มีการเติมบัญชีย้อนหลัง ตรวจประวัติของงานที่ยังไม่มี Run ด้วย Job ID
+- [ตัวตรวจ](../server/app/convoflow_monitor.py) แยกจาก scheduler ตรวจทุก 30 วินาที สถานะรวมของกลุ่ม worker ใช้ heartbeat ล่าสุดร่วมกัน เวลางานเก่าสุดจำกัดตามสิทธิ์ ทดสอบแจ้งเตือนผ่าน log เมื่อมีตารางหรืองานค้างแต่ขาดสัญญาณ 90 วินาที ตรวจซ้ำไม่เตือนซ้ำจนกว่าจะเปลี่ยนสถานะ ตรวจ lease หมดและรอบเลยกำหนดแม้ worker อื่นยังส่งสัญญาณ [หน้าจอ](../frontend/src/app/admin/convoflow/Operations.tsx) แสดงสถานะและค้น audit ได้
+- `pytest` หัวข้อ 9 เพิ่ม `--offline` บน PostgreSQL 15 ชั่วคราวผ่าน 163/163 (5 deprecation warnings) จากเทสต์ใหม่ 3 กรณีแรกที่ล้มเหลวก่อนแก้ Frontend `npm run test:regression` ผ่าน 333/333 ไม่มีข้ามหรือไม่ผ่าน TypeScript, ESLint เฉพาะส่วน, build แยกและ git diff --check ผ่าน
+- ทดลอง migration จาก P1.4 และติดตั้งซ้ำด้วย `DATABASE_AUTO_INIT=false .venv/bin/python -m scripts.install_convoflow_schema --apply` ทดสอบ startup/shutdown ใน Dev ทั้งเปิดและปิด worker โดยเปิด monitor แยก ปิด video worker ในรอบตรวจซ้ำเพราะฐานทดสอบไม่มีตารางวิดีโอ ตรวจ `docker compose config --quiet` และ build backend image `servio-p15-backend:smoke` จาก uv.lock หลังพบว่า image เก่าขาด python-docx ทดสอบ startup/shutdown ภายใน container โดยใช้ PostgreSQL ชั่วคราว ตัวตรวจ CLI แยกพบ missing → healthy → stale (exit 1 หลังหยุดจริงเกิน 90 วินาที) → healthy (exit 0 หลังเปิด worker ใหม่) ปิดฐานชั่วคราวแล้ว
+- **ก่อนเปิดใช้** อ่าน [คู่มือติดตั้งและ rollback](convoflow-design.md) เพิ่ม schema ก่อนเปิดบริการ Worker ปิดโดยปริยาย ส่วน monitor เปิดโดยปริยาย การเตือนปัจจุบันแสดงบนหน้า ConvoFlow และ log หาก backend หยุดด้วยต้องให้ระบบภายนอกเรียก CLI ยังไม่ได้ตั้งระบบส่งเตือนภายนอก ไม่ได้ทดสอบ browser, E2E, Compose ครบชุด, rollback หรือ provider จริง ไม่มีการส่งจริงหรือแก้ฐานใช้งาน
+- **ถัดไป P2.1** กำหนด event contract, provider capabilities และ mapping สำหรับ Web Chat กับ LINE เดิม เตรียม fixture สำหรับ WhatsApp และการย้ายแบบรันซ้ำได้ รักษา T01–T04 และการตรวจสิทธิ์ก่อนประมวลผลหรือส่ง
