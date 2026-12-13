@@ -100,6 +100,7 @@ from app.okf_service import _bundle_available_to_team
 from app.workspace_teams import router as workspace_teams_router
 from app.convosight import can_view_convosight, router as convosight_router
 from app.convosight_sources import router as convosight_sources_router
+from app.source_selection import router as source_selection_router
 from app.workspace_access import public_router as workspace_invite_router, router as workspace_access_router
 from app.convohub_registry import workspace_account
 
@@ -121,6 +122,7 @@ router.include_router(workspace_access_router)
 router.include_router(workspace_teams_router)
 router.include_router(convosight_router)
 router.include_router(convosight_sources_router)
+router.include_router(source_selection_router)
 
 MAX_FILE_STORE_FILE_SIZE_BYTES = 50 * 1024 * 1024
 

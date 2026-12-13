@@ -184,14 +184,17 @@ class Adapter(NamedTuple):
     # Returns the row mapper for one channel, so per-run context such as the Web Chat clock is read once.
     mapper: Callable[[ScopedChannel], Callable[[Any], ConversationEvent]]
     in_convosight: bool
+    # The rows() column that identifies the room (conversation) a message belongs to.
+    room: str
 
 
 ADAPTERS: dict[ChannelType, Adapter] = {
     "line": Adapter(HubLineMessage, lambda scope: line_rows(scope.channel_id),
-                    lambda scope: lambda row: line_event(scope, row), True),
-    "web_chat": Adapter(ConversationMessage, web_rows, web_mapper, True),
+                    lambda scope: lambda row: line_event(scope, row), True, "thread_id"),
+    "web_chat": Adapter(ConversationMessage, web_rows, web_mapper, True, "conversation_id"),
     # ConvoSight reads WhatsApp from P2.5; until then only source and ledger rows are compared.
-    "whatsapp": Adapter(WhatsAppMessage, whatsapp_rows, lambda scope: lambda row: whatsapp_event(scope, row), False),
+    "whatsapp": Adapter(WhatsAppMessage, whatsapp_rows, lambda scope: lambda row: whatsapp_event(scope, row), False,
+                        "thread_id"),
 }
 
 
