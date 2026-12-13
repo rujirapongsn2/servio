@@ -188,6 +188,8 @@ def conversation(db, workspace_id: int, thread_id: int, actor, *, lock: bool = F
     thread = db.get(WhatsAppThread, thread_id)
     if thread is not None and lock:
         db.get(WhatsAppNumber, thread.channel_id, with_for_update=True)
+        # Read the room again: the copy loaded before the lock may predate another operator's takeover.
+        thread = db.get(WhatsAppThread, thread_id, populate_existing=True)
     link = db.get(WorkspaceChannel, thread.channel_id) if thread else None
     channel = db.get(HubChannel, thread.channel_id) if thread else None
     role = channel_role(db, channel, actor, operator_only=True) \
@@ -200,7 +202,10 @@ def conversation(db, workspace_id: int, thread_id: int, actor, *, lock: bool = F
 def can_reach(workspace_id: int, thread_id: int, username: str) -> None:
     """A cheap access check before a large upload is read into memory; reserve() checks everything again."""
     with get_db() as db:
-        conversation(db, workspace_id, thread_id, principal(db, username))
+        actor = principal(db, username)
+        thread, _ = conversation(db, workspace_id, thread_id, actor)
+        if thread.operator_id != actor.id:
+            raise HTTPException(409, "Take over this conversation before replying")
 
 
 def reserve(workspace_id: int, thread_id: int, draft: Draft, username: str) -> Reservation | dict:
@@ -219,6 +224,8 @@ def reserve(workspace_id: int, thread_id: int, draft: Draft, username: str) -> R
             if not same:
                 raise HTTPException(409, "This request id was already used for a different message")
             return message_view(existing)
+        if thread.operator_id != actor.id:
+            raise HTTPException(409, "Take over this conversation before replying")
 
         number = db.get(WhatsAppNumber, thread.channel_id)
         account = db.get(WhatsAppAccount, number.account_id)

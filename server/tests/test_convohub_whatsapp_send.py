@@ -11,7 +11,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app import convohub_whatsapp as wa, convohub_whatsapp_send as send, omnichannel_ledger as ledger
+from app import convohub_whatsapp as wa, convohub_whatsapp_inbox as inbox, convohub_whatsapp_send as send, omnichannel_ledger as ledger
 from app.convohub_registry import WorkspaceAccess
 from app.omnichannel_consent import record_consent
 from test_convohub_whatsapp import SECRET, TOKEN, connect, count, hub, post  # noqa: F401  hub is a fixture
@@ -40,8 +40,9 @@ class FakeMeta:
 @pytest.fixture
 def sender(hub, monkeypatch):
     api, actor, get_db = hub
-    monkeypatch.setattr(send, "get_db", get_db)
-    api.app.include_router(send.router, prefix="/api/admin")
+    for module in (send, inbox):
+        monkeypatch.setattr(module, "get_db", get_db)
+        api.app.include_router(module.router, prefix="/api/admin")
     meta = FakeMeta()
     for name in ("post_message", "upload_media"):
         original = getattr(send, name)
@@ -67,7 +68,12 @@ def thread_id(get_db, phone="PHONE_TEST_A"):
                          .where(wa.WhatsAppNumber.phone_number_id == phone))
 
 
+def take_over(api, thread):
+    return api.put(f"/api/admin/workspaces/1/whatsapp/threads/{thread}/mode", json={"mode": "MANUAL"})
+
+
 def send_to(api, thread, **body):
+    take_over(api, thread)
     return api.post(f"/api/admin/workspaces/1/whatsapp/threads/{thread}/messages",
                     json={"request_id": str(uuid4())} | body)
 
@@ -285,6 +291,7 @@ def test_one_request_id_on_two_threads_at_once_gives_one_send_and_one_conflict(s
 
 
 def send_file(api, thread, data, *, kind="image", name="photo.png", mime="image/png", request_id=None, **fields):
+    take_over(api, thread)
     return api.post(f"/api/admin/workspaces/1/whatsapp/threads/{thread}/media",
                     data={"request_id": request_id or str(uuid4()), "kind": kind, **fields},
                     files={"file": (name, data, mime)})

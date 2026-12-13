@@ -26,6 +26,7 @@ from app.convohub_line_attachments import clean_file_name
 from app.convohub_registry_line import limited_body
 from app.db_config import get_db
 from app.omnichannel import MessageType, merge_status
+from app.orm_models import Admin
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/whatsapp", tags=["convohub"])
 public_router = APIRouter(prefix="/convohub/whatsapp", tags=["convohub"])
@@ -79,6 +80,8 @@ class WhatsAppThread(RegistryBase):
     channel_id: Mapped[int] = mapped_column(ForeignKey(WhatsAppNumber.channel_id, ondelete="CASCADE"), index=True)
     wa_id: Mapped[str] = mapped_column(String(20))
     display_name: Mapped[str | None] = mapped_column(String(255))
+    # The staff member who took the conversation over; only they may send to it (PRD P2.4).
+    operator_id: Mapped[int | None] = mapped_column(ForeignKey(Admin.id, ondelete="SET NULL"))
 
 
 class WhatsAppMessage(RegistryBase):
