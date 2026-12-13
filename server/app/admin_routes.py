@@ -22,6 +22,7 @@ from app.convohub_line_setup import OBSERVATIONS as LINE_OBSERVATIONS, router as
 from app.convohub_registry import router as convohub_registry_router
 from app.convohub_registry_line import public_router as convohub_registry_line_public, router as convohub_registry_line_router
 from app.convohub_whatsapp import public_router as convohub_whatsapp_public, router as convohub_whatsapp_router
+from app.convohub_whatsapp_media import router as convohub_whatsapp_media_router
 from app.convohub_whatsapp_send import router as convohub_whatsapp_send_router
 from app.omnichannel_consent import router as omnichannel_consent_router
 from app.db_config import get_db
@@ -108,6 +109,7 @@ router.include_router(convohub_line_setup_router)
 router.include_router(convohub_registry_router)
 router.include_router(convohub_registry_line_router)
 router.include_router(convohub_whatsapp_router)
+router.include_router(convohub_whatsapp_media_router)
 router.include_router(convohub_whatsapp_send_router)
 router.include_router(omnichannel_consent_router)
 router.include_router(workspace_access_router)

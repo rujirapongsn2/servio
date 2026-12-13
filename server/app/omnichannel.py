@@ -4,6 +4,7 @@ Every provider adapter maps its own records into ConversationEvent and declares 
 Policy values that have not been verified against provider documentation stay None, never a guessed number.
 """
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from datetime import datetime, timedelta
 from typing import Literal, get_args
 
@@ -57,6 +58,8 @@ class Capabilities:
     inbound_unsend: bool
     verified: bool
     notes: str = ""
+    # Largest outbound file per message type, in bytes, where the provider documents one.
+    media_limits: MappingProxyType = field(default_factory=lambda: MappingProxyType({}))
 
 
 CAPABILITIES: dict[ChannelType, Capabilities] = {
@@ -77,11 +80,13 @@ CAPABILITIES: dict[ChannelType, Capabilities] = {
     "whatsapp": Capabilities(
         channel_type="whatsapp",
         inbound=frozenset({"text", "image", "file", "audio", "video", "sticker", "location"}),
-        outbound=frozenset({"text", "template"}),
+        outbound=frozenset({"text", "template", "image", "file", "audio", "video"}),
         receipts="read", requires_open_session=True, session_window=timedelta(hours=24),
         idempotent_send=False, templates=True, inbound_unsend=False, verified=False,
         notes="From Meta docs checked 2026-12-13 (Graph v27.0, docs/whatsapp-cloud-api.md). Outside the window only "
               "approved templates may be sent. Not yet confirmed with a live test account.",
+        media_limits=MappingProxyType({"image": 5 * 1024 * 1024, "audio": 16 * 1024 * 1024,
+                                       "video": 16 * 1024 * 1024, "file": 100 * 1024 * 1024}),
     ),
 }
 

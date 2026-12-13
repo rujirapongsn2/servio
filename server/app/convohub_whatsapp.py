@@ -13,15 +13,16 @@ import re
 from typing import Annotated
 
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
-from sqlalchemy import JSON, ForeignKey, String, Text, UniqueConstraint, select
+from sqlalchemy import JSON, CheckConstraint, ForeignKey, String, Text, UniqueConstraint, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.auth import get_current_user
 from app.convohub_registry import HubChannel, RegistryBase, Workspace, WorkspaceChannel, principal
+from app.convohub_line_attachments import clean_file_name
 from app.convohub_registry_line import limited_body
 from app.db_config import get_db
 from app.omnichannel import MessageType, merge_status
@@ -31,12 +32,16 @@ public_router = APIRouter(prefix="/convohub/whatsapp", tags=["convohub"])
 
 # Meta documents payloads of up to 3 MB.
 WEBHOOK_LIMIT = 3 * 1024 * 1024 + 65536
+GRAPH = "https://graph.facebook.com"
 GRAPH_VERSION = "v27.0"
 INBOUND_TYPES: dict[str, MessageType] = {
     "text": "text", "image": "image", "document": "file", "audio": "audio", "video": "video",
     "sticker": "sticker", "location": "location",
 }
 MEDIA_TYPES = ("image", "document", "audio", "video", "sticker")
+# Meta's maximum sizes (docs/whatsapp-cloud-api.md). Servio also caps what it stores at convohub_s3.MAX_FILE_BYTES.
+MEDIA_LIMITS = {"image": 5 * 1024 * 1024, "audio": 16 * 1024 * 1024, "video": 16 * 1024 * 1024,
+                "document": 100 * 1024 * 1024}
 # "played" is a voice-message read receipt.
 PROVIDER_STATUS = {"sent": "accepted", "delivered": "delivered", "read": "read", "played": "read", "failed": "failed"}
 PROVIDER_ID = re.compile(r"[A-Za-z0-9_.=:+-]{1,128}\Z")
@@ -99,6 +104,23 @@ class WhatsAppMessage(RegistryBase):
     details: Mapped[dict | None] = mapped_column(JSON)
     occurred_at: Mapped[datetime]
     received_at: Mapped[datetime]
+
+
+class WhatsAppMedia(RegistryBase):
+    """Where an inbound media file stands in Servio's private storage. The provider reference stays in message.media."""
+    __tablename__ = "convohub_whatsapp_media"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','saving','ready','failed','unsupported')",
+                        name="ck_convohub_whatsapp_media_status"),
+    )
+
+    message_id: Mapped[int] = mapped_column(ForeignKey(WhatsAppMessage.id, ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(12))
+    name: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(12))
+    size: Mapped[int | None]
+    has_preview: Mapped[bool] = mapped_column(default=False)
+    updated_at: Mapped[datetime]
 
 
 class WhatsAppStatusEvent(RegistryBase):
@@ -357,12 +379,17 @@ def verify_webhook(account_id: int, mode: str = Query("", alias="hub.mode"), tok
 
 
 @public_router.post("/{account_id}/webhook")
-async def webhook(account_id: int, request: Request):
+async def webhook(account_id: int, request: Request, background: BackgroundTasks):
+    from app.convohub_whatsapp_media import save_all
+
     raw = await limited_body(request, WEBHOOK_LIMIT)
-    return await asyncio.to_thread(persist_webhook, account_id, raw, request.headers.get("X-Hub-Signature-256", ""))
+    counts, media = await asyncio.to_thread(persist_webhook, account_id, raw, request.headers.get("X-Hub-Signature-256", ""))
+    if media:
+        background.add_task(save_all, media)
+    return counts
 
 
-def persist_webhook(account_id: int, raw: bytes, header: str) -> dict:
+def persist_webhook(account_id: int, raw: bytes, header: str) -> tuple[dict, list[tuple[int, int, int]]]:
     """The signature is checked before the account row lock, so unsigned floods cannot hold up Meta's deliveries.
 
     The lock then serializes overlapping deliveries and Meta's retries for one account.
@@ -380,9 +407,10 @@ def persist_webhook(account_id: int, raw: bytes, header: str) -> dict:
         if not isinstance(payload, dict) or payload.get("object") != "whatsapp_business_account" \
                 or not isinstance(payload.get("entry"), list):
             raise HTTPException(400, "Invalid WhatsApp payload")
-        counts = ingest(db, account, payload["entry"])
+        media: list[tuple[int, int, int]] = []
+        counts = ingest(db, account, payload["entry"], media)
         account.last_webhook_at = now()
-    return counts
+    return counts, media
 
 
 def verified_version(db, account_id: int, raw: bytes, header: str) -> int:
@@ -392,7 +420,7 @@ def verified_version(db, account_id: int, raw: bytes, header: str) -> int:
     return account.credential_version
 
 
-def ingest(db, account: WhatsAppAccount, entries: list) -> dict:
+def ingest(db, account: WhatsAppAccount, entries: list, media: list) -> dict:
     counts = dict.fromkeys(("messages", "duplicate_messages", "statuses", "duplicate_statuses",
                             "unknown_account", "unknown_number", "invalid", "ignored"), 0)
     numbers = {number.phone_number_id: number.channel_id for number in db.scalars(select(WhatsAppNumber).where(
@@ -418,7 +446,7 @@ def ingest(db, account: WhatsAppAccount, entries: list) -> dict:
             names = {contact.get("wa_id"): (contact.get("profile") or {}).get("name")
                      for contact in value.get("contacts") or [] if isinstance(contact, dict)}
             for item in value.get("messages") or []:
-                counts[ingest_message(db, channel_id, item, names, received)] += 1
+                counts[ingest_message(db, channel_id, item, names, received, media)] += 1
             for item in value.get("statuses") or []:
                 counts[ingest_status(db, channel_id, item, received)] += 1
     return counts
@@ -430,7 +458,7 @@ def event_time(value: object) -> datetime | None:
     return datetime.fromtimestamp(int(value), timezone.utc).replace(tzinfo=None)
 
 
-def ingest_message(db, channel_id: int, item: object, names: dict, received: datetime) -> str:
+def ingest_message(db, channel_id: int, item: object, names: dict, received: datetime, jobs: list) -> str:
     if not isinstance(item, dict):
         return "invalid"
     wamid, sender, kind, at = item.get("id"), item.get("from"), item.get("type"), event_time(item.get("timestamp"))
@@ -455,10 +483,19 @@ def ingest_message(db, channel_id: int, item: object, names: dict, received: dat
         media = {key: body[key] for key in ("id", "mime_type", "sha256", "filename", "caption")
                  if isinstance(body.get(key), str)}
     text, details = message_content(kind, body)
-    db.add(WhatsAppMessage(channel_id=channel_id, thread_id=thread.id, wamid=wamid, role="user",
-                           message_type=message_type, text=(text if isinstance(text, str) and text else f"[{kind}]")[:5000],
-                           status="received", media=media, details=details, occurred_at=at, received_at=received))
+    message = WhatsAppMessage(channel_id=channel_id, thread_id=thread.id, wamid=wamid, role="user",
+                              message_type=message_type, text=(text if isinstance(text, str) and text else f"[{kind}]")[:5000],
+                              status="received", media=media, details=details, occurred_at=at, received_at=received)
+    db.add(message)
     db.flush()
+    if kind in MEDIA_TYPES:
+        # Sticker size limits are not in the verified Meta record, so stickers stay a reference only.
+        savable = kind in MEDIA_LIMITS and bool(media.get("id"))
+        db.add(WhatsAppMedia(message_id=message.id, kind=kind, status="pending" if savable else "unsupported",
+                             name=clean_file_name(media.get("filename"), f"WhatsApp-{kind}-{message.id}"),
+                             size=None, updated_at=received))
+        if savable:
+            jobs.append((channel_id, thread.id, message.id))
     return "messages"
 
 

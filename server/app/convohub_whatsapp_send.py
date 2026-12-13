@@ -5,27 +5,35 @@ retried automatically: a timeout or a 5xx is stored as "unconfirmed" for a perso
 """
 import asyncio
 from dataclasses import dataclass
+import hashlib
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import CheckConstraint, ForeignKey, String, UniqueConstraint, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.auth import get_current_user
+from app.convohub_line_attachments import clean_file_name
 from app.convohub_registry import HubChannel, RegistryBase, WorkspaceChannel, channel_role, principal
 from app.convohub_whatsapp import (
-    GRAPH_VERSION, PROVIDER_ID, PROVIDER_STATUS, SEND_WINDOW, WhatsAppAccount, WhatsAppMessage, WhatsAppNumber,
+    GRAPH, GRAPH_VERSION, PROVIDER_ID, PROVIDER_STATUS, SEND_WINDOW, WhatsAppAccount, WhatsAppMessage, WhatsAppNumber,
     WhatsAppStatusEvent, WhatsAppThread, delivery_status, now, owned_account, unseal,
 )
+from app.convohub_s3 import MAX_FILE_BYTES
 from app.db_config import get_db
-from app.omnichannel import merge_status
+from app.omnichannel import MessageType, merge_status
 from app.omnichannel_consent import consent_state
 from app.omnichannel_policy import Outbound, SendFacts, TemplateSpec, check
 
-GRAPH = "https://graph.facebook.com"
+
+# Upload plus send must finish inside SEND_WINDOW, or a send still in progress would read as unconfirmed and stop
+# blocking a second send to the same customer.
+SEND_TIMEOUT = 15
+UPLOAD_TIMEOUT = 35
+assert UPLOAD_TIMEOUT + SEND_TIMEOUT < SEND_WINDOW.total_seconds()
 
 
 class WhatsAppTemplate(RegistryBase):
@@ -78,13 +86,33 @@ class SendDraft(BaseModel):
             raise ValueError("Send either text or a template")
         return self
 
-    def outbound(self) -> Outbound:
+    def draft(self) -> "Draft":
         if self.template is None:
-            return Outbound("text")
-        return Outbound("template", self.template.name, self.template.language, tuple(self.template.variables))
+            return Draft(str(self.request_id), Outbound("text"), "text", self.text, None,
+                         {"type": "text", "text": {"preview_url": False, "body": self.text}})
+        use = self.template
+        template = {"name": use.name, "language": {"code": use.language}}
+        if use.variables:
+            template["components"] = [{"type": "body", "parameters": [
+                {"type": "text", "text": value} for value in use.variables]}]
+        return Draft(str(self.request_id), Outbound("template", use.name, use.language, tuple(use.variables)),
+                     "template", f"[template {use.name}]", {"template": use.model_dump()},
+                     {"type": "template", "template": template})
 
-    def details(self) -> dict | None:
-        return {"template": self.template.model_dump()} if self.template else None
+
+@dataclass(frozen=True)
+class Draft:
+    """One outbound message whatever its kind: what the policy checks, what is stored, and what Meta receives."""
+    request_id: str
+    outbound: Outbound
+    message_type: str
+    text: str
+    details: dict | None
+    content: dict
+
+
+# The form field names the WhatsApp send API uses, mapped to Servio's message types.
+MEDIA_KINDS: dict[str, MessageType] = {"image": "image", "document": "file", "audio": "audio", "video": "video"}
 
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/whatsapp")
@@ -150,42 +178,44 @@ class Reservation:
     payload: dict
 
 
-def payload_for(wa_id: str, body: SendDraft) -> dict:
-    if body.template is None:
-        return {"messaging_product": "whatsapp", "recipient_type": "individual", "to": wa_id, "type": "text",
-                "text": {"preview_url": False, "body": body.text}}
-    template = {"name": body.template.name, "language": {"code": body.template.language}}
-    if body.template.variables:
-        template["components"] = [{"type": "body", "parameters": [
-            {"type": "text", "text": value} for value in body.template.variables]}]
-    return {"messaging_product": "whatsapp", "recipient_type": "individual", "to": wa_id, "type": "template",
-            "template": template}
+def settled_details(details: dict | None) -> dict | None:
+    """What the sender asked for, without the outcome fields finish() adds."""
+    kept = {key: value for key, value in (details or {}).items() if key != "error_code"}
+    return kept or None
 
 
-def reserve(workspace_id: int, thread_id: int, body: SendDraft, username: str) -> Reservation | dict:
+def conversation(db, workspace_id: int, thread_id: int, actor, *, lock: bool = False):
+    thread = db.get(WhatsAppThread, thread_id)
+    if thread is not None and lock:
+        db.get(WhatsAppNumber, thread.channel_id, with_for_update=True)
+    link = db.get(WorkspaceChannel, thread.channel_id) if thread else None
+    channel = db.get(HubChannel, thread.channel_id) if thread else None
+    role = channel_role(db, channel, actor, operator_only=True) \
+        if link and link.workspace_id == workspace_id and channel.deleted_at is None else None
+    if role is None:
+        raise HTTPException(404, "Conversation not found")
+    return thread, role
+
+
+def can_reach(workspace_id: int, thread_id: int, username: str) -> None:
+    """A cheap access check before a large upload is read into memory; reserve() checks everything again."""
+    with get_db() as db:
+        conversation(db, workspace_id, thread_id, principal(db, username))
+
+
+def reserve(workspace_id: int, thread_id: int, draft: Draft, username: str) -> Reservation | dict:
     """Checks access, replays and the policy under the number's row lock, then stores the send as "sending".
 
     The lock is per number, not per thread, because request_id is unique per number.
     """
     with get_db() as db:
         actor = principal(db, username)
-        thread = db.get(WhatsAppThread, thread_id)
-        if thread is not None:
-            db.get(WhatsAppNumber, thread.channel_id, with_for_update=True)
-        link = db.get(WorkspaceChannel, thread.channel_id) if thread else None
-        channel = db.get(HubChannel, thread.channel_id) if thread else None
-        role = channel_role(db, channel, actor, operator_only=True) \
-            if link and link.workspace_id == workspace_id and channel.deleted_at is None else None
-        if role is None:
-            raise HTTPException(404, "Conversation not found")
-        request_id = str(body.request_id)
+        thread, role = conversation(db, workspace_id, thread_id, actor, lock=True)
         existing = db.scalar(select(WhatsAppMessage).where(WhatsAppMessage.channel_id == thread.channel_id,
-                                                           WhatsAppMessage.request_id == request_id))
+                                                           WhatsAppMessage.request_id == draft.request_id))
         if existing is not None:
-            sent_template = (existing.details or {}).get("template")
-            same = (existing.thread_id, existing.sender_id, sent_template) == (
-                thread.id, actor.id, body.template.model_dump() if body.template else None,
-            ) and (body.text is None or existing.text == body.text)
+            same = (existing.thread_id, existing.sender_id, existing.message_type, existing.text,
+                    settled_details(existing.details)) == (thread.id, actor.id, draft.message_type, draft.text, draft.details)
             if not same:
                 raise HTTPException(409, "This request id was already used for a different message")
             return message_view(existing)
@@ -208,26 +238,27 @@ def reserve(workspace_id: int, thread_id: int, body: SendDraft, username: str) -
                 WhatsAppMessage.thread_id == thread.id, WhatsAppMessage.role == "user")),
             templates=templates,
         )
-        decision = check("whatsapp", body.outbound(), facts)
+        decision = check("whatsapp", draft.outbound, facts)
         if not decision.allowed:
             raise HTTPException(422, {"reasons": list(decision.reasons), "alternatives": list(decision.alternatives)})
         token = unseal(account)["access_token"]
         row = WhatsAppMessage(
-            channel_id=thread.channel_id, thread_id=thread.id, wamid=None, request_id=request_id, sender_id=actor.id,
-            role="assistant", message_type="text" if body.template is None else "template",
-            text=body.text if body.template is None else f"[template {body.template.name}]",
-            status="sending", details=body.details(), occurred_at=at, received_at=at,
+            channel_id=thread.channel_id, thread_id=thread.id, wamid=None, request_id=draft.request_id,
+            sender_id=actor.id, role="assistant", message_type=draft.message_type, text=draft.text,
+            status="sending", details=draft.details, occurred_at=at, received_at=at,
         )
         db.add(row)
         db.flush()
-        return Reservation(row.id, token, number.phone_number_id, payload_for(thread.wa_id, body))
+        payload = {"messaging_product": "whatsapp", "recipient_type": "individual", "to": thread.wa_id,
+                   **draft.content}
+        return Reservation(row.id, token, number.phone_number_id, payload)
 
 
 async def post_message(token: str, phone_number_id: str, payload: dict, *,
                        transport: httpx.AsyncBaseTransport | None = None) -> tuple[str, str | None, int | None]:
     """Returns (accepted|failed|unconfirmed, wamid, Meta error code). Never retries: Meta may already have sent it."""
     try:
-        async with asyncio.timeout(15), httpx.AsyncClient(
+        async with asyncio.timeout(SEND_TIMEOUT), httpx.AsyncClient(
                 transport=transport, trust_env=False, follow_redirects=False) as client:
             response = await client.post(f"{GRAPH}/{GRAPH_VERSION}/{phone_number_id}/messages", json=payload,
                                          headers={"Authorization": f"Bearer {token}"})
@@ -251,6 +282,28 @@ async def post_message(token: str, phone_number_id: str, payload: dict, *,
     return "failed", None, code if type(code) is int else None
 
 
+async def upload_media(token: str, phone_number_id: str, data: bytes, mime: str, name: str, *,
+                       transport: httpx.AsyncBaseTransport | None = None) -> tuple[str | None, int | None]:
+    """Uploads a file for one send. Nothing reaches the customer here, so every failure is a clean "failed"."""
+    try:
+        async with asyncio.timeout(UPLOAD_TIMEOUT), httpx.AsyncClient(
+                transport=transport, trust_env=False, follow_redirects=False) as client:
+            response = await client.post(f"{GRAPH}/{GRAPH_VERSION}/{phone_number_id}/media",
+                                         data={"messaging_product": "whatsapp", "type": mime},
+                                         files={"file": (name, data, mime)},
+                                         headers={"Authorization": f"Bearer {token}"})
+        body = response.json()
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        return None, None
+    body = body if isinstance(body, dict) else {}
+    media_id = body.get("id")
+    if response.is_success and isinstance(media_id, str) and PROVIDER_ID.fullmatch(media_id):
+        return media_id, None
+    error = body.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    return None, code if type(code) is int else None
+
+
 def finish(message_id: int, status: str, wamid: str | None, code: int | None) -> dict:
     with get_db() as db:
         # The webhook holds the account lock while it stores status events; taking it here means that either this
@@ -272,8 +325,41 @@ def finish(message_id: int, status: str, wamid: str | None, code: int | None) ->
 
 @router.post("/threads/{thread_id}/messages")
 async def send_message(workspace_id: int, thread_id: int, body: SendDraft, user: str = Depends(get_current_user)):
-    reservation = await asyncio.to_thread(reserve, workspace_id, thread_id, body, user)
+    reservation = await asyncio.to_thread(reserve, workspace_id, thread_id, body.draft(), user)
     if not isinstance(reservation, Reservation):
         return reservation
+    status, wamid, code = await post_message(reservation.token, reservation.phone_number_id, reservation.payload)
+    return await asyncio.to_thread(finish, reservation.message_id, status, wamid, code)
+
+
+@router.post("/threads/{thread_id}/media")
+async def send_media(workspace_id: int, thread_id: int, request_id: Annotated[UUID, Form()],
+                     kind: Annotated[Literal["image", "document", "audio", "video"], Form()],
+                     file: Annotated[UploadFile, File()],
+                     caption: Annotated[str | None, Form(min_length=1, max_length=1024)] = None,
+                     user: str = Depends(get_current_user)):
+    """Servio keeps the file's name, size, type and checksum, not a copy of what was sent (PRD 3.8)."""
+    if caption is not None and kind == "audio":
+        raise HTTPException(422, "Audio messages have no caption")
+    await asyncio.to_thread(can_reach, workspace_id, thread_id, user)
+    data = await file.read(MAX_FILE_BYTES + 1)
+    if not data:
+        raise HTTPException(422, "The file is empty")
+    if len(data) > MAX_FILE_BYTES:
+        raise HTTPException(413, "Servio sends files up to 25 MB")
+    name = clean_file_name(file.filename, f"WhatsApp-{kind}")
+    mime = file.content_type or "application/octet-stream"
+    body = ({"caption": caption} if caption else {}) | ({"filename": name} if kind == "document" else {})
+    checksum = await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
+    draft = Draft(str(request_id), Outbound(MEDIA_KINDS[kind], size=len(data)), MEDIA_KINDS[kind], caption or f"[{kind}]",
+                  {"media": {"kind": kind, "name": name, "mime_type": mime, "size": len(data), "sha256": checksum}},
+                  {"type": kind, kind: body})
+    reservation = await asyncio.to_thread(reserve, workspace_id, thread_id, draft, user)
+    if not isinstance(reservation, Reservation):
+        return reservation
+    media_id, code = await upload_media(reservation.token, reservation.phone_number_id, data, mime, name)
+    if media_id is None:
+        return await asyncio.to_thread(finish, reservation.message_id, "failed", None, code)
+    reservation.payload[kind]["id"] = media_id
     status, wamid, code = await post_message(reservation.token, reservation.phone_number_id, reservation.payload)
     return await asyncio.to_thread(finish, reservation.message_id, status, wamid, code)

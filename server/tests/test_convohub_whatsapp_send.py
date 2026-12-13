@@ -1,4 +1,5 @@
 """P2.3.2 WhatsApp sending: policy gate, request_id replay, fake Meta outcomes and early status callbacks."""
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -25,7 +26,13 @@ class FakeMeta:
             "messaging_product": "whatsapp", "contacts": [{"input": CUSTOMER, "wa_id": CUSTOMER}],
             "messages": [{"id": f"wamid.OUT{len(self.requests)}"}]}))
 
+        self.uploads: list[httpx.Request] = []
+        self.upload = lambda request: httpx.Response(200, json={"id": f"MEDIA_UP{len(self.uploads)}"})
+
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/media"):
+            self.uploads.append(request)
+            return self.upload(request)
         self.requests.append(request)
         return self.respond(request)
 
@@ -36,8 +43,9 @@ def sender(hub, monkeypatch):
     monkeypatch.setattr(send, "get_db", get_db)
     api.app.include_router(send.router, prefix="/api/admin")
     meta = FakeMeta()
-    original = send.post_message
-    monkeypatch.setattr(send, "post_message", lambda *args: original(*args, transport=httpx.MockTransport(meta)))
+    for name in ("post_message", "upload_media"):
+        original = getattr(send, name)
+        monkeypatch.setattr(send, name, partial(original, transport=httpx.MockTransport(meta)))
     account = connect(api)
     return api, actor, get_db, account, meta
 
@@ -175,7 +183,7 @@ def test_status_callbacks_that_beat_the_send_response_are_merged(sender):
         raw = json.dumps({"object": "whatsapp_business_account", "entry": [{"id": "WABA_TEST_1", "changes": [{
             "field": "messages", "value": {"metadata": {"phone_number_id": "PHONE_TEST_A"}, "statuses": [status]}}]}]}).encode()
         signature = "sha256=" + hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
-        assert wa.persist_webhook(account["id"], raw, signature)["statuses"] == 1
+        assert wa.persist_webhook(account["id"], raw, signature)[0]["statuses"] == 1
         return httpx.Response(200, json={"messages": [{"id": "wamid.EARLY"}]})
 
     meta.respond = respond
@@ -274,3 +282,65 @@ def test_one_request_id_on_two_threads_at_once_gives_one_send_and_one_conflict(s
     codes = sorted(future.result(timeout=10).status_code for future in futures)
     pool.shutdown()
     assert codes == [200, 409] and len(meta.requests) == 1
+
+
+def send_file(api, thread, data, *, kind="image", name="photo.png", mime="image/png", request_id=None, **fields):
+    return api.post(f"/api/admin/workspaces/1/whatsapp/threads/{thread}/media",
+                    data={"request_id": request_id or str(uuid4()), "kind": kind, **fields},
+                    files={"file": (name, data, mime)})
+
+
+def test_media_is_uploaded_then_sent_once_per_request_id(sender):
+    api, _, get_db, account, meta = sender
+    inbound(api, account, "wamid.IN1")
+    thread = thread_id(get_db)
+    request_id = str(uuid4())
+    sent = send_file(api, thread, b"%PDF invoice", kind="document", name="../ใบเสนอราคา.pdf", mime="application/pdf",
+                     caption="ใบเสนอราคา", request_id=request_id)
+    assert (sent.status_code, sent.json()["status"], sent.json()["message_type"]) == (200, "accepted", "file"), sent.text
+    upload = meta.uploads[0]
+    assert upload.url.path == "/v27.0/PHONE_TEST_A/media" and upload.headers["Authorization"] == f"Bearer {TOKEN}"
+    assert b"%PDF invoice" in upload.content and b'name="messaging_product"' in upload.content
+    assert json.loads(meta.requests[0].content) == {
+        "messaging_product": "whatsapp", "recipient_type": "individual", "to": CUSTOMER, "type": "document",
+        "document": {"caption": "ใบเสนอราคา", "filename": "ใบเสนอราคา.pdf", "id": "MEDIA_UP1"}}
+
+    replay = send_file(api, thread, b"%PDF invoice", kind="document", name="../ใบเสนอราคา.pdf",
+                       mime="application/pdf", caption="ใบเสนอราคา", request_id=request_id)
+    assert replay.json() == sent.json() and len(meta.uploads) == len(meta.requests) == 1
+    changed = send_file(api, thread, b"%PDF other", kind="document", name="../ใบเสนอราคา.pdf",
+                        mime="application/pdf", caption="ใบเสนอราคา", request_id=request_id)
+    assert changed.status_code == 409, "the same request id with a different file is a different message"
+    with get_db() as db:
+        details = db.scalar(select(wa.WhatsAppMessage.details).where(wa.WhatsAppMessage.request_id == request_id))
+    assert details["media"]["sha256"] == hashlib.sha256(b"%PDF invoice").hexdigest()
+
+
+def test_media_limits_and_rules_are_checked_before_meta(sender):
+    api, _, get_db, account, meta = sender
+    inbound(api, account, "wamid.IN1")
+    thread = thread_id(get_db)
+    big = send_file(api, thread, b"x" * (5 * 1024 * 1024 + 1))
+    assert big.json()["detail"] == {"reasons": ["media_too_large"], "alternatives": []}
+    assert send_file(api, thread, b"x" * (25 * 1024 * 1024 + 1), kind="document").status_code == 413
+    assert send_file(api, thread, b"", kind="document").status_code == 422
+    assert send_file(api, thread, b"ogg", kind="audio", mime="audio/ogg", caption="hi").status_code == 422
+    assert send_file(api, thread, b"png", kind="sticker").status_code == 422
+    assert meta.uploads == [] and meta.requests == [] and outbound(get_db) == []
+
+
+def test_a_failed_upload_sends_nothing(sender):
+    api, _, get_db, account, meta = sender
+    meta.upload = lambda request: httpx.Response(400, json={"error": {"code": 131053, "message": "Media upload error"}})
+    inbound(api, account, "wamid.IN1")
+    failed = send_file(api, thread_id(get_db), b"png")
+    assert (failed.json()["status"], failed.json()["error_code"]) == ("failed", 131053)
+    assert meta.requests == [], "no message is sent without an uploaded media id"
+
+
+def test_a_media_upload_from_someone_without_access_is_not_read(sender, monkeypatch):
+    api, actor, get_db, account, meta = sender
+    inbound(api, account, "wamid.IN1")
+    actor[0] = "other"
+    monkeypatch.setattr(send.hashlib, "sha256", lambda data: (_ for _ in ()).throw(AssertionError("file was hashed")))
+    assert send_file(api, thread_id(get_db), b"png").status_code == 404

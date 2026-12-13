@@ -13,7 +13,7 @@ Consent = Literal["unknown", "opted_in", "opted_out"]
 Sender = Literal["owner", "manager", "operator", "viewer", "ai"]
 Reason = Literal[
     "no_permission", "opted_out", "unsupported_content", "session_closed", "window_closed",
-    "template_unknown", "template_not_approved", "template_variables", "opt_in_required",
+    "template_unknown", "template_not_approved", "template_variables", "opt_in_required", "media_too_large",
 ]
 Alternative = Literal["send_text", "send_template", "wait_for_customer", "record_opt_in", "ask_manager"]
 
@@ -34,6 +34,7 @@ class Outbound:
     template: str | None = None
     language: str | None = None
     variables: tuple[str, ...] = ()
+    size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,8 @@ def check(channel: ChannelType, message: Outbound, facts: SendFacts) -> Decision
         reasons.append("unsupported_content")
         if "text" in caps.outbound:
             alternatives.append("send_text")
+    elif message.size is not None and message.size > caps.media_limits.get(message.kind, message.size):
+        reasons.append("media_too_large")
 
     # A provider template is the only message a business may start; a free-form message answers the customer.
     provider_template = message.kind == "template" and caps.templates
