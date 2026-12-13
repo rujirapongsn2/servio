@@ -1,0 +1,43 @@
+{
+  "_note": "Synthetic Meta Cloud API webhook shape for P2.1/P2.2 tests. No real numbers, accounts or tokens. Field names follow the public webhook format; verify against Meta docs before P2.2 relies on them.",
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA_TEST_1",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {"display_phone_number": "15550000001", "phone_number_id": "PHONE_TEST_A"},
+            "contacts": [{"wa_id": "15551110000", "profile": {"name": "Test Customer"}}],
+            "messages": [
+              {"id": "wamid.SAME", "from": "15551110000", "timestamp": "1765584000", "type": "text", "text": {"body": "สั่งซื้อ 2 ชิ้น"}},
+              {"id": "wamid.SAME", "from": "15551110000", "timestamp": "1765584000", "type": "text", "text": {"body": "สั่งซื้อ 2 ชิ้น"}}
+            ],
+            "statuses": [
+              {"id": "wamid.OUT1", "recipient_id": "15551110000", "timestamp": "1765584070", "status": "read"},
+              {"id": "wamid.OUT1", "recipient_id": "15551110000", "timestamp": "1765584010", "status": "sent"},
+              {"id": "wamid.OUT1", "recipient_id": "15551110000", "timestamp": "1765584050", "status": "delivered"}
+            ]
+          }
+        },
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {"display_phone_number": "15550000002", "phone_number_id": "PHONE_TEST_B"},
+            "contacts": [{"wa_id": "15551110000", "profile": {"name": "Test Customer"}}],
+            "messages": [
+              {"id": "wamid.SAME", "from": "15551110000", "timestamp": "1765584001", "type": "image", "image": {"id": "MEDIA_TEST_1", "mime_type": "image/jpeg"}}
+            ],
+            "statuses": [
+              {"id": "wamid.OUT2", "recipient_id": "15551110000", "timestamp": "1765584020", "status": "sent"},
+              {"id": "wamid.OUT2", "recipient_id": "15551110000", "timestamp": "1765584030", "status": "failed", "errors": [{"code": 131047, "title": "Re-engagement message"}]}
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
