@@ -1,27 +1,75 @@
 """Dispatch and execute durable ConvoFlow schedules."""
 import asyncio
-from datetime import timedelta
+from contextlib import contextmanager
 import logging
+from threading import Event, Thread
+from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import case, delete, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
-from app.convoflow import BatchClaim, BatchPaused, Workflow, WorkspaceWorkflow, build_run, deliver_run, now_utc, require_editor
-from app.convoflow_schedule_types import Job, JobPage, Schedule, next_occurrence
+from app.convoflow import (
+    BatchClaim, BatchPaused, Run, Workflow, WorkspaceWorkflow, build_run, deliver_run, now_utc,
+    owned, require_editor, run_info,
+)
+from app.convoflow_schedule_types import LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, next_occurrence
 from app.database import is_operator_only_user
 from app.db_config import get_db
 from app.orm_models import Admin
 
 logger = logging.getLogger(__name__)
-LEASE = timedelta(minutes=5)
+HEARTBEAT_SECONDS = 30
+DELIVERY_OUTCOME = {
+    "sent": "succeeded", "rejected": "delivery_failed", "blocked": "blocked",
+    "unconfirmed": "unconfirmed", "sending": "unconfirmed",
+}
+
+
+def _release(db, job, status, reason=None):
+    job.status, job.failure_reason = status, reason
+    job.claim_token = None
+    if status != "retrying":
+        job.retry_at = None
+    if status not in {"queued", "retrying"}:
+        db.execute(delete(JobPage).where(JobPage.job_id == job.id))
+
+
+def _recover(db, job, now, reason, *, retry=True):
+    """Only repeat work for which we can rule out an external side effect."""
+    if job.run_id is not None:
+        receipt = db.get(Delivery, job.run_id)
+        if receipt is not None:
+            status = DELIVERY_OUTCOME.get(receipt.status, "delivery_issue")
+            _release(db, job, status, "check_destination" if status == "unconfirmed" else None)
+            return
+    elif job.model_started:
+        _release(db, job, "dead_letter", "model_interrupted")
+        return
+
+    if not retry:
+        _release(db, job, "dead_letter", reason)
+        return
+    job.failures += 1
+    if job.failures > len(RETRY_DELAYS):
+        _release(db, job, "dead_letter", reason)
+    else:
+        job.retry_at = now + RETRY_DELAYS[job.failures - 1]
+        _release(db, job, "retrying", reason)
 
 
 def enqueue_due(now):
     with get_db() as db:
-        # Only resume work before the atomic run/receipt boundary. Never replay dispatch.
-        resumable = Job.run_id.is_(None) & select(JobPage.job_id).where(JobPage.job_id == Job.id).exists()
-        db.execute(update(Job).where(Job.status == "running", Job.started_at <= now - LEASE)
-                   .values(status=case((resumable, "queued"), else_="interrupted")))
+        last_seen = func.coalesce(Job.heartbeat_at, Job.started_at)
+        expired = db.scalars(select(Job).where(
+            Job.status == "running", or_(last_seen.is_(None), last_seen <= now - LEASE),
+        ).order_by(Job.id).limit(50).with_for_update(skip_locked=True)).all()
+        for job in expired:
+            if not job.claim_token:
+                # Legacy jobs lack a trustworthy marker for an in-flight model request.
+                _release(db, job, "interrupted", "legacy_claim")
+            else:
+                _recover(db, job, now, "lease_expired")
         due = db.scalars(select(Schedule).join(Workflow, Workflow.id == Schedule.workflow_id)
                          .where(Schedule.enabled.is_(True), Schedule.next_at <= now)
                          .order_by(Schedule.next_at).limit(20).with_for_update(of=Schedule, skip_locked=True)).all()
@@ -32,92 +80,151 @@ def enqueue_due(now):
             if existing is not None:
                 continue
             active = db.scalar(select(Job.id).where(Job.workflow_id == schedule.workflow_id,
-                                                    Job.status.in_(("queued", "running"))).limit(1))
-            db.add(Job(workflow_id=schedule.workflow_id, revision=schedule.revision, generation=schedule.generation, due_at=slot,
-                       deliver=schedule.deliver, status="skipped" if active or slot <= now - LEASE else "queued"))
+                                                    Job.status.in_(("queued", "running", "retrying"))).limit(1))
+            db.add(Job(workflow_id=schedule.workflow_id, revision=schedule.revision, generation=schedule.generation,
+                       due_at=slot, deliver=schedule.deliver,
+                       status="skipped" if active or slot <= now - LEASE else "queued"))
 
 
-def claim(now):
+def claim(now) -> BatchClaim | None:
     with get_db() as db:
-        job = db.scalar(select(Job).where(Job.status == "queued").order_by(Job.due_at, Job.id)
-                        .limit(1).with_for_update(skip_locked=True))
+        job = db.scalar(select(Job).where(or_(
+            Job.status == "queued", and_(Job.status == "retrying", Job.retry_at <= now),
+        )).order_by(Job.due_at, Job.id).limit(1).with_for_update(skip_locked=True))
         if job is None:
             return None
-        job.status, job.started_at = "running", now
-        return job.id
+        job.status, job.started_at, job.heartbeat_at = "running", now, now
+        job.retry_at, job.failure_reason = None, None
+        job.claim_token = uuid4().hex
+        return BatchClaim(job.id, job.claim_token)
 
 
-def process(job_id):
-    status, run_id = "failed", None
-    scoped = False
-    batch = None
+def _active(batch, now):
+    return (Job.id == batch.job_id, Job.status == "running", Job.claim_token == batch.token,
+            Job.heartbeat_at > now - LEASE)
+
+
+def heartbeat(batch: BatchClaim, now) -> bool:
+    with get_db() as db:
+        result = db.execute(update(Job).where(*_active(batch, now), Job.heartbeat_at <= now).values(heartbeat_at=now))
+        return result.rowcount == 1
+
+
+@contextmanager
+def _keep_alive(batch):
+    stop = Event()
+
+    def renew():
+        while not stop.wait(HEARTBEAT_SECONDS):
+            try:
+                if not heartbeat(batch, now_utc()):
+                    return
+            except Exception as error:
+                logger.warning("ConvoFlow heartbeat %s failed: %s", batch.job_id, type(error).__name__)
+
+    thread = Thread(target=renew, name=f"convoflow-heartbeat-{batch.job_id}", daemon=True)
+    thread.start()
     try:
-        with get_db() as db:
-            job = db.get(Job, job_id)
-            if not job or job.status != "running" or job.run_id is not None:
-                return
-            batch = BatchClaim(job.id, job.started_at)
-            workflow = db.get(Workflow, job.workflow_id)
-            schedule = db.get(Schedule, job.workflow_id)
-            if (not schedule or not schedule.enabled or schedule.revision != job.revision
-                    or workflow.revision != job.revision or schedule.generation != job.generation):
-                raise HTTPException(409, "Queued schedule is no longer current.")
-            workflow_id, revision, due, delivery = job.workflow_id, job.revision, job.due_at, job.deliver
-            generation = job.generation
-            scoped = db.get(WorkspaceWorkflow, workflow_id) is not None
-            actor_id = schedule.run_as_id if scoped else workflow.owner_id
-            actor = db.get(Admin, actor_id) if actor_id is not None else None
-            if actor is None:
-                raise HTTPException(403, "Schedule account no longer exists.")
-            user = actor.username
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def _execute(batch):
+    with get_db() as db:
+        job = db.scalar(select(Job).where(*_active(batch, now_utc())))
+        if job is None:
+            return None
+        workflow = db.get(Workflow, job.workflow_id)
+        schedule = db.get(Schedule, job.workflow_id)
+        if (not schedule or not schedule.enabled or schedule.revision != job.revision
+                or workflow.revision != job.revision or schedule.generation != job.generation):
+            raise HTTPException(409, "Queued schedule is no longer current.")
+        workflow_id, revision, due, delivery = job.workflow_id, job.revision, job.due_at, job.deliver
+        generation = job.generation
+        scoped = db.get(WorkspaceWorkflow, workflow_id) is not None
+        actor_id = schedule.run_as_id if scoped else workflow.owner_id
+        actor = db.get(Admin, actor_id) if actor_id is not None else None
+        if actor is None:
+            raise HTTPException(403, "Schedule account no longer exists.")
+        user = actor.username
         if not scoped:
             if is_operator_only_user(user):
                 raise HTTPException(403, "Owner has no schedule access.")
             require_editor(user)
-        run = build_run(workflow_id, revision, user, due, schedule_generation=generation,
-                        actor_id=actor_id if scoped else None, claim=batch)
-        run_id = run["id"]
-        processing = run["status"]
-        action = next((node for node in run["logic"] if node["kind"] == "action"), None)
-        if not delivery or processing != "succeeded":
-            status = processing
-        elif not action or action["skipped"]:
-            status = "no_match"
-        elif action.get("action", {}).get("status") != "preview":
-            status = "blocked"
+        run = None
+        if job.run_id is not None:
+            # The worker died after committing a Run but before creating a Delivery.
+            owned(db, user, workflow_id, write=True)
+            saved = db.get(Run, job.run_id)
+            if not saved or saved.workflow_id != workflow_id or saved.revision != revision:
+                raise HTTPException(409, "Saved run is no longer current.")
+            run = run_info(db, user, saved)
+
+    options = dict(schedule_generation=generation, actor_id=actor_id if scoped else None, claim=batch)
+    if run is None:
+        run = build_run(workflow_id, revision, user, due, **options)
+    if not delivery or run["status"] != "succeeded":
+        return run["status"]
+    action = next((node for node in run["logic"] if node["kind"] == "action"), None)
+    if not action or action["skipped"]:
+        return "no_match"
+    state = action.get("action", {}).get("status")
+    if state == "preview":
+        state = deliver_run(workflow_id, run["id"], user, **options)["status"]
+    if state == "source_unavailable":
+        return "blocked"
+    return DELIVERY_OUTCOME.get(state, "delivery_issue")
+
+
+def _finish(batch, status, reason=None):
+    now = now_utc()
+    with get_db() as db:
+        job = db.scalar(select(Job).where(*_active(batch, now)).with_for_update())
+        if job is None:
+            return
+        if status in {"recover", "dead_letter"}:
+            _recover(db, job, now, reason, retry=status == "recover")
+            return
+        _release(db, job, status, reason)
+        if status == "blocked" and db.get(WorkspaceWorkflow, job.workflow_id) is not None:
+            db.execute(update(Schedule).where(Schedule.workflow_id == job.workflow_id,
+                                              Schedule.generation == job.generation)
+                       .values(enabled=False, next_at=None))
+
+
+def process(batch: BatchClaim):
+    with _keep_alive(batch):
+        try:
+            status = _execute(batch)
+        except BatchPaused:
+            _finish(batch, "queued")
+        except HTTPException as error:
+            if error.status_code in {403, 404, 409}:
+                _finish(batch, "blocked", "access_or_revision")
+            elif error.status_code in {408, 429} or error.status_code >= 500:
+                _finish(batch, "recover", "service_error")
+            else:
+                _finish(batch, "failed", "invalid_request")
+        except (ConnectionError, TimeoutError, PoolTimeout, OperationalError) as error:
+            _finish(batch, "recover", "connection_error" if isinstance(error, ConnectionError) else "service_error")
+        except Exception as error:
+            logger.warning("ConvoFlow job %s failed: %s", batch.job_id, type(error).__name__)
+            # Unexpected code failures should not be retried blindly. A receipt takes precedence.
+            _finish(batch, "dead_letter", "worker_error")
         else:
-            options = {"actor_id": actor_id} if scoped else {}
-            # Once dispatch begins an unexpected transport failure may follow a successful send.
-            status = "unconfirmed"
-            outcome = deliver_run(workflow_id, run_id, user, schedule_generation=generation, **options)["status"]
-            status = {"sent": "succeeded", "unconfirmed": "unconfirmed", "rejected": "delivery_failed",
-                      "blocked": "blocked"}.get(outcome, "delivery_issue")
-    except BatchPaused:
-        status = "queued"
-    except HTTPException as error:
-        status = "blocked" if error.status_code in {403, 404, 409} else "failed"
-    except Exception as error:
-        logger.warning("ConvoFlow job %s failed: %s", job_id, type(error).__name__)
-    # A hard stop must leave the running claim and committed pages recoverable.
-    if batch:
-        with get_db() as db:
-            changed = db.execute(update(Job).where(Job.id == job_id, Job.status == "running",
-                                                   Job.started_at == batch.started_at)
-                                 .values(status=status, run_id=run_id))
-            if changed.rowcount and status != "queued":
-                db.execute(delete(JobPage).where(JobPage.job_id == job_id))
-                if scoped and status == "blocked":
-                    db.execute(update(Schedule).where(Schedule.workflow_id == workflow_id, Schedule.generation == generation)
-                               .values(enabled=False, next_at=None))
+            if status is not None:
+                _finish(batch, status, "check_destination" if status == "unconfirmed" else None)
 
 
 def work_once():
     now = now_utc()
     enqueue_due(now)
-    job_id = claim(now)
-    if job_id is not None:
-        process(job_id)
-    return job_id is not None
+    batch = claim(now)
+    if batch is not None:
+        process(batch)
+    return batch is not None
 
 
 async def worker_loop():

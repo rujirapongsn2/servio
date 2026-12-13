@@ -18,6 +18,15 @@ SCHEDULE_ACTOR_UPGRADE = (
 )
 
 
+JOB_UPGRADES = [
+    "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS " + column for column in (
+        "claim_token VARCHAR(32)", "heartbeat_at TIMESTAMP", "retry_at TIMESTAMP",
+        "failures INTEGER NOT NULL DEFAULT 0", "failure_reason VARCHAR(48)",
+        "model_started BOOLEAN NOT NULL DEFAULT false",
+    )
+]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
@@ -33,6 +42,8 @@ def main():
         print("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]';")
         print(schedule_status_upgrade + ";")
         print(SCHEDULE_ACTOR_UPGRADE + ";")
+        for statement in JOB_UPGRADES:
+            print(statement + ";")
         return
 
     database_url = os.environ.get("DATABASE_URL")
@@ -53,6 +64,8 @@ def main():
             connection.execute(text("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]'"))
             connection.execute(text(schedule_status_upgrade))
             connection.execute(text(SCHEDULE_ACTOR_UPGRADE))
+            for statement in JOB_UPGRADES:
+                connection.execute(text(statement))
     finally:
         engine.dispose()
     print("ConvoFlow schema is ready.")

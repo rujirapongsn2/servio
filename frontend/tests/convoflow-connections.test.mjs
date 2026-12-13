@@ -119,3 +119,12 @@ test("AI coverage accounts for every incomplete message independently of preview
   delete run.logic[0].coverage;
   assert.equal(model.parseRun(run).logic[0].coverage, null);
 });
+
+test("scheduled job statuses distinguish expired leases, retries and manual review", () => {
+  assert.equal(model.jobStatus("running", true), "lease_expired");
+  assert.equal(model.jobStatus("running", undefined), "running");
+  assert.equal(model.jobStatus("succeeded", true), "succeeded");
+  assert.equal(model.runLabel("retrying", th => th), "รอลองใหม่");
+  assert.equal(model.runLabel("dead_letter", (_, en) => en), "Needs review");
+  assert.equal(model.runTone("lease_expired"), "text-danger");
+});

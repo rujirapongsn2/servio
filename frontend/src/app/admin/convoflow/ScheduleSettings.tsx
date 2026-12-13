@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 
 import { CalendarClock, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { id, runLabel, runTone } from "./model";
+import { id, jobStatus, runLabel, runTone } from "./model";
 import { isRow } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
 
@@ -48,6 +48,15 @@ const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 te
 
 function reasonLabel(reason: string | null, tr: Translate) {
   switch (reason) {
+    case "connection_error": return tr("เชื่อมต่อไม่ได้", "Connection failed");
+    case "service_error": return tr("บริการไม่พร้อม", "Service unavailable");
+    case "lease_expired": return tr("Worker ขาดการติดต่อ", "Worker heartbeat lost");
+    case "access_or_revision": return tr("ตรวจสิทธิ์และรุ่น Workflow", "Check permissions and revision");
+    case "invalid_request": return tr("คำขอไม่ถูกต้อง", "Invalid request");
+    case "worker_error": return tr("Worker ทำงานผิดพลาด", "Worker error");
+    case "legacy_claim": return tr("งานค้างจากรุ่นก่อน", "Interrupted before upgrade");
+    case "model_interrupted": return tr("ยังยืนยันผล AI ไม่ได้", "AI result uncertain");
+    case "check_destination": return tr("ตรวจที่ปลายทางก่อนส่งซ้ำ", "Check destination before resending");
     case "model_budget": return tr("ถึงขีดจำกัดเวลา หรือจำนวนครั้งที่เรียก AI", "AI time or call limit reached");
     case "summary_unavailable": return tr("บริการสรุปไม่พร้อม", "Summary service unavailable");
     case "summary_invalid_response": return tr("ตรวจสอบผลสรุปไม่ได้", "Invalid summary response");
@@ -65,10 +74,19 @@ function parseSchedule(value: unknown) {
   const batches = isRow(value.last) && isRow(value.last.batches) ? value.last.batches : null;
   const progress = batches && id(batches.total) && typeof batches.done === "number"
     ? { done: batches.done, total: batches.total } : null;
+  const review = Array.isArray(value.review) ? value.review.flatMap(item =>
+    isRow(item) && id(item.id) && typeof item.status === "string" && typeof item.at === "string"
+      ? [{ id: item.id, status: item.status, at: item.at, runId: id(item.run_id) ? item.run_id : null,
+        failures: typeof item.failures === "number" ? item.failures : 0,
+        reason: typeof item.reason === "string" ? item.reason : null }] : []) : [];
+  const reviewMore = value.review_more === true;
   const last = isRow(value.last) && typeof value.last.status === "string" && typeof value.last.at === "string"
-    ? { status: value.last.status, at: value.last.at, progress,
+    ? { status: jobStatus(value.last.status, value.last.lease_expired), at: value.last.at, progress,
+      heartbeat: typeof value.last.heartbeat_at === "string" ? value.last.heartbeat_at : null,
+      retry: typeof value.last.retry_at === "string" ? value.last.retry_at : null,
+      failures: typeof value.last.failures === "number" ? value.last.failures : 0,
       reason: typeof value.last.reason === "string" ? value.last.reason : null, runId: id(value.last.run_id) ? value.last.run_id : null } : null;
-  if (config === null) return { schedule: initial, paused: false, next: null, last, checkedAt };
+  if (config === null) return { schedule: initial, paused: false, next: null, last, checkedAt, review, reviewMore };
   if (!isRow(config) || typeof config.enabled !== "boolean" || typeof config.deliver !== "boolean"
     || (config.frequency !== "daily" && config.frequency !== "weekly") || typeof config.local_time !== "string"
     || typeof config.timezone !== "string" || typeof config.weekday !== "number") throw new Error("Invalid schedule settings");
@@ -76,7 +94,7 @@ function parseSchedule(value: unknown) {
     enabled: config.enabled, deliver: config.deliver, frequency: config.frequency,
     local_time: config.local_time, timezone: config.timezone, weekday: config.weekday,
   };
-  return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last, checkedAt };
+  return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last, checkedAt, review, reviewMore };
 }
 
 export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
@@ -86,6 +104,9 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
   const path = `/convoflow/workflows/${workflowId}/schedule`;
   const [schedule, setSchedule] = useState<Schedule>(initial);
   const [result, setResult] = useState<ReturnType<typeof parseSchedule> | null>(null);
+  const [pages, setPages] = useState<number[]>([]);
+  const cursor = pages.at(-1);
+  const refreshPath = cursor ? `${path}?review_before=${cursor}` : path;
   const [stale, setStale] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(true);
@@ -107,7 +128,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     if (!expanded || busy) return;
     const abort = new AbortController();
     const refresh = () => {
-      workflowRequest(path, { signal: abort.signal }).then(parseSchedule).then(data => {
+      workflowRequest(refreshPath, { signal: abort.signal }).then(parseSchedule).then(data => {
         if (!abort.signal.aborted) {
           setResult(data);
           setStale(false);
@@ -117,7 +138,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     refresh();
     const timer = setInterval(refresh, 5000);
     return () => { abort.abort(); clearInterval(timer); };
-  }, [expanded, path, busy]);
+  }, [expanded, refreshPath, busy]);
   const status: ScheduleStatus = stale ? "unavailable" : result
     ? result.schedule.enabled ? "active" : result.paused ? "paused" : scoped && result.last?.status === "blocked" ? "blocked" : "off"
     : error ? "unavailable" : "loading";
@@ -133,6 +154,7 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
       }));
       setResult(data);
       setSchedule(data.schedule);
+      setPages([]);
       setMessage(tr("บันทึกตารางเวลาแล้ว", "Schedule saved"));
     } catch (error) {
       setError(error instanceof Error && error.message === "Workspace report destination is unavailable or changed."
@@ -143,10 +165,10 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     }
   }
   const reason = reasonLabel(result?.last?.reason ?? null, tr);
-  const scheduleDate = (value: string) => {
+  const scheduleDate = (value: string, seconds = false) => {
     if (!result) return date(value);
     try {
-      return new Intl.DateTimeFormat(locale, { timeZone: result.schedule.timezone, dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+      return new Intl.DateTimeFormat(locale, { timeZone: result.schedule.timezone, dateStyle: "medium", timeStyle: seconds ? "medium" : "short" }).format(new Date(value));
     } catch {
       return date(value);
     }
@@ -218,6 +240,11 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
       {tr("รอบล่าสุด", "Last run")} {scheduleDate(result.last.at)} ·{" "}
       <span className={runTone(result.last.status)}>{runLabel(result.last.status, tr)}{reason && ` · ${reason}`}</span>
     </p>}
+    {result?.last?.retry && <p role="status" className="text-xs text-fg-2">
+      {tr("ลองใหม่ครั้งที่", "Retry")} {result.last.failures} · {scheduleDate(result.last.retry, true)}
+    </p>}
+    {result?.last?.heartbeat && ["running", "lease_expired"].includes(result.last.status) &&
+      <p className="text-xs text-fg-2">{tr("Worker ติดต่อล่าสุด", "Last heartbeat")} {scheduleDate(result.last.heartbeat, true)}</p>}
     {result?.last?.progress && <p role="status" className="text-xs text-fg-2">
       {tr("เตรียมข้อมูลแล้ว", "Input batches saved")} {result.last.progress.done}/{result.last.progress.total}
     </p>}
@@ -225,6 +252,23 @@ export function ScheduleSettings({ workflowId, revision, scoped, disabled, hasAc
     {result?.checkedAt && <p className="text-xs text-fg-2">{tr("ตรวจล่าสุด", "Last checked")} {scheduleDate(result.checkedAt)}</p>}
     {result?.last?.runId && <Button className="mt-2" variant="outline" size="sm"
       onClick={() => { if (result.last?.runId) onRun(result.last.runId); }}>{tr("เปิดผลรอบตามเวลา", "Open scheduled run")}</Button>}
+    {result && (result.review.length > 0 || cursor) && <details className="mt-3 text-sm">
+      <summary className="cursor-pointer font-medium">{tr("คิวตรวจสอบ", "Review queue")}</summary>
+      <ul className="divide-y divide-border">
+        {result.review.map(item => <li key={item.id} className="flex flex-wrap items-center gap-2 py-2">
+          <span>{scheduleDate(item.at)}</span>
+          <span className={runTone(item.status)}>{runLabel(item.status, tr)}</span>
+          <span>{reasonLabel(item.reason, tr)}</span>
+          {item.failures > 0 && <span>{tr(`ล้มเหลว ${item.failures} ครั้ง`, `${item.failures} failures`)}</span>}
+          {item.runId && <Button variant="outline" size="sm" onClick={() => onRun(item.runId!)}>
+            {tr("เปิดผล", "Open run")} #{item.runId}
+          </Button>}
+        </li>)}
+      </ul>
+      {cursor && <Button variant="outline" size="sm" onClick={() => setPages(pages.slice(0, -1))}>{tr("ใหม่กว่า", "Newer")}</Button>}
+      {result.reviewMore && result.review.length > 0 && <Button variant="outline" size="sm"
+        onClick={() => setPages([...pages, result.review[result.review.length - 1].id])}>{tr("เก่ากว่า", "Older")}</Button>}
+    </details>}
     {message && <p role="status" className="mt-2 text-sm">{message}</p>}
     {error && <p role="alert" className="mt-2 text-sm text-red-600">{error}</p>}
     </div>

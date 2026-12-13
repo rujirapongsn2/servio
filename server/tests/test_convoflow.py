@@ -81,6 +81,7 @@ def client(monkeypatch):
         monkeypatch.setattr(convoflow, "get_db", get_db)
         monkeypatch.setattr(convoflow, "now_utc", lambda: CLOCK)
         monkeypatch.setattr(convoflow_worker, "get_db", get_db)
+        monkeypatch.setattr(convoflow_worker, "now_utc", lambda: CLOCK)
         monkeypatch.setattr(convoflow_worker, "is_operator_only_user", lambda user: False)
         monkeypatch.setattr(convoflow_action, "get_accessible_team_ids", lambda user, role: None if user == "owner" else [])
         monkeypatch.setattr(convoflow, "is_viewer_only_user", lambda user: user == "viewer")
@@ -644,12 +645,12 @@ def test_schedule_creates_one_run_at_due_time(client, monkeypatch):
             list(pool.map(convoflow_worker.enqueue_due, [due, due]))
             claims = list(pool.map(convoflow_worker.claim, [due, due]))
         assert len([key for key in claims if key is not None]) == 1
-        job_id = next(key for key in claims if key is not None)
+        batch = next(key for key in claims if key is not None)
     else:
         convoflow_worker.enqueue_due(due)
         convoflow_worker.enqueue_due(due)
-        job_id = convoflow_worker.claim(due)
-    convoflow_worker.process(job_id)
+        batch = convoflow_worker.claim(due)
+    convoflow_worker.process(batch)
     status = api.get(path).json()
     assert status["last"]["status"] == "succeeded"
     assert status["last"]["at"] == "2026-11-26T12:01:00+00:00"
@@ -938,7 +939,7 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
 
     due = CLOCK + timedelta(minutes=1)
     convoflow_worker.enqueue_due(due)
-    job_id = convoflow_worker.claim(due)
+    batch = convoflow_worker.claim(due)
 
     def revoke_destination():
         actor[0] = "owner"
@@ -969,9 +970,9 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
         return "sent"
 
     monkeypatch.setattr(convoflow, "send_report", send)
-    convoflow_worker.process(job_id)
+    convoflow_worker.process(batch)
     with db_session() as db:
-        job = db.get(Job, job_id)
+        job = db.get(Job, batch.job_id)
         expected_run = revoked in (None, "destination_before_send")
         assert job.status == ("succeeded" if revoked is None else "blocked")
         assert db.get(Schedule, workflow_id).enabled == (revoked is None)
@@ -1371,7 +1372,7 @@ def test_scheduled_batch_resume_freezes_membership_and_commits_once(client, monk
     assert api.put(path + "/schedule", json=config).status_code == 200
     due = CLOCK + timedelta(minutes=1)
     convoflow_worker.enqueue_due(due)
-    job_id = convoflow_worker.claim(due)
+    batch = convoflow_worker.claim(due)
     project = convoflow.project_page
     attempts = []
 
@@ -1384,13 +1385,13 @@ def test_scheduled_batch_resume_freezes_membership_and_commits_once(client, monk
 
     monkeypatch.setattr(convoflow, "project_page", interrupt)
     with pytest.raises(PowerLoss):
-        convoflow_worker.process(job_id)
+        convoflow_worker.process(batch)
 
     with get_db() as db:
-        first = db.get(JobPage, (job_id, 0))
+        first = db.get(JobPage, (batch.job_id, 0))
         assert first.results and "T02" not in json.dumps(first.results)
-        assert db.get(JobPage, (job_id, 1)).results is None
-        assert db.get(Job, job_id).run_id is None
+        assert db.get(JobPage, (batch.job_id, 1)).results is None
+        assert db.get(Job, batch.job_id).run_id is None
         # A backdated insert and a repeated webhook cannot change this slot.
         db.add(message(20000, 11, CLOCK, "T02 late"))
         event = {"mode": "active", "type": "message", "source": {"type": "group", "groupId": "C" + "1" * 32},
@@ -1402,11 +1403,13 @@ def test_scheduled_batch_resume_freezes_membership_and_commits_once(client, monk
     assert api.get(path + "/schedule").json()["last"]["batches"] == {"done": 1, "total": 20}
     later = due + convoflow_worker.LEASE
     convoflow_worker.enqueue_due(later)
-    assert convoflow_worker.claim(later) == job_id
+    assert convoflow_worker.claim(later) is None
+    replacement = convoflow_worker.claim(later + timedelta(seconds=30))
+    assert replacement.job_id == batch.job_id
     with get_db() as db, pytest.raises(convoflow.HTTPException):
-        convoflow.BatchClaim(job_id, due).lock(db, key)
-    convoflow_worker.process(job_id)
-    convoflow_worker.process(job_id)
+        batch.lock(db, key)
+    convoflow_worker.process(replacement)
+    convoflow_worker.process(replacement)
     first_key = count + 99
     assert attempts.count(first_key) == 1
     assert attempts.count(first_key - convoflow.BATCH_SIZE) == 2
@@ -1416,7 +1419,7 @@ def test_scheduled_batch_resume_freezes_membership_and_commits_once(client, monk
         run = db.scalars(select(convoflow.Run)).one()
         assert run.message_ids == list(reversed(range(100, count + 100)))
         assert sorted(run.logic[0]["branches"][0]["message_ids"]) == list(range(100, count + 100))
-        assert db.get(Job, job_id).run_id == run.id
+        assert db.get(Job, batch.job_id).run_id == run.id
         assert db.scalar(select(JobPage.job_id)) is None
 
 
@@ -1493,8 +1496,9 @@ def test_batch_slice_preserves_checkpoint_and_rechecks_withdrawals(client, monke
     if withdraw:
         with get_db() as db:
             db.get(HubLineMessage, 150).status = "removed"
-    assert convoflow_worker.claim(due + timedelta(seconds=1)) == job
-    convoflow_worker.process(job)
+    next_claim = convoflow_worker.claim(due + timedelta(seconds=1))
+    assert next_claim.job_id == job.job_id
+    convoflow_worker.process(next_claim)
     last = api.get(path).json()["last"]
     assert last["status"] == ("blocked" if withdraw else "succeeded")
     assert (last["run_id"] is None) == withdraw
@@ -1521,15 +1525,216 @@ def test_worker_loss_after_dispatch_never_resumes_as_input_batch(client, monkeyp
     monkeypatch.setattr(convoflow, "send_report", send)
     due = CLOCK + timedelta(minutes=1)
     convoflow_worker.enqueue_due(due)
-    job_id = convoflow_worker.claim(due)
+    batch = convoflow_worker.claim(due)
     with pytest.raises(PowerLoss):
-        convoflow_worker.process(job_id)
+        convoflow_worker.process(batch)
     later = due + convoflow_worker.LEASE
     convoflow_worker.enqueue_due(later)
     assert convoflow_worker.claim(later) is None
     assert len(calls) == 1
     with get_db() as db:
-        job = db.get(Job, job_id)
-        assert job.status == "interrupted"
+        job = db.get(Job, batch.job_id)
+        assert job.status == "unconfirmed"
         assert db.get(Delivery, job.run_id).key == calls[0]
         assert db.scalar(select(JobPage.job_id)) is None
+
+
+def queue_fixture(client, payload=None, *, deliver=False):
+    api, _, _ = client
+    key = api.post(WORKFLOWS, json=payload or draft()).json()["id"]
+    path = f"{WORKFLOWS}/{key}"
+    config = {"enabled": True, "local_time": "19:01", "revision": 1, "deliver": deliver}
+    assert api.put(path + "/schedule", json=config).status_code == 200
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    return path, due
+
+
+def test_transient_failure_backs_off_and_enters_review_queue(client, monkeypatch):
+    api, actor, _ = client
+    path, due = queue_fixture(client)
+    current = due
+    monkeypatch.setattr(convoflow_worker, "now_utc", lambda: current)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(current)
+        raise ConnectionError("private connection details")
+
+    monkeypatch.setattr(convoflow_worker, "build_run", unavailable)
+    for attempt, delay in enumerate([30, 120, None], start=1):
+        claim = convoflow_worker.claim(current)
+        assert claim is not None
+        convoflow_worker.process(claim)
+        state = api.get(path + "/schedule").json()
+        last = state["last"]
+        assert last["failures"] == attempt
+        assert "private connection" not in str(state)
+        if delay:
+            current += timedelta(seconds=delay)
+            assert last["status"] == "retrying"
+            assert last["retry_at"] == convoflow.utc_string(current)
+            assert convoflow_worker.claim(current - timedelta(microseconds=1)) is None
+    assert last["status"] == "dead_letter" and last["retry_at"] is None
+    assert len(calls) == 3 and convoflow_worker.claim(current + timedelta(days=1)) is None
+    assert state["review"][0]["reason"] == "connection_error"
+    assert api.get(WORKFLOWS).json()[0]["activity"]["last_job"]["status"] == "dead_letter"
+    actor[0] = "other"
+    assert api.get(path + "/schedule").status_code == 404
+
+
+def test_live_heartbeat_prevents_reclaim_and_old_token_is_fenced(client, monkeypatch):
+    api, _, _ = client
+    path, due = queue_fixture(client)
+    first = convoflow_worker.claim(due)
+    refreshed = due + timedelta(minutes=4)
+    assert convoflow_worker.heartbeat(first, refreshed)
+    later = due + convoflow_worker.LEASE
+    convoflow_worker.enqueue_due(later)
+    assert convoflow_worker.claim(later) is None
+    expired = refreshed + convoflow_worker.LEASE
+    monkeypatch.setattr(convoflow, "now_utc", lambda: expired)
+    assert api.get(path + "/schedule").json()["last"]["lease_expired"]
+    assert not convoflow_worker.heartbeat(first, expired)
+    convoflow_worker.enqueue_due(expired)
+    second = convoflow_worker.claim(expired + timedelta(seconds=30))
+    assert second.job_id == first.job_id and second.token != first.token
+    assert not convoflow_worker.heartbeat(first, expired + timedelta(seconds=31))
+    convoflow_worker.process(first)
+    assert api.get(path + "/runs/latest").json() is None
+    convoflow_worker.process(second)
+    assert api.get(path + "/schedule").json()["last"]["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("stop_at", ["model", "run", "receipt"])
+def test_recover_exact_commit_boundaries(client, monkeypatch, stop_at):
+    class PowerLoss(BaseException):
+        pass
+
+    api, _, db_session = client
+    payload = action_draft(api, db_session, monkeypatch)
+    path, due = queue_fixture(client, payload, deliver=True)
+    original = convoflow.summarize
+    model_calls, sends = [], []
+
+    async def summarize(*args, **kwargs):
+        model_calls.append(1)
+        return await original(*args, **kwargs)
+
+    async def send(config, arguments, key):
+        sends.append(key)
+        return "sent"
+
+    def stop(*args, **kwargs):
+        raise PowerLoss()
+
+    monkeypatch.setattr(convoflow, "summarize", summarize)
+    monkeypatch.setattr(convoflow, "send_report", send)
+    with monkeypatch.context() as crash:
+        # Stop after model completion, after Run commit, or after the final receipt.
+        if stop_at == "model":
+            crash.setattr(convoflow, "build_artifacts", stop)
+        elif stop_at == "run":
+            crash.setattr(convoflow_worker, "deliver_run", stop)
+        else:
+            crash.setattr(convoflow_worker, "_finish", stop)
+        with pytest.raises(PowerLoss):
+            convoflow_worker.process(convoflow_worker.claim(due))
+    later = due + convoflow_worker.LEASE
+    convoflow_worker.enqueue_due(later)
+    replacement = convoflow_worker.claim(later + timedelta(seconds=30))
+    if stop_at == "run":
+        assert replacement
+        convoflow_worker.process(replacement)
+    else:
+        assert replacement is None
+    result = api.get(path + "/schedule").json()
+    assert len(model_calls) == 1
+    if stop_at == "model":
+        assert result["last"]["status"] == "dead_letter"
+        assert result["review"][0]["reason"] == "model_interrupted"
+        assert not sends
+    else:
+        assert result["last"]["status"] == "succeeded"
+        with db_session() as db:
+            assert db.scalars(select(convoflow.Run)).one().id == result["last"]["run_id"]
+            assert sends == [db.scalars(select(Delivery)).one().key]
+
+
+@pytest.mark.skipif(not os.getenv("CONVOHUB_TEST_DATABASE_URL"), reason="Requires concurrent PostgreSQL sessions")
+def test_two_workers_and_real_heartbeat_during_slow_call(client, monkeypatch):
+    from threading import Barrier, Event
+
+    api, _, db_session = client
+    payload = action_draft(api, db_session, monkeypatch)
+    path, due = queue_fixture(client, payload, deliver=True)
+    renewed = Event()
+    barrier = Barrier(2)
+    original = convoflow_worker.heartbeat
+    calls = []
+    refreshed = due + timedelta(minutes=4)
+    monkeypatch.setattr(convoflow_worker, "now_utc", lambda: refreshed)
+    monkeypatch.setattr(convoflow_worker, "HEARTBEAT_SECONDS", 0.05)
+
+    def heartbeat(batch, now):
+        result = original(batch, now)
+        if result:
+            renewed.set()
+        return result
+
+    async def send(config, args, key):
+        calls.append(key)
+        assert renewed.wait(5)
+        convoflow_worker.enqueue_due(due + convoflow_worker.LEASE)
+        assert convoflow_worker.claim(due + convoflow_worker.LEASE) is None
+        return "sent"
+
+    def compete():
+        barrier.wait(timeout=5)
+        batch = convoflow_worker.claim(due)
+        if batch:
+            convoflow_worker.process(batch)
+        return batch
+
+    monkeypatch.setattr(convoflow_worker, "heartbeat", heartbeat)
+    monkeypatch.setattr(convoflow, "send_report", send)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(compete) for _ in range(2)]
+        assert sum(task.result() is not None for task in tasks) == 1
+    last = api.get(path + "/schedule").json()["last"]
+    assert last["status"] == "succeeded" and len(calls) == 1
+    assert last["heartbeat_at"] == convoflow.utc_string(refreshed)
+
+
+def test_retry_does_not_switch_to_new_workflow_revision(client, monkeypatch):
+    api, _, _ = client
+    path, due = queue_fixture(client)
+    monkeypatch.setattr(convoflow_worker, "now_utc", lambda: due)
+    with monkeypatch.context() as fault:
+        def offline(*args, **kwargs):
+            raise TimeoutError()
+        fault.setattr(convoflow, "project_page", offline)
+        convoflow_worker.process(convoflow_worker.claim(due))
+    assert api.get(path + "/schedule").json()["last"]["status"] == "retrying"
+    assert api.put(path, json={**draft(), "revision": 1}).status_code == 200
+    convoflow_worker.process(convoflow_worker.claim(due + timedelta(seconds=30)))
+    assert api.get(path + "/schedule").json()["last"]["status"] == "blocked"
+    assert api.get(path + "/runs/latest").json() is None
+
+
+def test_review_queue_pages_by_job_id(client):
+    api, _, _ = client
+    path, due = queue_fixture(client)
+    with convoflow_worker.get_db() as db:
+        job = db.scalar(select(Job))
+        job.status = "dead_letter"
+        for offset in range(1, 11):
+            db.add(Job(workflow_id=job.workflow_id, revision=job.revision, generation=job.generation,
+                       due_at=due + timedelta(days=offset), deliver=False, status="unconfirmed"))
+    first = api.get(path + "/schedule").json()
+    assert len(first["review"]) == 10 and first["review_more"]
+    cursor = first["review"][-1]["id"]
+    second = api.get(path + f"/schedule?review_before={cursor}").json()
+    assert len(second["review"]) == 1 and not second["review_more"]
+    assert second["review"][0]["status"] == "dead_letter"
+    assert second["last"] == first["last"]

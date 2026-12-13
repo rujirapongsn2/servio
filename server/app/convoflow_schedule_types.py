@@ -47,6 +47,11 @@ class Schedule(Base):
     next_at: Mapped[datetime | None] = mapped_column(index=True)
 
 
+LEASE = timedelta(minutes=5)
+RETRY_DELAYS = (timedelta(seconds=30), timedelta(minutes=2))
+REVIEW_STATES = ("dead_letter", "unconfirmed", "delivery_issue", "interrupted")
+
+
 class Job(Base):
     __tablename__ = "convoflow_jobs"
     __table_args__ = (UniqueConstraint("workflow_id", "due_at"),)
@@ -59,6 +64,12 @@ class Job(Base):
     deliver: Mapped[bool]
     status: Mapped[str] = mapped_column(String(24), index=True)
     started_at: Mapped[datetime | None]
+    claim_token: Mapped[str | None] = mapped_column(String(32))
+    heartbeat_at: Mapped[datetime | None]
+    retry_at: Mapped[datetime | None]
+    failures: Mapped[int] = mapped_column(default=0, server_default="0")
+    failure_reason: Mapped[str | None] = mapped_column(String(48))
+    model_started: Mapped[bool] = mapped_column(default=False, server_default=false())
     run_id: Mapped[int | None] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="SET NULL"))
 
 

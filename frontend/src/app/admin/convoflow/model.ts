@@ -37,6 +37,10 @@ export type WorkflowActivity = {
 };
 export type Workflow = { id: number; name: string; revision: number; definition: Definition; scope?: WorkflowScope; activity?: WorkflowActivity };
 
+export function jobStatus(status: string, expired: unknown) {
+  return status === "running" && expired === true ? "lease_expired" : status;
+}
+
 function parseActivity(value: unknown): WorkflowActivity | undefined {
   if (!isRow(value)) return undefined;
   const schedule = isRow(value.schedule) && typeof value.schedule.enabled === "boolean" ? {
@@ -44,7 +48,7 @@ function parseActivity(value: unknown): WorkflowActivity | undefined {
     nextAt: typeof value.schedule.next_at === "string" ? value.schedule.next_at : null,
   } : null;
   const lastJob = isRow(value.last_job) && typeof value.last_job.status === "string" && typeof value.last_job.at === "string"
-    ? { status: value.last_job.status, at: value.last_job.at } : null;
+    ? { status: jobStatus(value.last_job.status, value.last_job.lease_expired), at: value.last_job.at } : null;
   return { schedule, lastJob, lastRunAt: typeof value.last_run_at === "string" ? value.last_run_at : null };
 }
 export type RunNodeStatus = "running" | "succeeded" | "skipped" | "failed" | "partial" | "preview";
@@ -263,6 +267,9 @@ function parseMessages(rows: unknown[]) {
 
 export function runLabel(status: string, tr: (th: string, en: string) => string) {
   switch (status) {
+    case "lease_expired": return tr("Worker ขาดการติดต่อ", "Worker heartbeat lost");
+    case "retrying": return tr("รอลองใหม่", "Retry scheduled");
+    case "dead_letter": return tr("รอตรวจสอบ", "Needs review");
     case "queued": return tr("รอรัน", "Queued");
     case "running": return tr("กำลังรัน", "Running");
     case "succeeded": return tr("สำเร็จ", "Completed");
@@ -282,9 +289,10 @@ export function runLabel(status: string, tr: (th: string, en: string) => string)
 
 export function runTone(status: string) {
   switch (status) {
+    case "lease_expired": case "dead_letter":
     case "failed": case "blocked": case "interrupted": case "delivery_failed":
       return "text-danger";
-    case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
+    case "retrying": case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
       return "text-amber-800 dark:text-amber-300";
     case "succeeded": return "text-success";
     default: return "text-fg-2";

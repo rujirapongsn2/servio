@@ -22,7 +22,7 @@ from app.convoflow_action import (
     WorkspaceDestination, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
 )
-from app.convoflow_schedule_types import Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence
+from app.convoflow_schedule_types import LEASE, REVIEW_STATES, Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence
 from app.convoflow_summary import MAX_EXCERPT_CHARS, MAX_INPUT_CHARS, SourceExcerpt, summarize
 from app.convohub_registry import (
     HubChannel, HubGrant, HubLineAccount, Workspace, WorkspaceAccess, WorkspaceChannel,
@@ -372,6 +372,11 @@ def workflow_info(row: Workflow, scope: WorkspaceWorkflow | None = None) -> dict
     return info
 
 
+def lease_expired(job: Job, checked: datetime) -> bool:
+    last = job.heartbeat_at or job.started_at
+    return job.status == "running" and (last is None or last <= checked - LEASE)
+
+
 def activity(db: Session, ids: list[int]) -> dict[int, dict]:
     """What a workflow list row shows about schedule and recent runs, read in three queries."""
     if not ids:
@@ -387,7 +392,7 @@ def activity(db: Session, ids: list[int]) -> dict[int, dict]:
             "schedule": {"enabled": schedule.enabled, "paused_by_edit": schedule.paused_by_edit,
                          "next_at": utc_string(schedule.next_at) if schedule.next_at else None} if schedule else None,
             "last_run_at": utc_string(run_at) if run_at else None,
-            "last_job": {"status": job.status, "at": utc_string(job.due_at)} if job else None,
+            "last_job": {"status": job.status, "at": utc_string(job.due_at), "lease_expired": lease_expired(job, now_utc())} if job else None,
         }
     return result
 
@@ -679,12 +684,13 @@ def project_page(db: Session, source: Source, ids: list[int], terms: list[str]) 
 @dataclass(frozen=True)
 class BatchClaim:
     job_id: int
-    started_at: datetime
+    token: str
 
-    def lock(self, db, workflow_id):
+    def lock(self, db, workflow_id, *, run_id=None):
         job = db.get(Job, self.job_id, with_for_update=True)
         if (not job or job.workflow_id != workflow_id or job.status != "running"
-                or job.started_at != self.started_at or job.run_id is not None):
+                or job.claim_token != self.token or job.run_id != run_id
+                or not job.heartbeat_at or job.heartbeat_at <= now_utc() - LEASE):
             raise HTTPException(409, "Scheduled batch no longer belongs to this worker.")
         return job
 
@@ -1168,6 +1174,10 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 if len(visible_ids(db, source.channel_id, source.thread_id, ids)) != len(ids):
                     raise HTTPException(409, "Source messages changed during processing.")
             rooms, excerpts, hits = load_rooms(db, source, ids, definition.nodes, projections)
+            if claim and ids and any(isinstance(node, (Semantic, Choice, Summary)) for node in definition.nodes):
+                # Commit this boundary before any potentially billable call. Never replay an
+                # interrupted model stage without a saved Run to establish what completed.
+                claim.lock(db, workflow_id).model_started = True
     progress(keyword.id if keyword else window.id, "succeeded", [])
     if logic_root is not None:
         trace = asyncio.run(execute_logic(logic_root, connections, rooms, excerpts, name, progress, hits=hits))
@@ -1435,6 +1445,8 @@ def revoke_report_destination(workspace_id: int, channel_id: int, tool_id: int, 
 
 def schedule_reason(db: Session, job: Job) -> str | None:
     """Expose a stable reason code without returning report contents or exception text."""
+    if job.failure_reason:
+        return job.failure_reason
     if job.status not in {"failed", "partial"} or not job.run_id:
         return None
     logic = db.scalar(select(Run.logic).where(Run.id == job.run_id, Run.workflow_id == job.workflow_id))
@@ -1453,7 +1465,7 @@ def schedule_reason(db: Session, job: Job) -> str | None:
     return None
 
 
-def schedule_info(db: Session, schedule: Schedule | None, job: Job | None):
+def schedule_info(db: Session, schedule: Schedule | None, job: Job | None, review_before: int | None = None):
     if schedule is None and job is None:
         return {"config": None, "last": None}
     config = None
@@ -1462,12 +1474,26 @@ def schedule_info(db: Session, schedule: Schedule | None, job: Job | None):
         config["paused_by_edit"] = schedule.paused_by_edit
         config["next_at"] = utc_string(schedule.next_at) if schedule.next_at else None
     batches = None
-    if job and job.status in {"running", "queued"}:
+    if job and job.status in {"running", "queued", "retrying"}:
         total, done = db.execute(select(func.count(), func.count(JobPage.results))
                                  .where(JobPage.job_id == job.id)).one()
         if total:
             batches = {"total": total, "done": done}
-    return {"config": config, "checked_at": utc_string(now_utc()), "last": {
+    checked = now_utc()
+    review = []
+    if job:
+        query = select(Job).where(Job.workflow_id == job.workflow_id, Job.status.in_(REVIEW_STATES))
+        if review_before is not None:
+            query = query.where(Job.id < review_before)
+        review = db.scalars(query.order_by(Job.id.desc()).limit(11)).all()
+    return {"config": config, "checked_at": utc_string(checked), "review_more": len(review) > 10, "review": [
+        {"id": item.id, "status": item.status, "reason": item.failure_reason, "failures": item.failures,
+         "at": utc_string(item.due_at), "run_id": item.run_id} for item in review[:10]
+    ], "last": {
+        "failures": job.failures,
+        "heartbeat_at": utc_string(job.heartbeat_at) if job.heartbeat_at else None,
+        "lease_expired": lease_expired(job, checked),
+        "retry_at": utc_string(job.retry_at) if job.retry_at else None,
         "batches": batches,
         "reason": schedule_reason(db, job),
         "status": job.status, "at": utc_string(job.due_at), "run_id": job.run_id,
@@ -1475,11 +1501,11 @@ def schedule_info(db: Session, schedule: Schedule | None, job: Job | None):
 
 
 @router.get("/workflows/{workflow_id}/schedule")
-def read_schedule(workflow_id: int, user: str = Depends(get_current_user)):
+def read_schedule(workflow_id: int, user: str = Depends(get_current_user), review_before: int | None = None):
     with get_db() as db:
         owned(db, user, workflow_id)
         last = db.scalar(select(Job).where(Job.workflow_id == workflow_id).order_by(Job.id.desc()).limit(1))
-        return schedule_info(db, db.get(Schedule, workflow_id), last)
+        return schedule_info(db, db.get(Schedule, workflow_id), last, review_before)
 
 
 @router.put("/workflows/{workflow_id}/schedule")
@@ -1542,9 +1568,12 @@ def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_
     return scope is not None, tool.config, preview["arguments"]
 
 
-def deliver_run(workflow_id: int, run_id: int, user: str, *, schedule_generation: str | None = None, actor_id: int | None = None):
+def deliver_run(workflow_id: int, run_id: int, user: str, *, schedule_generation: str | None = None,
+                actor_id: int | None = None, claim: BatchClaim | None = None):
     with get_db() as db:
         scoped, config, arguments = authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_id)
+        if claim:
+            claim.lock(db, workflow_id, run_id=run_id)
         existing = db.get(Delivery, run_id)
         if existing is not None:
             return {"status": current_delivery_status(existing)}
