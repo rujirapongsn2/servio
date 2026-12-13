@@ -244,7 +244,7 @@
 
 | Phase | สถานะ | เริ่มจาก | หลักฐานล่าสุด |
 |---|---|---|---|
-| P1 | In Progress | P1.1 ผ่าน T01 บนฐานทดสอบ เริ่ม P1.2 ด้วย T02 | 464808d · ดูบันทึกด้านล่าง |
+| P1 | In Progress | P1.1–P1.2 ผ่าน T01–T02 บนฐานทดสอบ ถัดไป P1.3 / T04 | 464808d, 111e944 · ดูบันทึกด้านล่าง |
 | P2 | Planned | P2.1 mapping หลังตกลง event contract | — |
 | P3 | Planned | P3.2 scope หลังตกลงสัญญาข้อมูล | — |
 | P4 | Planned | P4.1 schema และ fixture T07 | — |
@@ -302,3 +302,13 @@ schema, migration, config, feature flags, วิธี rollback:
 - ผลทดสอบตามคำสั่งหัวข้อ 9 ใช้ PostgreSQL 15 ชั่วคราวและ fake providers ผ่าน 126/126 (5 deprecation warnings) ปิดฐานทดสอบแล้ว Frontend npm run test:regression ผ่าน 328/328, tsc --noEmit --incremental false, ESLint เฉพาะไฟล์ที่แก้ และ npm run build ในสำเนาแยกผ่าน ยังไม่ทดสอบ browser จริง, E2E, rebuild Docker ของแอป หรือส่งข้อความจริง ไม่มี migration หรือ config ใหม่ ย้อนโค้ด P1.1 ได้โดยไม่ต้องย้อนข้อมูล
 - **ถัดไป P1.2 / T02** เปลี่ยน test_oversized_schedule_does_not_send_a_truncated_report จากการตรวจ guard เดิมให้ทดสอบการอ่านครบ 51 และ 10,000 รายการแบบ batch พร้อม checkpoint และการกู้คืน แยกเพดานแสดงผลจาก processing และรักษา coverage ก่อนส่ง ห้ามเพียงเพิ่ม RESULT_LIMIT
 - อีกสองเทสต์เป็นหลักฐาน baseline เท่านั้น test_late_slot_is_visible_in_schedule_history ยังเห็น skipped ให้เพิ่ม backfill ใน P1.4 / T03 และ test_legacy_condition_evaluates_the_dataset_across_rooms รักษาโหมด Dataset เดิม ให้เพิ่มรายห้องใน P3.2 / T06 ทั้งสองข้อยังไม่ผ่านเกณฑ์เป้าหมาย
+
+### Checkpoint 2026-12-13 · M1 / P1.2 · Codex
+
+- สาขา `codex/convohub-line` จาก `3aec3d7` ถึง `111e944` บันทึกในเครื่อง ยังไม่ push หรือ deploy ไม่แตะ `.claude/` ของผู้ใช้
+- **T02 ผ่านบนฐานทดสอบ** เทสต์ 51 และ 10,000 ข้อความเคยได้ 422 ก่อนแก้ ตอนนี้ [ชุดทดสอบ](../server/tests/test_convoflow.py) ตรวจ 0/1/50/51/10,000 กับข้อมูลเวลาเท่ากัน สองห้อง คำค้นต้นและท้ายชุด รหัสครบไม่ซ้ำ Run Step และ Run ให้ผลกิ่งตรงกัน ตัวอย่าง 50 รายการรักษาหลักฐานอ้างอิง
+- ทดสอบตัด worker ด้วย exception จำลองกลางชุดที่สองของ 20 ชุด หลังหมด lease นำชุดที่หนึ่งกลับมาใช้ ประมวลผลชุดที่สองใหม่ ไม่รวมข้อมูลมาช้าหรือ webhook ซ้ำ สร้าง Run เดียว อีกกรณีหยุดหลังเริ่ม dispatch พบการเรียก fake endpoint เพียงครั้งเดียวและสถานะ interrupted ทดสอบคืนคิวเมื่อเกินเวลาและระงับเมื่อถอนข้อความแล้ว
+- ค่าเริ่มต้นในโค้ด ชุดละ 500 ข้อความ คืนคิวที่ขอบชุดหลัง 90 วินาที ตรึง ID และลำดับของรอบ บันทึกผลการเตรียมข้อมูลรายชุดสำหรับงานตามเวลาเท่านั้น จำกัด Decision 12 ครั้ง / 18 วินาที Summary 6 ครั้ง ภายใต้กรอบ AI รวม 60 วินาทีต่อการประมวลผล Logic รายงาน coverage ต่อ node เมื่อไม่ครบ งดส่งอัตโนมัติ ผลทดสอบ 10,000 เป็นการประเมินกฎและความครบถ้วนของ ID ไม่ใช่การสรุปโดย AI ทุกข้อความ ยังใช้หน่วยความจำตามจำนวน ID และผลกิ่ง
+- PostgreSQL 15 ชั่วคราว ผ่าน 136/136 (5 deprecation warnings) ด้วยคำสั่ง pytest หัวข้อ 9 ทั้ง ConvoFlow และ ConvoHub ทดสอบติดตั้ง schema ซ้ำสองครั้งแล้ว ปิดฐานชั่วคราวแล้ว Frontend npm run test:regression ผ่าน 329/329 รวม 15 ConvoFlow tests, TypeScript, ESLint เฉพาะไฟล์ที่แก้ และ build ในสำเนาแยกผ่าน ไม่ได้ทดสอบ browser, E2E หรือ provider จริง ไม่มีการส่งจริงหรือแก้ฐานใช้งาน
+- **ก่อนเปิดใช้** ติดตั้งตาราง `convoflow_job_pages` ตาม [คู่มือติดตั้งและ rollback](convoflow-design.md) ก่อนอัปเดต worker และ backend ห้ามนำ worker เก่ากับใหม่มารับงานชุดเดียวกัน
+- **ถัดไป P1.3 / T04** เพิ่ม heartbeat, retry จำกัดจำนวนและ backoff, คิวตรวจงานล้มเหลว และทดสอบแย่ง claim จริงหลาย worker ให้ครอบคลุมจุดตัดหลังเรียกโมเดลหรือปลายทางก่อนบันทึกผล P1.2 ยังไม่กู้ผล AI ที่ไม่บันทึกหรือ retry งาน failed อัตโนมัติ ห้ามส่งซ้ำกรณีผลกำกวม รักษา T01–T02 และพฤติกรรมการถอยกลับเมื่อถอนสิทธิ์
