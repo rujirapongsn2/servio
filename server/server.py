@@ -55,7 +55,7 @@ app = FastAPI()
 
 # Import and include admin and public routes
 from app.admin_routes import router as admin_router, public_router
-from app.convohub_inbox import web_send_check
+from app.convohub_inbox import finish_takeover, web_send_check
 from app.omnichannel_policy import refusal
 app.include_router(admin_router)
 app.include_router(public_router)
@@ -207,7 +207,7 @@ class Workflow(VoiceWorkflowBase):
 
         # Check for Manual Mode
         session = session_manager.sessions.get(self.session_id)
-        if session and session.mode == "MANUAL":
+        if session and (session.mode == "MANUAL" or session.pending_operator):
             # In manual mode, we don't run the agent. 
             # The admin will respond via a separate channel (WebSocket).
             # We might want to send a "typing" indicator or just nothing.
@@ -243,6 +243,7 @@ class Workflow(VoiceWorkflowBase):
         finally:
             if session:
                 session.response_in_progress = False
+                finish_takeover(session)
         
         # Update session manager with agent response (full response is in connection.partial_response or we can capture it here)
         # Actually connection.text_output_complete clears partial_response.
@@ -257,12 +258,11 @@ class Workflow(VoiceWorkflowBase):
 async def respond(workflow: Workflow, connection: WebsocketHelper, session_id: str, user_input: str, *, speak=False):
     """Streams the AI answer and, when asked, speaks it.
 
-    Web Chat sends the answer while it is generated, so a takeover is refused while the room is busy (the same 409
-    LINE and WhatsApp give while a send is in flight). A spoken answer keeps the room busy until its audio is sent.
+    An Inbox takeover waits until the last stream finishes. A spoken answer keeps the room busy until its audio is sent.
     """
     live = session_manager.sessions.get(session_id)
     # A room already with staff gets no AI answer, so nothing is spoken and staff replies are not held up.
-    holding = speak and live is not None and live.mode != "MANUAL"
+    holding = speak and live is not None and live.mode != "MANUAL" and not live.pending_operator
     if holding:
         live.background_responses += 1
     try:
@@ -277,6 +277,7 @@ async def respond(workflow: Workflow, connection: WebsocketHelper, session_id: s
     finally:
         if holding:
             live.background_responses -= 1
+            finish_takeover(live)
 
 
 # In-memory store for pending stream tokens
@@ -380,6 +381,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                 if live:
                     def finished(_):
                         live.background_responses -= 1
+                        finish_takeover(live)
                     task.add_done_callback(finished)
                 return task
 
@@ -437,7 +439,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                         action = action_request.action
                         original = connection.discovery.require(action.surfaceId)
                         session = session_manager.sessions.get(session_id)
-                        if session and session.mode == "MANUAL":
+                        if session and (session.mode == "MANUAL" or session.pending_operator):
                             raise ValueError("Manual mode")
                         generation = connection.image_search_session.begin(action_request.request_id)
                         if action.name == "discovery.refine":
@@ -465,7 +467,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                     try:
                         inquiry = VideoInquiry.model_validate(message)
                         session = session_manager.sessions.get(session_id)
-                        if session and session.mode == "MANUAL":
+                        if session and (session.mode == "MANUAL" or session.pending_operator):
                             await websocket.send_json({"type": "knowledge.video.error", "request_id": request_id,
                                 "message": "เจ้าหน้าที่กำลังดูแลบทสนทนานี้ กรุณารอเจ้าหน้าที่ตอบ", "retryable": False})
                             continue
@@ -562,7 +564,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                     
                     # Check manual mode for audio too
                     live = session_manager.sessions.get(session_id)
-                    if live and live.mode == "MANUAL":
+                    if live and (live.mode == "MANUAL" or live.pending_operator):
                          # Just ignore audio in manual mode for now, or maybe transcribe it but don't respond
                          audio_buffer = []
                          continue
@@ -579,6 +581,7 @@ async def websocket_endpoint(websocket: WebSocket, api_key: str = Query(None)):
                     finally:
                         if live:
                             live.background_responses -= 1
+                            finish_takeover(live)
                     audio_buffer = []  # reset the audio buffer
     finally:
         # End analytics tracking

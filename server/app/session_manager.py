@@ -23,6 +23,7 @@ class SessionInfo(BaseModel):
     operator_username: Optional[str] = None
     # The monitor socket whose claim holds the room; None when the hold came from the ConvoHub inbox.
     operator_socket: Optional[int] = Field(default=None, exclude=True)
+    pending_operator: Optional[str] = Field(default=None, exclude=True)
     response_in_progress: bool = False
     background_responses: int = 0
     operator_reply_in_progress: bool = False
@@ -225,6 +226,7 @@ class SessionManager:
     def set_mode(self, session_id: str, mode: str, *, operator: str | None = None, via: WebSocket | None = None):
         if session_id in self.sessions:
             session = self.sessions[session_id]
+            session.pending_operator = None
             session.mode = mode
             session.operator_username = operator if mode == "MANUAL" else None
             session.operator_socket = id(via) if session.operator_username and via else None

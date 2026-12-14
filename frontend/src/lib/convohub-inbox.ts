@@ -68,7 +68,7 @@ export function parseConversation(value: unknown) {
       status: typeof message.delivery_status === "string" ? message.delivery_status : null,
       messageType: typeof message.message_type === "string" ? message.message_type : null };
   });
-  return { mode: value.mode, operator: value.operator, canReply: value.can_reply, canOperate: value.can_operate !== false, canEnableAi: value.can_enable_ai === true, messages, before: value.next_before,
+  return { mode: value.mode, operator: value.operator, canReply: value.can_reply, pendingOperator: typeof value.pending_operator === "string" ? value.pending_operator : null, canOperate: value.can_operate !== false, canEnableAi: value.can_enable_ai === true, messages, before: value.next_before,
     title: typeof value.title === "string" ? value.title : null, sourceKind: sourceKind(value.source_kind),
     noteCount: typeof value.note_count === "number" ? value.note_count : 0,
     windowClosesAt: typeof value.window_closes_at === "string" ? value.window_closes_at : null };

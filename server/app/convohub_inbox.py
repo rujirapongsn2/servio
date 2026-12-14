@@ -196,7 +196,9 @@ def conversation(
             query = query.where(ConversationMessage.id < before)
         messages = list(db.execute(query.order_by(ConversationMessage.id.desc()).limit(MESSAGE_LIMIT + 1)))
         summary = conversation_summary(record, None, None)
+        live = live_chat(record)
         return {
+            "pending_operator": live.pending_operator if live else None,
             "mode": summary["mode"], "operator": summary["operator"],
             "can_reply": summary["operator"] == user and summary["mode"] == "MANUAL",
             "messages": [{
@@ -253,13 +255,28 @@ def require_live(team_id: int, channel_id: int, conversation_id: int):
     return live
 
 
+def finish_takeover(live: SessionInfo) -> None:
+    """Only the last stream may transfer this same live session, without yielding."""
+    user = live.pending_operator
+    if not user or live.reply_busy:
+        return
+    live.pending_operator = None
+    if (session_manager.sessions.get(live.session_id) is live and live.mode == "AI"
+            and live.operator_username is None and live.session_id in session_manager.active_helpers
+            and live.team_agent_id is not None and has_team_access(user, live.team_agent_id, "operator")):
+        session_manager.set_mode(live.session_id, "MANUAL", operator=user)
+
+
 @router.put("/channels/{channel_id}/conversations/{conversation_id}/mode")
 async def change_mode(team_id: int, channel_id: int, conversation_id: int,
                       action: ModeAction, user: str = Depends(require_operator)):
     live = require_live(team_id, channel_id, conversation_id)
-    if live.operator_username not in (None, user):
+    if live.operator_username not in (None, user) or live.pending_operator not in (None, user):
         raise HTTPException(409, "Another operator owns this conversation")
     if live.reply_busy:
+        if action.mode == "MANUAL" and live.mode == "AI" and not live.operator_reply_in_progress:
+            live.pending_operator = user
+            return {"mode": "AI", "pending": True}
         raise HTTPException(409, "A reply is in progress. Try again in a moment.")
     session_manager.set_mode(live.session_id, action.mode, operator=user if action.mode == "MANUAL" else None)
     return {"mode": live.mode}

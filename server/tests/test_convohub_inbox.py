@@ -235,7 +235,10 @@ def test_takeover_and_reply_use_the_live_session_with_single_operator(workspace)
     assert client.post(CHAT + "/replies", json={"text": "First"}).status_code == 409
     live = manager.sessions["live-10"]
     live.response_in_progress = True
+    assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).json()["pending"]
+    app.dependency_overrides[get_current_user] = lambda: "bob"
     assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).status_code == 409
+    app.dependency_overrides[get_current_user] = lambda: "alice"
     live.response_in_progress = False
     assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).json() == {"mode": "MANUAL"}
     assert client.get(CHAT).json()["can_reply"]
@@ -374,13 +377,12 @@ def test_t05_web_takeover_waits_for_the_streaming_answer_and_then_only_staff_rep
     async def scenario():
         ai = asyncio.create_task(server.respond(workflow, customer, "live-10", "question"))
         await asyncio.wait_for(generating.wait(), 5)
-        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).status_code == 409, \
-            "the answer is already streaming to the customer, so the takeover waits"
+        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).json()["pending"]
         assert (await staff("POST", CHAT + "/replies", json={"text": "too early"})).status_code == 409
         answer.set()
         await asyncio.wait_for(ai, 5)
         assert customer.received == [("ai", "AI answer")]
-        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).json() == {"mode": "MANUAL"}
+        assert (await staff("GET", CHAT)).json()["can_reply"]
         assert (await staff("POST", CHAT + "/replies", json={"text": "Staff here"})).json() == {"status": "sent"}
         await server.respond(workflow, customer, "live-10", "after takeover")
 
@@ -410,12 +412,27 @@ def test_t05_web_takeover_waits_for_the_spoken_answer(web_ai, monkeypatch):
     async def scenario():
         ai = asyncio.create_task(server.respond(workflow, customer, "live-10", "question", speak=True))
         await asyncio.wait_for(speaking.wait(), 5)
-        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).status_code == 409, \
-            "the audio of the answer has not been sent yet"
+        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).json()["pending"]
         spoken.set()
         await asyncio.wait_for(ai, 5)
-        assert (await staff("PUT", CHAT + "/mode", json={"mode": "MANUAL"})).status_code == 200
+        assert (await staff("GET", CHAT)).json()["can_reply"]
         assert (await staff("POST", CHAT + "/replies", json={"text": "Staff here"})).status_code == 200
 
     asyncio.run(scenario())
     assert customer.received == [("ai", "AI answer"), ("ai audio", None), ("staff", "Staff here")]
+
+
+def test_pending_takeover_rechecks_authority_after_last_stream(workspace, monkeypatch):
+    client, _, manager, _ = workspace
+    live = manager.sessions["live-10"]
+    live.background_responses = 2
+    for _ in range(2):
+        assert client.put(CHAT + "/mode", json={"mode": "MANUAL"}).json()["pending"]
+    assert client.get(CHAT).json()["pending_operator"] == "alice"
+    live.background_responses -= 1
+    inbox.finish_takeover(live)
+    assert live.pending_operator == "alice"
+    monkeypatch.setattr(inbox, "has_team_access", lambda *_: False)
+    live.background_responses -= 1
+    inbox.finish_takeover(live)
+    assert live.mode == "AI" and not live.pending_operator and not live.operator_username
