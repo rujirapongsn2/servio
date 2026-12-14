@@ -23,7 +23,7 @@ from app.convoflow_action import (
     WorkspaceDestination, WorkspaceReportGrant, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
 )
-from app import convoflow_business as business
+from app import convoflow_business as business, convoflow_orders as orders
 from app.convoflow_conditions import CompareRule, event_facts, partition
 from app.convoflow_paged import paged_trace
 from app.convoflow_table import table_report
@@ -279,12 +279,12 @@ class Wait(Step):
     seconds: int = Field(1, ge=1, le=10)
 
 
-TableField = Literal["channel", "conversation", "customer", "sender", "message_type", "status", "characters", "date"]
+TableField = Literal["channel", "conversation", "customer", "sender", "message_type", "status", "characters", "date", "order_amount", "order_quantity", "order_count"]
 
 
 class Table(Step):
     kind: Literal["table"]
-    group_by: Literal["channel", "sender", "message_type", "status", "date"] = "channel"
+    group_by: Literal["sku", "channel", "sender", "message_type", "status", "date"] = "channel"
     field: TableField = "conversation"
     metric: Literal["count", "distinct", "sum", "average", "min", "max"] = "distinct"
     sort: Literal["group", "asc", "desc"] = "group"
@@ -299,7 +299,14 @@ class Table(Step):
     @model_validator(mode="after")
     def valid_metric(self):
         ScheduleInput.known_timezone(self.timezone)
-        if self.metric not in ("count", "distinct") and self.field != "characters":
+        if self.field in orders.SALES:
+            if (self.metric != "sum" or self.group_by not in ("channel", "sku")
+                    or self.field == "order_count" and self.group_by == "sku"
+                    or self.deduplicate != "none" or self.required or self.labels or self.transform != "none"):
+                raise ValueError("Order totals require sum by channel or SKU without transforms")
+        elif self.group_by == "sku" or any(field in orders.SALES for field in self.required):
+            raise ValueError("Choose an order total to group by SKU")
+        elif self.metric not in ("count", "distinct") and self.field != "characters":
             raise ValueError("Numeric aggregation needs a numeric field")
         return self
 
@@ -444,6 +451,10 @@ def require_editor(user: str = Depends(get_current_user)) -> str:
     return user
 
 
+def sales_graph(definition):
+    return any(isinstance(n, Table) and n.field in orders.SALES for n in definition.nodes)
+
+
 def graph_steps(definition: Definition):
     by_id = {node.id: node for node in definition.nodes}
     single_nodes = [node for node in definition.nodes if node.kind in SINGLE_INSTANCE_KINDS]
@@ -500,6 +511,9 @@ def graph_steps(definition: Definition):
             raise HTTPException(422, "Enter a question for Ask AI.")
         if isinstance(node, Condition) and node.conditions:
             for rule in node.conditions.rules:
+                if (isinstance(rule, CompareRule) and rule.field in ("order_amount", "order_quantity", "order_status", "currency")
+                        and node.scope != "order"):
+                    raise HTTPException(422, "Choose Order scope for order comparisons.")
                 if isinstance(rule, KeywordRule) and not rule.term:
                     raise HTTPException(422, "Enter a keyword for each If/Else keyword condition.")
                 if isinstance(rule, BranchRule):
@@ -524,6 +538,16 @@ def graph_steps(definition: Definition):
         visit(logic_root)
     if visited != by_id.keys():
         raise HTTPException(422, "Connect all logic nodes to the workflow.")
+    if sales_graph(definition):
+        for node in definition.nodes:
+            if isinstance(node, Condition) and node.scope == "order":
+                continue
+            if isinstance(node, Table) and node.field in orders.SALES:
+                continue
+            if isinstance(node, LOGIC_TYPES) and not isinstance(node, (Action, Artifacts, Stop)):
+                raise HTTPException(422, "Sales tables only accept Order conditions and approved order data.")
+        if by_kind.get("keyword") and by_kind["keyword"].words:
+            raise HTTPException(422, "Remove keyword filters when reporting approved orders.")
     source = by_kind["source"]
     if source.channel_id is None and source.selection is None:
         raise HTTPException(422, "Select a ConvoHub channel in Channel Source.")
@@ -1407,7 +1431,8 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                 for attempt in range(node.retries + 1):
                     entry["attempts"] = attempt + 1
                     try:
-                        entry["summary"], missing = table_report(node, ids, facts)
+                        aggregate = orders.report if node.field in orders.SALES else table_report
+                        entry["summary"], missing = aggregate(node, ids, facts)
                         if missing:
                             entry["coverage"] = {"total": len(ids), "incomplete": missing,
                                                  "reasons": {"missing_identity_or_field": missing}}
@@ -1662,7 +1687,7 @@ def visible_entry(node: dict, visible_ids: set[int], delivery_status: str | None
         if not set(summary["input_ids"]) <= visible_ids:
             public["summary"] = {"status": "source_unavailable", "points": [], "limited": summary["limited"]}
         else:
-            public["summary"] = {key: value for key, value in summary.items() if key != "input_ids"}
+            public["summary"] = {key: value for key, value in summary.items() if key not in ("input_ids", "versions")}
     if action := node.get("action"):
         if set(action["input_ids"]) <= visible_ids:
             public["action"] = {"status": delivery_status or "preview", "arguments": action["arguments"]}
@@ -1728,6 +1753,8 @@ def run_info(db: Session, user: str, row: Run) -> dict:
         "id": row.id, "actor_id": row.actor_id, "revision": row.revision, "at": utc_string(row.at), "start_at": utc_string(row.start_at),
         "end_at": utc_string(end), "timezone": window.get("timezone", "Asia/Bangkok"),
         "matched_count": row.matched_count, "channel": channel.name,
+        **({"unit":"order"} if any(n["kind"] == "table" and n.get("field") in orders.SALES
+                                   for n in row.definition["nodes"]) else {}),
         "status": processing_status(row.matched_count, row.logic),
         "logic": visible_node_results(row, visible, receipt_status),
         "node_progress": [
@@ -1821,7 +1848,7 @@ def needs_facts(node):
         return True
     if isinstance(node, Split):
         return node.mode == "sender"
-    return isinstance(node, Condition) and (node.scope in ("channel", "customer") or (
+    return isinstance(node, Condition) and (node.scope in ("channel", "customer", "order") or (
         node.conditions and any(isinstance(rule, CompareRule) and rule.field != "count" for rule in node.conditions.rules)))
 
 
@@ -1906,6 +1933,9 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 # A resumed slot reads the accounts it froze, even if a rule now matches more or fewer.
                 record = job.sources
                 parts = recorded_parts(db, user, scope, record)
+        sales = sales_graph(definition)
+        if sales and not scope:
+            raise HTTPException(422, "Order reports require a workspace.")
         messages = Messages(db, parts)
         entry = source_entry(source, record)
         trigger = next(node for node in definition.nodes if isinstance(node, Manual))
@@ -1928,6 +1958,20 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             if window.period != "rolling":
                 record = {**record, "ranges": [[a.isoformat(), b.isoformat()] for a, b in ranges]}
                 job.sources = record
+        else:
+            ranges = [(start, end)]
+        if sales:
+            sales_rows = orders.ledger(db, scope.workspace_id, parts, ranges)
+            ids = list(sales_rows)
+            total = len(ids)
+            proof = {k for item in sales_rows.values() for k in item["proof"]}
+            if len(proof) > REPORT_LIMIT:
+                if claim:
+                    raise InputLimit()
+                raise HTTPException(413, "Narrow the order report window.")
+            if visible_ids(db, messages, list(proof)) != proof:
+                raise SourceChanged()
+        elif claim:
             page_count, total = frozen_pages(db, job, messages, ranges, keyword)
         else:
             trace = []
@@ -1963,10 +2007,15 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
 
     if batch_report and total > REPORT_LIMIT:
         raise InputLimit()
+    if total > TRACE_LIMIT and not batch_report and any(
+            isinstance(n, Condition) and n.scope == "order" for n in definition.nodes):
+        if claim:
+            raise InputLimit()
+        raise HTTPException(413, "Narrow the order condition window.")
     compact = total > TRACE_LIMIT and not batch_report
     projections = None
     paged = compact and any(needs_detail(node) for node in definition.nodes)
-    if claim:
+    if claim and not sales:
         trace = []
         if paged and any(isinstance(node, LOGIC_TYPES) and not isinstance(node, Condition) for node in definition.nodes):
             raise InputLimit()
@@ -1992,6 +2041,11 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 if len(visible_ids(db, messages, ids)) != len(ids):
                     raise SourceChanged()
             rooms, excerpts, hits, facts, context_rows = load_rooms(db, messages, ids, definition.nodes, projections)
+            if sales:
+                for key, item in sales_rows.items():
+                    facts[key].update(item, order_status=item["status"])
+            elif scope and any(isinstance(n, Condition) and n.scope == "order" for n in definition.nodes):
+                orders.attach(db, db.get(WorkspaceWorkflow, workflow_id).workspace_id, facts, end)
             if claim and ids and any(isinstance(node, (Extract, Semantic, Choice, Summary)) for node in definition.nodes):
                 # Commit this boundary before any potentially billable call. Never replay an
                 # interrupted model stage without a saved Run to establish what completed.
@@ -2014,6 +2068,8 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 branch["message_ids"] = branch["message_ids"][:RESULT_LIMIT]
     if entry:
         trace.insert(0, entry)
+    if sales:
+        ids = list(dict.fromkeys([*ids, *sorted(proof, key=str)]))
     files = build_artifacts(trace, definition, name, now, progress)
     with get_db() as db:
         if compact and claim:
@@ -2146,6 +2202,8 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
         node = by_id.get(node_id)
         if node is None:
             raise HTTPException(404, "Node not found.")
+        if sales_graph(definition) or isinstance(node, Condition) and node.scope == "order":
+            raise HTTPException(422, "Run the full workflow to evaluate approved orders.")
         if isinstance(node, Merge):
             raise HTTPException(422, "Run the full workflow to join all branches from one snapshot.")
         if isinstance(node, Artifacts):
@@ -2648,11 +2706,9 @@ def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=F
     if not 0 <= position < len(items):
         raise HTTPException(404, "Proposal not found.")
     item = items[position]
-    if item["status"] != "valid":
-        raise HTTPException(409, "Insufficient evidence.")
     source = Messages(db, recorded_parts(db, user, scope, run_record(run), lock=lock))
     keys = item["input_ids"]
-    rows = source.rows(db, keys, ("text", "at"))
+    rows = source.rows(db, keys, ("text", "at", "room"))
     facts = dict(event_facts(db, source, keys))
     customers = {fact["customer"] for fact in facts.values() if fact["sender"] == "customer"}
     if (len(rows) != len(keys) or len(facts) != len(keys) or len(customers) != 1
@@ -2660,9 +2716,10 @@ def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=F
             or business.digest([keys, [rows[k].text or "" for k in keys]]) != item["fingerprint"]):
         raise HTTPException(409, "Source changed.")
     customer = customers.pop()
-    if not customer or business.digest(customer) != item["subject"]:
+    if (not customer and item["status"] == "valid") or business.digest(customer) != item["subject"]:
         raise HTTPException(409, "Customer changed.")
-    reference = item["data"].get("reference") or (
+    item = {**item, "account":list(facts[keys[0]]["channel"])}
+    reference = (item["data"] or {}).get("reference") or (
         "customer" if item["task"] == "customer" else business.digest(sorted(item["evidence"], key=order)))
     record_id = business.digest([scope.workspace_id, customer, item["task"], reference])
     versions = list(db.scalars(select(business.BusinessVersion).where(
@@ -2675,7 +2732,10 @@ def review_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: in
                     user: str = Depends(require_editor)):
     with get_db() as db:
         _, _, record_id, item, versions, rows = proposal_context(db, user, workflow_id, run_id, node_id, position)
+        decisions = orders.reviews(db, run_id, node_id, position)
         return {"record_id":record_id, "version":len(versions),
+                "reviews":[{"revision":d.revision, "action":d.action, "at":d.at, "reason":d.reason,
+                            "actor_id":d.actor_id, "correction":d.correction} for d in decisions],
                 "messages":[{"id":k, "text":rows[k].text, "cited":k in item["evidence"]} for k in item["input_ids"]],
                 "history":[{"version":v.version, "status":v.status, "at":v.at, "actor_id":v.actor_id,
                             "run_id":v.run_id, "data":v.data, "reason":v.reason} for v in versions]}
@@ -2688,12 +2748,48 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
     with get_db() as db:
         actor, workspace, record_id, item, versions, rows = proposal_context(
             db, user, workflow_id, run_id, node_id, position, lock=True)
+        decisions = orders.reviews(db, run_id, node_id, position)
+        terminal = decisions and decisions[0].action in ("approve", "reject")
+        if terminal and decisions[0].action != body.action:
+            raise HTTPException(409, "Review already closed.")
+        if not terminal and body.review_revision != len(decisions):
+            raise HTTPException(409, "Review changed. Reload it.")
+        decision = orders.Review(run_id=run_id, node_id=node_id, position=position, actor_id=actor,
+                                 at=now_utc(), reason=body.reason, action=body.action,
+                                 revision=len(decisions)+1, correction=body.correction)
+        if body.action != "approve":
+            if body.correction is not None:
+                raise HTTPException(422, "Corrections require approval.")
+            if not terminal:
+                db.add(decision)
+            return {"status":body.action, "duplicate":bool(terminal)}
+        if item["status"] != "valid" or not item["evidence"]:
+            raise HTTPException(409, "Insufficient evidence.")
+        original = item["data"]
+        if body.correction is not None:
+            try:
+                schema = business.SCHEMAS.get(item["task"], business.Finding)
+                corrected = schema.model_validate(body.correction)
+            except ValueError:
+                raise HTTPException(422, "Invalid correction.") from None
+            data = corrected.model_dump()
+            if (data.get("reference") != original.get("reference")
+                    or data.get("intent") != original.get("intent")
+                    or data.get("currency") != original.get("currency")):
+                raise HTTPException(422, "Cannot change reference, currency or intent.")
+            texts = [rows[k].text for k in item["evidence"]]
+            if not business.supported(corrected, "\n".join(texts), rows[item["input_ids"][0]].text,
+                                      item["input_ids"][0] in item["evidence"]):
+                raise HTTPException(422, "Correction lacks evidence.")
+            item = {**item, "data":data}
         event = business.digest(sorted(item["evidence"], key=order))
         previous = versions[0] if versions else None
         duplicate = next((v for v in versions if v.event_key == event), None)
         if duplicate:
             if duplicate.evidence["proposal"] != item["data"]:
                 raise HTTPException(409, "Evidence already used with different data.")
+            if not terminal:
+                db.add(decision)
             return {"record_id":record_id, "version":previous.version, "status":previous.status, "duplicate":True}
         source_at = max(rows[k].at for k in item["evidence"])
         if previous and source_at < previous.source_at:
@@ -2704,11 +2800,22 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
             status, data = business.transition(item["task"], item["data"], previous, record_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+        if item["task"] == "order":
+            lock_workspace(db, workspace, actor)
+            rules = orders.policy(db, workspace)
+            rules.check(data)
+            decision.at = now_utc()
+            if rules.closed_until and decision.at < datetime.fromisoformat(rules.closed_until).replace(tzinfo=None):
+                raise HTTPException(409, "Accounting period closed.")
+            data["adjustment"] = orders.adjustment(data, previous)
+            data["policy_revision"] = rules.revision
+        db.add(decision)
         row = business.BusinessVersion(
             record_id=record_id, version=body.version+1, workspace_id=workspace, workflow_id=workflow_id,
-            run_id=run_id, task=item["task"], actor_id=actor, at=now_utc(), reason=body.reason,
+            run_id=run_id, task=item["task"], actor_id=actor, at=decision.at, reason=body.reason,
             status=status, data=data, event_key=event, source_at=source_at,
-            evidence={"input_ids":item["input_ids"], "node_id":node_id, "position":position, "proposal":item["data"],
+            evidence={"account":item["account"], "room":rows[item["input_ids"][0]].room, "original":original,
+                      "input_ids":item["input_ids"], "node_id":node_id, "position":position, "proposal":item["data"],
                       **{k:item[k] for k in ("evidence","model","prompt_version","schema_version","fingerprint")}})
         db.add(row)
         try:
@@ -2716,3 +2823,76 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
         except IntegrityError:
             raise HTTPException(409, "Concurrent approval. Reload the record.") from None
         return {"record_id":record_id, "version":row.version, "status":status, "duplicate":False}
+
+
+def lock_workspace(db, workspace_id, actor_id, *, lock=True):
+    query = select(Workspace.id).where(Workspace.id == workspace_id, Workspace.owner_id == actor_id)
+    if not db.scalar(query.with_for_update() if lock else query):
+        raise HTTPException(403, "Workspace owner required.")
+
+
+@router.get("/workspaces/{workspace_id}/order-policy")
+def get_order_policy(workspace_id: int, user: str = Depends(require_editor)):
+    with get_db() as db:
+        lock_workspace(db, workspace_id, principal(db, user).id, lock=False)
+        return orders.policy(db, workspace_id)
+
+
+@router.put("/workspaces/{workspace_id}/order-policy")
+def set_order_policy(workspace_id: int, rules: orders.Rules, user: str = Depends(require_editor)):
+    with get_db() as db:
+        actor = principal(db, user).id
+        lock_workspace(db, workspace_id, actor)
+        old = orders.policy(db, workspace_id)
+        if rules.revision != old.revision:
+            raise HTTPException(409, "Policy changed.")
+        now = now_utc()
+        if rules.closed_until is not None:
+            try:
+                end = datetime.fromisoformat(rules.closed_until)
+                if end.tzinfo is None:
+                    raise ValueError
+                end = end.astimezone(timezone.utc).replace(tzinfo=None)
+            except ValueError:
+                raise HTTPException(422, "Supply an ISO timestamp with offset.") from None
+            if end > now:
+                raise HTTPException(422, "Cannot close a future period.")
+            rules.closed_until = end.isoformat() + "+00:00"
+        if old.closed_until and (not rules.closed_until or
+                                 datetime.fromisoformat(rules.closed_until) < datetime.fromisoformat(old.closed_until)):
+            raise HTTPException(409, "Closed periods cannot be reopened.")
+        rules.revision += 1
+        db.add(orders.Policy(workspace_id=workspace_id, revision=rules.revision,
+                             actor_id=actor, at=now, config=rules.model_dump()))
+        return rules
+
+
+@router.get("/workspaces/{workspace_id}/business-reviews")
+def business_queue(workspace_id: int, before: int | None = Query(None, gt=0),
+                   user: str = Depends(require_editor)):
+    with get_db() as db:
+        lock_workspace(db, workspace_id, principal(db, user).id, lock=False)
+        query = (select(Run, Workflow).join(Workflow, Workflow.id == Run.workflow_id)
+                 .join(WorkspaceWorkflow, WorkspaceWorkflow.workflow_id == Workflow.id)
+                 .where(WorkspaceWorkflow.workspace_id == workspace_id, Run.revision == Workflow.revision))
+        if before:
+            query = query.where(Run.id < before)
+        page = db.execute(query.order_by(Run.id.desc()).limit(21)).all()
+        items = []
+        for run, workflow in page[:20]:
+            for node in run.logic:
+                for position, proposal in enumerate(node.get("proposals", [])):
+                    decisions = orders.reviews(db, run.id, node["node_id"], position)
+                    if decisions and decisions[0].action in ("approve", "reject"):
+                        continue
+                    try:
+                        proposal_context(db, user, workflow.id, run.id, node["node_id"], position)
+                    except HTTPException as exc:
+                        if exc.status_code not in (403, 404, 409):
+                            raise
+                        continue
+                    items.append({"workflow_id":workflow.id, "name":workflow.name, "run_id":run.id,
+                                  "node_id":node["node_id"], "position":position, "at":run.at,
+                                  "waiting":bool(decisions), "proposal":{k:proposal[k] for k in
+                                      ("task","status","data","evidence","model")}})
+        return {"items":items, "before":page[19][0].id if len(page)>20 else None}

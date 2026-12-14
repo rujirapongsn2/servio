@@ -1,6 +1,8 @@
 """Evaluate only authorized message IDs. A missing identity never forms a shared bucket."""
 from collections import defaultdict
 from datetime import datetime, timezone
+from decimal import Decimal
+import re
 from operator import eq, ge, gt, le, lt
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -15,7 +17,7 @@ OPS = {"eq": eq, "gt": gt, "ge": ge, "lt": lt, "le": le}
 class CompareRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["compare"]
-    field: Literal["sender", "status", "message_type", "date", "count"]
+    field: Literal["sender", "status", "message_type", "date", "count", "order_amount", "order_quantity", "currency", "order_status"]
     op: Literal["eq", "gt", "ge", "lt", "le"] = "eq"
     value: str = Field(min_length=1, max_length=100)
     negate: bool = False
@@ -25,6 +27,9 @@ class CompareRule(BaseModel):
         if self.field == "date":
             if datetime.fromisoformat(self.value).tzinfo is None:
                 raise ValueError("Include a UTC offset in the date")
+        elif self.field in ("order_amount", "order_quantity"):
+            if not re.fullmatch(r"-?[0-9]{1,20}(?:\.[0-9]{1,2})?", self.value):
+                raise ValueError("Use a decimal order value")
         elif self.field == "count":
             if not self.value.isascii() or not self.value.isdecimal():
                 raise ValueError("Use a nonnegative message count")
@@ -36,7 +41,7 @@ class CompareRule(BaseModel):
         op = OPS[self.op]
         if self.field == "count":
             return op(len(keys), int(self.value))
-        expected = self.value
+        expected = Decimal(self.value) if self.field in ("order_amount","order_quantity") else self.value
         if self.field == "date":
             expected = datetime.fromisoformat(expected).astimezone(timezone.utc).replace(tzinfo=None)
         values = [facts.get(key, {}).get(self.field) for key in keys]

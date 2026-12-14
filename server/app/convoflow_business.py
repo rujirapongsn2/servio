@@ -163,29 +163,7 @@ async def extract(node, keys, facts, records, remaining):
             return row
         data = SCHEMAS.get(node.task, Finding).model_validate(output.data)
         quotes = "\n".join(texts[i-1] for i in output.evidence)
-        tokens = re.findall(r"[A-Za-z0-9_.-]+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", quotes))
-        if getattr(data, "reference", None) and data.reference not in tokens:
-            return row
-        if isinstance(data, Product) and data.sku not in tokens:
-            return row
-        if isinstance(data, Order):
-            if data.items and data.currency not in quotes.upper() and not (
-                    data.currency == "THB" and ("บาท" in quotes or "฿" in quotes)):
-                return row
-            newest = texts[0].lower()
-            if data.intent in {"confirm", "cancel", "complete"}:
-                markers = {"confirm": r"ยืนยัน|\bconfirm(?:ed)?\b", "cancel": r"ยกเลิก|\bcancel(?:led|ed)?\b",
-                           "complete": r"เสร็จสิ้น|\bcompleted\b"}
-                if (1 not in output.evidence or not re.search(markers[data.intent], newest)
-                        or re.search(r"ไม่|ยังไม่ได้|อย่า|หรือ|ไหม|[?]|\b(?:no|not|never|don't)\b", newest)):
-                    return row
-            numbers = {Decimal(t) for t in tokens if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", t)}
-            if any(
-                i.sku not in tokens or i.quantity not in numbers or Decimal(i.unit_price) not in numbers
-                for i in data.items
-            ):
-                return row
-        if isinstance(data, Feedback) and not re.search(rf"(?<!\d){data.csat}\s*/\s*5(?!\d)", quotes):
+        if not supported(data, quotes, texts[0], 1 in output.evidence):
             return row
         return {**row, "status":"valid", "data":data.model_dump()}
     except (TimeoutError, OpenAIError):
@@ -215,6 +193,9 @@ class BusinessVersion(Base):
 
 
 class Approval(Strict):
+    action: Literal["approve", "reject", "request_info"] = "approve"
+    review_revision: int = Field(0, ge=0)
+    correction: dict | None = None
     version: int = Field(ge=0)
     reason: Text
 
@@ -247,3 +228,31 @@ def transition(task, data, previous, record_id):
                         "confirmed_total":"0.00" if status == "cancelled" else previous.data["confirmed_total"]}
     items = [{**item.model_dump(), "id":digest([record_id, item.sku])} for item in order.items]
     return status, {**data, "items":items, "confirmed_total":order.total() if status == "confirmed" else "0.00"}
+
+
+def supported(data, quotes, latest, cites_latest):
+    tokens = re.findall(r"[A-Za-z0-9_.-]+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", quotes))
+    if getattr(data, "reference", None) and data.reference not in tokens:
+        return False
+    if isinstance(data, Product) and data.sku not in tokens:
+        return False
+    if isinstance(data, Order):
+        if data.items and data.currency not in quotes.upper() and not (
+                data.currency == "THB" and ("บาท" in quotes or "฿" in quotes)):
+            return False
+        newest = latest.lower()
+        if data.intent in {"confirm", "cancel", "complete"}:
+            markers = {"confirm": r"ยืนยัน|\bconfirm(?:ed)?\b", "cancel": r"ยกเลิก|\bcancel(?:led|ed)?\b",
+                       "complete": r"เสร็จสิ้น|\bcompleted\b"}
+            if (not cites_latest or not re.search(markers[data.intent], newest)
+                    or re.search(r"ไม่|ยังไม่ได้|อย่า|หรือ|ไหม|[?]|\b(?:no|not|never|don't)\b", newest)):
+                return False
+        numbers = {Decimal(t) for t in tokens if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", t)}
+        if any(
+            i.sku not in tokens or i.quantity not in numbers or Decimal(i.unit_price) not in numbers
+            for i in data.items
+        ):
+            return False
+    if isinstance(data, Feedback) and not re.search(rf"(?<!\d){data.csat}\s*/\s*5(?!\d)", quotes):
+        return False
+    return True

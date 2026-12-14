@@ -113,7 +113,14 @@ def render_xlsx(report: Report) -> bytes:
     if report.table is not None:
         sheet.append(report.columns)
         for row in report.table:
-            sheet.append([row["group"], row["value"]])
+            value = row["value"]
+            money = isinstance(value, str) and report.columns[1] == "sum(order_amount)"
+            if money and len(value.replace(".", "").lstrip("-")) <= 15:
+                from decimal import Decimal
+                value = Decimal(value)
+            sheet.append([row["group"], value])
+            if money:
+                sheet.cell(sheet.max_row, 2).number_format = "#,##0.00"
     else:
         sheet.append([report.item_heading, report.references])
         for point, sources in report.points:
