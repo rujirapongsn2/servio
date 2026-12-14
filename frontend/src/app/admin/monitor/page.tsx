@@ -21,7 +21,7 @@ function formatTimeAgo(timestamp: number) {
     return `${Math.floor(hours / 24)}d ago`;
 }
 
-function renderMessageContent(content: any): string {
+function renderMessageContent(content: unknown): string {
     if (typeof content === 'string') {
         return content;
     }
@@ -37,7 +37,7 @@ function renderMessageContent(content: any): string {
 
     if (typeof content === 'object' && content !== null) {
         // If it's an object with a 'text' property, use that
-        if (content.text) {
+        if ("text" in content && typeof content.text === "string") {
             return content.text;
         }
         // Otherwise, stringify it (fallback)
@@ -67,6 +67,8 @@ function refusalText({ action, reasons }: Refusal, th: boolean) {
     return th ? `ยังไม่ได้ส่ง: ${thai}` : `Not sent: ${english}`;
 }
 
+type LiveMessage = { content: unknown; timestamp: number; role: string; agent_name?: string };
+
 interface Session {
     session_id: string;
     start_time: number;
@@ -74,7 +76,7 @@ interface Session {
     mode: Mode;
     source: "text_widget" | "voice_widget" | "phone";
     last_message_preview: string;
-    messages: any[];
+    messages: LiveMessage[];
     intent_group?: string;
     intent_color?: string;
     team_agent_id?: number | null;
@@ -100,11 +102,12 @@ function LiveSessions() {
     const { selectedTeamId, selectedTeam, loading: teamsLoading } = useTeam();
     const [sessions, setSessions] = useState<Session[]>([]);
     const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-    const [messages, setMessages] = useState<any[]>([]);
+    const [messages, setMessages] = useState<LiveMessage[]>([]);
     const { locale } = useAdminLocale();
     const th = locale === "th";
     const [mode, setMode] = useState<Mode>("AI");
     const [inputMessage, setInputMessage] = useState("");
+    const [pending, setPending] = useState(false);
     const [refused, setRefused] = useState<Refusal | null>(null);
     const [isConnected, setIsConnected] = useState(false);
     const apiBaseUrl = getApiBaseUrl();
@@ -159,6 +162,9 @@ function LiveSessions() {
         return groups;
     }, [sessions]);
 
+    const sessionList = useRef(sessions);
+    useEffect(() => { sessionList.current = sessions; }, [sessions]);
+
     // Connect to WebSocket when a session is selected
     useEffect(() => {
         if (!selectedSessionId) return;
@@ -176,6 +182,7 @@ function LiveSessions() {
         if (selectedTeamId) params.set("team_agent_id", String(selectedTeamId));
         const wsUrl = `${websocketBase}/admin/monitor?${params}`;
         const ws = new WebSocket(wsUrl);
+        setPending(false);
         setRefused(null);
 
         ws.onopen = () => {
@@ -188,7 +195,7 @@ function LiveSessions() {
             if (data.type === "history") {
                 setMessages(data.messages);
                 // Also update mode if available in session list (or we should fetch it)
-                const session = sessions.find(s => s.session_id === selectedSessionId);
+                const session = sessionList.current.find(s => s.session_id === selectedSessionId);
                 if (session) setMode(session.mode);
             } else if (data.type === "new_message") {
                 setMessages(prev => [...prev, data.message]);
@@ -199,7 +206,10 @@ function LiveSessions() {
             } else if (data.type === "set_mode.refused" && data.session_id === selectedSessionId) {
                 setRefused({ action: "set_mode", reasons: data.reasons ?? [],
                     override: data.alternatives?.includes("take_over") ? data.mode : null });
+            } else if (data.type === "set_mode.pending" && data.session_id === selectedSessionId) {
+                setPending(true);
             } else if (data.type === "mode_update") {
+                setPending(false);
                 setRefused(null);
                 setMode(data.mode);
                 // Update session list too
@@ -208,6 +218,8 @@ function LiveSessions() {
         };
 
         ws.onclose = () => {
+            if (wsRef.current !== ws) return;
+            setPending(false);
             setIsConnected(false);
         };
 
@@ -348,16 +360,17 @@ function LiveSessions() {
                                     {isConnected ? "Connected" : "Connecting..."}
                                 </p>
                             </div>
-                            <div className="flex items-center gap-3">
+                            <div className="flex flex-wrap items-center gap-3">
                                 <div className={`text-sm font-medium ${mode === "MANUAL" ? "text-yellow-600" : "text-green-600"}`}>
                                     Current: {mode} Mode
                                 </div>
                                 <Button
                                     variant={mode === "AI" ? "outline" : "primary"}
+                                    disabled={pending}
                                     onClick={() => changeMode(mode === "AI" ? "MANUAL" : "AI")}
                                     className={mode === "AI" ? "border-yellow-500 text-yellow-600 hover:bg-yellow-50" : "bg-green-600 hover:bg-green-700"}
                                 >
-                                    {mode === "AI" ? "Switch to Manual Mode" : "Switch to AI Mode"}
+                                    {pending ? (th ? "รอ AI ตอบเสร็จ" : "Waiting for AI reply") : mode === "AI" ? "Switch to Manual Mode" : "Switch to AI Mode"}
                                 </Button>
                             </div>
                         </div>
@@ -366,7 +379,7 @@ function LiveSessions() {
                         <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-gray-50/50 dark:bg-gray-900/50">
                             {messages.map((msg, idx) => (
                                 <div key={idx} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
-                                    <div className={`max-w-[85%] p-3 rounded-lg ${msg.role === "user"
+                                    <div className={`max-w-[85%] wrap-anywhere p-3 rounded-lg ${msg.role === "user"
                                         ? "bg-blue-600 text-white rounded-br-none"
                                         : "bg-white dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-bl-none shadow-sm"
                                         }`}>

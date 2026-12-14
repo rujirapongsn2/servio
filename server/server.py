@@ -967,6 +967,15 @@ async def admin_monitor_endpoint(
             if data.get("type") == "set_mode" and data.get("mode") in ("AI", "MANUAL"):
                 mode = data["mode"]
                 reason = room_refusal(target_session, force=data.get("force") is True)
+                if (reason == "reply_busy" and mode == "MANUAL" and target_session.mode == "AI"
+                        and target_session.channel_type == "web_widget" and target_session.team_agent_id is not None
+                        and not target_session.operator_reply_in_progress and not target_session.operator_username
+                        and target_session.pending_operator in (None, current_user)):
+                    if not target_session.pending_operator:
+                        target_session.pending_operator = current_user
+                        target_session.pending_socket = id(websocket)
+                    await websocket.send_json({"type": "set_mode.pending", "session_id": session_id})
+                    continue
                 if reason:
                     await refuse("set_mode", [reason], ["take_over"] if reason == "held_by_other" else [], mode=mode)
                     continue

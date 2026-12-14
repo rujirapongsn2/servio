@@ -1,4 +1,5 @@
 """ConvoHub inbox for Servio Web Chat channels."""
+import asyncio
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -260,11 +261,19 @@ def finish_takeover(live: SessionInfo) -> None:
     user = live.pending_operator
     if not user or live.reply_busy:
         return
-    live.pending_operator = None
+    socket = live.pending_socket
+    live.pending_operator = live.pending_socket = None
+    via = None
+    if socket is not None:
+        via = next((ws for ws in session_manager.admin_connections.get(live.session_id, []) if id(ws) == socket), None)
+        if not via or session_manager.monitor_users.get(socket) != (user, live.session_id):
+            return
     if (session_manager.sessions.get(live.session_id) is live and live.mode == "AI"
             and live.operator_username is None and live.session_id in session_manager.active_helpers
-            and live.team_agent_id is not None and has_team_access(user, live.team_agent_id, "operator")):
-        session_manager.set_mode(live.session_id, "MANUAL", operator=user)
+            and live.team_agent_id is not None and has_team_access(user, live.team_agent_id, "admin" if via else "operator")):
+        session_manager.set_mode(live.session_id, "MANUAL", operator=user, via=via)
+    elif via and session_manager.sessions.get(live.session_id) is live:
+        asyncio.create_task(session_manager.broadcast_mode_update(live.session_id, live.mode))
 
 
 @router.put("/channels/{channel_id}/conversations/{conversation_id}/mode")
@@ -275,6 +284,7 @@ async def change_mode(team_id: int, channel_id: int, conversation_id: int,
         raise HTTPException(409, "Another operator owns this conversation")
     if live.reply_busy:
         if action.mode == "MANUAL" and live.mode == "AI" and not live.operator_reply_in_progress:
+            live.pending_socket = None
             live.pending_operator = user
             return {"mode": "AI", "pending": True}
         raise HTTPException(409, "A reply is in progress. Try again in a moment.")

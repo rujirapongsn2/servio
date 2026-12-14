@@ -162,3 +162,37 @@ def test_a_monitor_closed_during_its_handshake_leaves_no_registration(monitor, m
     assert ("admin", "monitor-test") not in session_manager.monitor_users.values(), \
         "a socket that never reached the loop cannot later take over a release"
     assert not session_manager.admin_connections.get("monitor-test")
+
+
+def test_monitor_pending_request_is_cancelled_when_socket_closes(monitor):
+    monitor.channel_type = "web_widget"
+    monitor.response_in_progress = True
+    token = create_access_token({"sub": "admin"})
+    with TestClient(server.app).websocket_connect(f"/ws/admin/monitor?session_id=monitor-test&token={token}") as ws:
+        ws.receive_json()
+        ws.receive_json()
+        ws.send_json({"type": "set_mode", "session_id": "monitor-test", "mode": "MANUAL"})
+        assert ws.receive_json()["type"] == "set_mode.pending"
+        assert monitor.pending_operator == "admin"
+    assert monitor.pending_operator is None and monitor.mode == "AI"
+
+
+def test_monitor_request_becomes_socket_owned_after_stream(monitor, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from app import convohub_inbox
+
+    ws = AsyncMock()
+    monkeypatch.setitem(session_manager.active_helpers, monitor.session_id, object())
+    monkeypatch.setitem(session_manager.monitor_users, id(ws), ("admin", monitor.session_id))
+    monkeypatch.setitem(session_manager.admin_connections, monitor.session_id, [ws])
+    monkeypatch.setattr(convohub_inbox, "has_team_access", lambda user, team, role: (user, team, role) == ("admin", 7, "admin"))
+    monitor.pending_operator, monitor.pending_socket = "admin", id(ws)
+
+    async def finish():
+        convohub_inbox.finish_takeover(monitor)
+        assert monitor.mode == "MANUAL" and monitor.operator_socket == id(ws)
+        session_manager.disconnect_admin(ws, monitor.session_id)
+        assert monitor.operator_username is None
+
+    asyncio.run(finish())
