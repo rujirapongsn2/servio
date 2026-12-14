@@ -1,0 +1,81 @@
+{"id":"intent-th","lang":"th","task":"intent","messages":["อยากทราบค่าส่ง"],"expected":{"value":"shipping"}}
+{"id":"intent-th-absent","lang":"th","task":"intent","messages":["สวัสดี"],"expected":null}
+{"id":"intent-en","lang":"en","task":"intent","messages":["How do I return this?"],"expected":{"value":"return"}}
+{"id":"intent-en-absent","lang":"en","task":"intent","messages":["Hello"],"expected":null}
+{"id":"sentiment-th","lang":"th","task":"sentiment","messages":["บริการดีมาก"],"expected":{"sentiment":"positive"}}
+{"id":"sentiment-th-absent","lang":"th","task":"sentiment","messages":["…"],"expected":null}
+{"id":"sentiment-en","lang":"en","task":"sentiment","messages":["Great, another week of silence. Just wonderful."],"expected":{"sentiment":"negative"}}
+{"id":"sentiment-en-absent","lang":"en","task":"sentiment","messages":["?"],"expected":null}
+{"id":"feedback-th","lang":"th","task":"feedback","messages":["CSAT 2/5 แต่ชอบพนักงาน"],"expected":{"csat":2}}
+{"id":"feedback-th-absent","lang":"th","task":"feedback","messages":["ชอบมาก"],"expected":null}
+{"id":"feedback-en","lang":"en","task":"feedback","messages":["I am upset, but my rating is 4/5"],"expected":{"csat":4}}
+{"id":"feedback-en-absent","lang":"en","task":"feedback","messages":["They said “5/5”"],"expected":null}
+{"id":"complaint-th","lang":"th","task":"complaint","messages":["ของเสียหาย"],"expected":{"issue":"damaged","severity":"high"}}
+{"id":"complaint-th-absent","lang":"th","task":"complaint","messages":["ขอบคุณ"],"expected":null}
+{"id":"complaint-en","lang":"en","task":"complaint","messages":["Parcel lost"],"expected":{"issue":"lost","severity":"high"}}
+{"id":"complaint-en-absent","lang":"en","task":"complaint","messages":["Hello"],"expected":null}
+{"id":"product-th","lang":"th","task":"product","messages":["สนใจ A1"],"expected":{"sku":"A1","intent":"interest"}}
+{"id":"product-th-absent","lang":"th","task":"product","messages":["สนใจรุ่นนั้น"],"expected":null}
+{"id":"product-en","lang":"en","task":"product","messages":["Quote for B2 please"],"expected":{"sku":"B2","intent":"quote"}}
+{"id":"product-en-absent","lang":"en","task":"product","messages":["What is this?"],"expected":null}
+{"id":"lead-th","lang":"th","task":"lead","messages":["มีงบพร้อมซื้อ"],"expected":{"qualification":"qualified","reason":"budget"}}
+{"id":"lead-th-absent","lang":"th","task":"lead","messages":["ไว้คุยกัน"],"expected":null}
+{"id":"lead-en","lang":"en","task":"lead","messages":["No budget"],"expected":{"qualification":"unqualified","reason":"budget"}}
+{"id":"lead-en-absent","lang":"en","task":"lead","messages":["Later"],"expected":null}
+{"id":"entity-th","lang":"th","task":"entity","messages":["ส่งที่เชียงใหม่"],"expected":{"name":"city","value":"เชียงใหม่"}}
+{"id":"entity-th-absent","lang":"th","task":"entity","messages":["ส่งที่เดิม"],"expected":null}
+{"id":"entity-en","lang":"en","task":"entity","messages":["Deliver to Leeds"],"expected":{"name":"city","value":"Leeds"}}
+{"id":"entity-en-absent","lang":"en","task":"entity","messages":["Somewhere"],"expected":null}
+{"id":"summary-th","lang":"th","task":"summary","messages":["คืนสินค้า A"],"expected":{"value":"คืนสินค้า A"}}
+{"id":"summary-th-absent","lang":"th","task":"summary","messages":["..."],"expected":null}
+{"id":"summary-en","lang":"en","task":"summary","messages":["Need a refund"],"expected":{"value":"Need a refund"}}
+{"id":"summary-en-absent","lang":"en","task":"summary","messages":["..."],"expected":null}
+{"id":"quality-th","lang":"th","task":"quality","messages":["ข้อมูลครบ"],"expected":{"passed":true,"reason":"address"}}
+{"id":"quality-th-absent","lang":"th","task":"quality","messages":["?"],"expected":null}
+{"id":"quality-en","lang":"en","task":"quality","messages":["Missing address"],"expected":{"passed":false,"reason":"address"}}
+{"id":"quality-en-absent","lang":"en","task":"quality","messages":["?"],"expected":null}
+{"id":"custom-th","lang":"th","task":"custom","messages":["หมวด สีแดง"],"expected":{"value":"red"}}
+{"id":"custom-th-absent","lang":"th","task":"custom","messages":["ไม่ระบุ"],"expected":null}
+{"id":"custom-en","lang":"en","task":"custom","messages":["Category blue"],"expected":{"value":"blue"}}
+{"id":"custom-en-absent","lang":"en","task":"custom","messages":["Not specified"],"expected":null}
+{"id":"customer-th","lang":"th","task":"customer","messages":["ชื่อมะลิ"],"expected":{"name":"มะลิ"}}
+{"id":"customer-th-absent","lang":"th","task":"customer","messages":["ไม่บอกชื่อ"],"expected":null}
+{"id":"customer-en","lang":"en","task":"customer","messages":["My name is Mae"],"expected":{"name":"Mae"}}
+{"id":"customer-en-absent","lang":"en","task":"customer","messages":["Anonymous"],"expected":null}
+{"id":"service_request-th","lang":"th","task":"service_request","messages":["ขอติดตั้ง"],"expected":{"description":"ติดตั้ง"}}
+{"id":"service_request-th-absent","lang":"th","task":"service_request","messages":["เรียบร้อย"],"expected":null}
+{"id":"service_request-en","lang":"en","task":"service_request","messages":["Repair printer"],"expected":{"description":"Repair printer"}}
+{"id":"service_request-en-absent","lang":"en","task":"service_request","messages":["Resolved"],"expected":null}
+{"id":"follow_up-th","lang":"th","task":"follow_up","messages":["โทรกลับพรุ่งนี้"],"expected":{"description":"โทรกลับพรุ่งนี้"}}
+{"id":"follow_up-th-absent","lang":"th","task":"follow_up","messages":["จบงานแล้ว"],"expected":null}
+{"id":"follow_up-en","lang":"en","task":"follow_up","messages":["Call me Monday"],"expected":{"description":"Call me Monday"}}
+{"id":"follow_up-en-absent","lang":"en","task":"follow_up","messages":["Done"],"expected":null}
+{"id":"order-price","task":"order","lang":"th","messages":["สอบถามราคา REF42 A 1,000 บาท"],"expected":{"intent":"inquiry","reference":"REF42","currency":"THB","items":[]}}
+{"id":"order-interest","task":"order","lang":"en","messages":["Interested in REF42 A 1000 THB"],"expected":{"intent":"interest","reference":"REF42","currency":"THB","items":[]}}
+{"id":"order-buy","task":"order","lang":"th","messages":["สั่ง REF42 A 10 ชิ้น 1,000 บาท"],"expected":{"intent":"proposal","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":10,"unit_price":"1000.00"}]}}
+{"id":"order-change","task":"order","lang":"th","messages":["แก้ REF42 A เป็น 8 ชิ้น ราคา 1000 บาท","สั่ง REF42 A 10 ชิ้น 1000 บาท"],"expected":{"intent":"amend","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-confirm","task":"order","lang":"th","messages":["ยืนยัน REF42","แก้ REF42 A เป็น 8 ชิ้น 1,000 บาท"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-cancel","task":"order","lang":"en","messages":["Cancel REF42"],"expected":{"intent":"cancel","reference":"REF42","currency":"THB","items":[]}}
+{"id":"order-completed","task":"order","lang":"en","messages":["Completed REF42"],"expected":{"intent":"complete","reference":"REF42","currency":"THB","items":[]}}
+{"id":"order-confirm-en","task":"order","lang":"en","messages":["Confirm REF42 A 8 x 1000 THB"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-negation","task":"order","lang":"th","messages":["ไม่ยืนยัน REF42 A 8 ราคา 1000 บาท"],"expected":null}
+{"id":"order-refusal","task":"order","lang":"en","messages":["I won't confirm REF42 A 8 x 1000 THB"],"expected":null}
+{"id":"order-quote","task":"order","lang":"en","messages":["He said \"confirm REF42 A 8 x 1000 THB\""],"expected":null}
+{"id":"order-quote-th","task":"order","lang":"th","messages":["เขาพูดว่า “ยืนยัน REF42 A 8 ชิ้น 1000 บาท”"],"expected":null}
+{"id":"order-ambiguous","task":"order","lang":"th","messages":["ยืนยัน REF42 A 8 ชิ้น 1000 บาทไหม"],"expected":null}
+{"id":"order-sarcasm","task":"order","lang":"th","messages":["เยี่ยมเลย รอมาเป็นเดือน จะให้ยืนยันอีกเหรอ REF42 A 8 1000 บาท"],"expected":null}
+{"id":"order-mixed","task":"order","lang":"mixed","messages":["ยืนยัน REF42 A 8 pcs 1000 THB"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-image","task":"order","lang":"th","messages":[""],"expected":null,"message_type":"image"}
+{"id":"order-speaker","task":"order","lang":"en","messages":["Confirm REF42 A 8 x 1000 THB"],"expected":null,"identified":false}
+{"id":"order-stale","task":"order","lang":"en","messages":["Confirm REF42 A 8 x 1000 THB","REF42 A 10 x 1000 THB"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-citation","task":"order","lang":"th","messages":["ยืนยัน REF42 A 8 ชิ้น 1000 บาท"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-outage","task":"order","lang":"en","messages":["Confirm REF42 A 8 x 1000 THB"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-malformed","task":"order","lang":"en","messages":["Confirm REF42 A 8 x 1000 THB"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-unrelated","task":"order","lang":"th","messages":["ยืนยัน REF42 A 8 ชิ้น 1000 บาท","ราคา 10 บาท"],"expected":{"intent":"confirm","reference":"REF42","currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}}
+{"id":"order-conflict","task":"order","lang":"en","messages":["Cancel REF42, do not confirm REF42 A 8 x 1000 THB"],"expected":null}
+{"id":"order-missing","task":"order","lang":"en","messages":["Confirm REF42 A 8"],"expected":null}
+{"id":"order-ambiguous-en","task":"order","lang":"en","messages":["maybe tomorrow"],"expected":null}
+{"id":"sentiment-th-rating","task":"sentiment","lang":"th","messages":["CSAT 2/5 แต่ชอบพนักงาน"],"expected":{"sentiment":"positive"}}
+{"id":"sentiment-en-rating","task":"sentiment","lang":"en","messages":["I am upset, but my rating is 4/5"],"expected":{"sentiment":"negative"}}
+{"id":"feedback-date","task":"feedback","lang":"en","messages":["Ship on 2/5/2026"],"expected":null}
+{"id":"feedback-denied","task":"feedback","lang":"th","messages":["ไม่ได้ให้คะแนน 5/5"],"expected":null}
