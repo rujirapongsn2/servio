@@ -20,6 +20,8 @@ SCHEDULE_ACTOR_UPGRADE = (
 
 
 QUEUE_UPGRADES = [
+    "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS interval_minutes INTEGER NOT NULL DEFAULT 60",
+    "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS cron VARCHAR(100) NOT NULL DEFAULT '0 9 * * *'",
     "ALTER TABLE convoflow_workspace_workflows ALTER COLUMN channel_id DROP NOT NULL",
     "ALTER TABLE convoflow_runs ALTER COLUMN channel_id DROP NOT NULL",
     "ALTER TABLE convoflow_audit_events ADD COLUMN IF NOT EXISTS node_id VARCHAR(64)",

@@ -1,19 +1,80 @@
 """Civil-time schedules and durable queue records for ConvoFlow."""
+from functools import lru_cache
 from datetime import datetime, time, timedelta, timezone
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from sqlalchemy import ForeignKey, JSON, String, UniqueConstraint, false, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.orm_models import Base
 
 
+@lru_cache(maxsize=256)
+def cron_fields(expression):
+    fields = expression.split()
+    if len(fields) != 5:
+        raise ValueError("Use five numeric cron fields")
+    values = []
+    for field, (low, high) in zip(fields, ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))):
+        selected = set()
+        for token in field.split(","):
+            span, slash, stride = token.partition("/")
+            if slash and (not stride.isdecimal() or int(stride) < 1):
+                raise ValueError("Invalid cron step")
+            start, dash, stop = span.partition("-")
+            if span == "*":
+                left, right = low, high
+            elif start.isdecimal() and (not dash or stop.isdecimal()):
+                left = int(start)
+                right = int(stop) if dash else high if slash else left
+            else:
+                raise ValueError("Invalid cron range")
+            if not low <= left <= right <= high:
+                raise ValueError("Cron value out of range")
+            selected.update(range(left, right + 1, int(stride) if slash else 1))
+        values.append(sorted(selected))
+    return values
+
+
+def cron_next(expression, zone, after):
+    minutes, hours, days, months, weekdays = cron_fields(expression)
+    fields = expression.split()
+    local = after.replace(tzinfo=timezone.utc).astimezone(zone)
+    # Include the longest gap between leap days across a non-leap century.
+    for offset in range(366 * 9):
+        day = local.date() + timedelta(days=offset)
+        if day.month not in months:
+            continue
+        dom = day.day in days
+        dow = day.isoweekday() in weekdays or (day.isoweekday() == 7 and 0 in weekdays)
+        if not ((dom and dow) if fields[2].startswith("*") or fields[4].startswith("*") else (dom or dow)):
+            continue
+        for hour in hours:
+            for minute in minutes:
+                wall = datetime.combine(day, time(hour, minute))
+                if wall <= local.replace(tzinfo=None):
+                    continue
+                utc = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+                if utc.astimezone(zone).replace(tzinfo=None) == wall:
+                    return utc.replace(tzinfo=None)
+    raise ValueError("Cron expression has no calendar occurrence")
+
+
 class ScheduleInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = False
-    frequency: Literal["daily", "weekly"] = "daily"
+    frequency: Literal["daily", "weekly", "interval", "cron"] = "daily"
+    interval_minutes: int = Field(60, ge=1, le=10080)
+    cron: str = Field("0 9 * * *", max_length=100)
+
+    @model_validator(mode="after")
+    def valid_cron(self):
+        if self.frequency == "cron":
+            cron_next(self.cron, ZoneInfo(self.timezone), datetime(2024, 1, 1))
+        return self
+
     local_time: Annotated[str, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] = "09:00"
     timezone: Annotated[str, StringConstraints(max_length=64)] = "Asia/Bangkok"
     weekday: Annotated[int, Field(ge=0, le=6)] = 0
@@ -41,6 +102,8 @@ class Schedule(Base):
     generation: Mapped[str] = mapped_column(String(32))
     enabled: Mapped[bool]
     paused_by_edit: Mapped[bool] = mapped_column(default=False, server_default=false())
+    interval_minutes: Mapped[int] = mapped_column(server_default="60")
+    cron: Mapped[str] = mapped_column(String(100), server_default="0 9 * * *")
     frequency: Mapped[str] = mapped_column(String(8))
     local_time: Mapped[str] = mapped_column(String(5))
     timezone: Mapped[str] = mapped_column(String(64))
@@ -159,6 +222,10 @@ class Delivery(Base):
 def next_occurrence(schedule: Schedule | ScheduleInput, after: datetime) -> datetime:
     """Return the first eligible wall-clock time strictly after a naive UTC instant."""
     zone = ZoneInfo(schedule.timezone)
+    if schedule.frequency == "interval":
+        return after + timedelta(minutes=schedule.interval_minutes)
+    if schedule.frequency == "cron":
+        return cron_next(schedule.cron, zone, after)
     local_day = after.replace(tzinfo=timezone.utc).astimezone(zone).date()
     for offset in range(15):
         day = local_day + timedelta(days=offset)
