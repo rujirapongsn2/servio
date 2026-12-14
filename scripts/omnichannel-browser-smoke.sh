@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Run from repo root with frontend dependencies, uv, Docker and Playwright Chromium installed.
+set -e
+db=$(docker run -d --rm --tmpfs /var/lib/postgresql/data:rw,size=1g -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=fixtureonly -e POSTGRES_DB=servio_test postgres:15)
+trap 'docker stop "$db" >/dev/null' EXIT
+port=$(docker port "$db" 5432/tcp | cut -d: -f2)
+for i in {1..30}; do if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi; sleep 1; done
+cd server
+export DATABASE_URL="postgresql://postgres:fixtureonly@127.0.0.1:$port/servio_test" DATABASE_AUTO_INIT=false OPENAI_API_KEY=fixture-only
+export CONVOHUB_TEST_DATABASE_URL="$DATABASE_URL"
+set -o pipefail
+ui=$(mktemp -d ${TMPDIR:-/tmp}/servio26-browser.XXXXXX)
+echo "$ui"
+trap 'docker stop "$db" >/dev/null; python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$ui"' EXIT
+export UITMP="$ui"
+cat >"$ui/harness.py" <<'PY'
+import os, uvicorn, pytest, subprocess, threading, time
+from tests.test_convoflow import client
+from tests.test_convoflow_sources import shop, WorkspaceChannel
+from app import source_selection
+patch = pytest.MonkeyPatch()
+gen = client.__wrapped__(patch)
+api, actor, factory = shop.__wrapped__(next(gen),patch)
+patch.setattr(source_selection, "get_db", factory)
+import sys
+from tests.test_convoflow import CLOCK
+from app import convosight
+for key, module in list(sys.modules.items()):
+    if key.startswith('app.') and hasattr(module,'get_db'):
+        patch.setattr(module,'get_db',factory)
+patch.setattr(convosight,'utc_now',lambda:CLOCK)
+import json, hmac
+from datetime import timezone
+from app import convohub_whatsapp as wa
+patch.setenv("JWT_SECRET_KEY", "test-only-browser-secret-" * 3)
+with factory() as db:
+    db.get(wa.WhatsAppAccount, 1).credentials = wa.seal({"app_secrets":["fixture"], "access_token":"test", "verify_token":"test"})
+    from sqlalchemy import text
+    db.execute(text("SELECT setval(pg_get_serial_sequence(:table,'id'), 50)"), {"table":wa.WhatsAppMessage.__tablename__})
+value = {"metadata":{"phone_number_id":"PHONE_5"}, "messages":[{
+    "id":"wamid.smoke", "timestamp":str(int(CLOCK.replace(tzinfo=timezone.utc).timestamp())-60),
+    "type":"text", "from":"15550001", "text":{"body":"smoke-order"}}]}
+raw = json.dumps({"object":"whatsapp_business_account","entry":[{"id":"WABA_A","changes":[
+    {"field":"messages","value":value}]}]}).encode()
+signature = "sha256=" + hmac.digest(b"fixture", raw, "sha256").hex()
+for key in ("messages","duplicate_messages"):
+    assert wa.persist_webhook(1,raw,signature)[0][key] == 1
+app = uvicorn.Server(uvicorn.Config(api.app,host="127.0.0.1", port=38126, log_level="warning"))
+thread=threading.Thread(target=app.run,daemon=True)
+thread.start()
+try:
+    for _ in range(80):
+        if app.started:break
+        time.sleep(.1)
+    assert app.started
+    subprocess.run(["node","ui.cjs"],cwd=os.environ["UITMP"],check=True,timeout=90)
+finally:
+    app.should_exit=True
+    thread.join(5)
+    gen.close()
+    patch.undo()
+PY
+(cd ../frontend && cp -R src public *.json *.mjs next.config.ts next-env.d.ts "$ui/" && ln -s "$PWD/node_modules" "$ui/node_modules")
+mkdir "$ui/src/app/sight"
+echo 'export {default} from "../admin/analytics/page";' >"$ui/src/app/sight/page.tsx"
+echo '"use client"; import {UnifiedInbox} from "./admin/convohub/UnifiedInbox"; export default function Inbox(){return <UnifiedInbox thai locale="th" openAttachments={()=>{}} renderChat={room=><span>{room.key}</span>}/>;}' >"$ui/src/app/page.tsx"
+echo 'import {AdminLocaleProvider} from "@/lib/admin-locale"; export default function Layout({children}:{children:React.ReactNode}){return <AdminLocaleProvider>{children}</AdminLocaleProvider>}' >"$ui/src/app/sight/layout.tsx"
+cat >"$ui/ui.cjs" <<'JS'
+const { chromium }=require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const assert=require('node:assert/strict');
+const server=require('child_process').spawn('./node_modules/.bin/next',['dev','-H','127.0.0.1','-p','3117'],{stdio:'inherit',env:{...process.env,NEXT_TELEMETRY_DISABLED:'1'}});
+const url='http://127.0.0.1:3117';
+(async()=>{
+let browser;
+try {
+ for(let i=0;i<60;i++){try{if((await fetch(url)).ok)break}catch{}await new Promise(r=>setTimeout(r,500))}
+ browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
+ for(const width of [390,1366]){
+ const page=await browser.newPage({viewport:{width,height:844}});
+ page.setDefaultTimeout(15000);
+ page.on('pageerror',err=>console.error(err.message));
+ await page.route('**/api/admin/**',async route=>{
+  const dest=new URL(route.request().url());
+  const res=await route.fetch({url:"http://127.0.0.1:38126"+dest.pathname+dest.search});
+  if(res.status()>=400)console.log(dest.pathname,res.status());
+  await route.fulfill({response:res});
+ });
+ try{
+ await page.route('**/avatar',r=>r.fulfill({status:204}));
+ await page.addInitScript(()=>localStorage.setItem("isWorkspaceOnly","1"));
+ await page.goto(url+'/');
+ await page.getByText(/Wan/).first().waitFor();
+ await page.getByText(/smoke-order/).first().waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'Inbox');
+ const report=page.waitForResponse(r=>r.url().includes('/11/convosight?'));
+ await page.goto(url+'/sight?workspace=11');
+ const data=await (await report).json();
+ assert.deepEqual(data.breakdown.map(r=>[r.id,r.incoming,r.ai]).sort(),[[1,4,0],[5,3,1],[6,1,0]]);
+ console.log('UI PASS',width,JSON.stringify(data.breakdown.map(r=>[r.id,r.incoming,r.ai])));
+ await page.getByText(/WA Sales/).last().waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'Analytics');
+ }catch(e){console.log((await page.locator('body').innerText()).slice(0,640));throw e}
+ await page.waitForLoadState('networkidle'); await page.unrouteAll({behavior:'wait'});await page.close()
+ }
+}finally{if(browser)await browser.close();server.kill('SIGTERM')}
+})().catch(e=>{console.error(e);process.exitCode=1})
+JS
+PYTHONPATH="$PWD" uv run --offline --frozen --with pytest python "$ui/harness.py" >"$ui/log" 2>&1 || { tail -38 "$ui/log"|cut -c1-155; exit 1; }
+grep "UI PASS" "$ui/log"
