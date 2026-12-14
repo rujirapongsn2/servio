@@ -56,6 +56,7 @@ def private_response(response: Response) -> None:
 
 router = APIRouter(prefix="/convoflow", tags=["convoflow"], dependencies=[Depends(private_response)])
 RESULT_LIMIT = 50  # Preview only
+REPORT_LIMIT = 100_000  # Full evidence keys remain available for export and delivery authorization.
 TRACE_LIMIT = 10_000  # Larger condition trees use paged routing or compact Dataset aggregates.
 BATCH_SIZE = 500
 BATCH_SLICE_SECONDS = 90
@@ -1848,6 +1849,8 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             raise RevisionChanged(409, "Workflow changed. Reload before running.")
         definition = load_definition(workflow.definition, scope)
         source, window, keyword, logic_root, connections = graph_steps(definition)
+        batch_report = any(isinstance(n, Table) for n in definition.nodes) and not any(
+            isinstance(n, (Summary, Semantic, Choice)) for n in definition.nodes)
         if schedule_generation is not None:
             require_current_schedule(db, workflow, schedule_generation, actor_id)
         reading = read_source(db, user, source, scope)
@@ -1889,7 +1892,14 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             page_count, total = frozen_pages(db, job, messages, ranges, keyword)
         else:
             trace = []
-            if logic_root and all(isinstance(n, Condition) for n in definition.nodes if isinstance(n, LOGIC_TYPES)):
+            if batch_report:
+                query = ordered_matches(messages, start, end, keyword).limit(REPORT_LIMIT + 1)
+                ids = [encode(row.channel_type, row.id) for row in
+                       db.execute(query.execution_options(yield_per=BATCH_SIZE))]
+                total = len(ids)
+                if total > REPORT_LIMIT:
+                    raise HTTPException(413, f"Report exceeds {REPORT_LIMIT} messages. Narrow the time range.")
+            elif logic_root and all(isinstance(n, Condition) for n in definition.nodes if isinstance(n, LOGIC_TYPES)):
                 # Switch to a disk-backed projection without re-reading the source or losing the first page.
                 cursor = db.execute(ordered_matches(messages, start, end, keyword).execution_options(yield_per=BATCH_SIZE))
                 ids = [encode(r.channel_type, r.id) for r in cursor.fetchmany(TRACE_LIMIT + 1)]
@@ -1912,7 +1922,9 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 ids = read_matches(db, messages, start, end, keyword)
                 total = len(ids)
 
-    compact = total > TRACE_LIMIT
+    if batch_report and total > REPORT_LIMIT:
+        raise InputLimit()
+    compact = total > TRACE_LIMIT and not batch_report
     projections = None
     paged = compact and any(needs_detail(node) for node in definition.nodes)
     if claim:
@@ -1955,6 +1967,12 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             progress(node, status, branches)
 
         trace = asyncio.run(execute_logic(logic_root, connections, rooms, excerpts, name, track, hits=hits, facts=facts, context_rows=context_rows))
+    if batch_report and total > TRACE_LIMIT:
+        # Keep complete input_ids on reports for every subsequent access check.
+        for item in trace:
+            for branch in item["branches"]:
+                branch["message_count"] = len(branch["message_ids"])
+                branch["message_ids"] = branch["message_ids"][:RESULT_LIMIT]
     if entry:
         trace.insert(0, entry)
     files = build_artifacts(trace, definition, name, now, progress)

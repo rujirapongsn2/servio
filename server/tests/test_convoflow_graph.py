@@ -238,3 +238,47 @@ def test_bounded_retry_and_stop(shop, monkeypatch):
     result = run(shop[0],body)
     assert result["logic"][0]["iterations"] == 1
     assert result["logic"][1]["branches"] == []
+
+
+def test_large_report_keeps_all_evidence_and_exports(shop, monkeypatch):
+    from sqlalchemy import text
+    from tests.test_convoflow_sources import reporting_flow
+
+    api, _, factory = shop
+    with factory() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            pytest.skip("PostgreSQL generate_series")
+        db.execute(text("""
+            INSERT INTO convohub_registry_line_messages (id, thread_id, role, status, at, text)
+            SELECT n+100, 11+n%2, 'user', 'received', :at, 'big-report'
+            FROM generate_series(1,12001) n
+        """), {"at": CLOCK - timedelta(minutes=1)})
+    body = reporting_flow(api, factory, {"kind":"workspace","membership":"include_new"})
+    nodes = body["definition"]["nodes"]
+    nodes[3].update(words=["big-report"])
+    nodes[4].update(kind="table", metric="count")
+    nodes.append({"id":"split","kind":"split","x":0,"y":0})
+    edges = body["definition"]["edges"]
+    link = next(edge for edge in edges if edge["target"] == "summary")
+    link["target"] = "split"
+    edges.append({"source":"split","target":"summary","branch":"customer"})
+    path = save(api, body)
+    result = api.post(path+"/runs", json={"revision":1}).json()
+    assert result["matched_count"] == 12001
+    branch = result["logic"][0]["branches"][0]
+    assert len(branch["message_ids"]) == 50 and branch["message_count"] == 12001
+    assert result["logic"][1]["summary"]["rows"] == [{"group":"line:1","value":12001}]
+    assert result["logic"][-1]["action"]["arguments"]["message_count"] == 12001
+    assert api.put(path+"/schedule",json={"enabled":True,"revision":1,"local_time":"19:01"}).status_code == 200
+    due = CLOCK + timedelta(minutes=1)
+    worker.enqueue_due(due)
+    worker.process(worker.claim(due))
+    with factory() as db:
+        job = db.scalar(select(Job))
+        assert job.status == "succeeded", job.failure_reason
+        assert len(db.get(cf.Run,job.run_id).logic[-1]["action"]["input_ids"]) == 12001
+        db.execute(text("DELETE FROM convohub_registry_line_messages WHERE id=101"))
+    redacted = api.get(path+"/runs/"+str(result["id"])).json()["logic"]
+    assert redacted[-1]["action"]["status"] == "source_unavailable"
+    monkeypatch.setattr(cf, "REPORT_LIMIT", 11000)
+    assert api.post(path+"/runs",json={"revision":1}).status_code == 413
