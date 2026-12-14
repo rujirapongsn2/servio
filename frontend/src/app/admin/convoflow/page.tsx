@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Undo2, Workflow as WorkflowIcon, X, LayoutGrid, MoreHorizontal } from "lucide-react";
+import { Merge, Repeat, Timer, CircleStop, Table2, ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Undo2, Workflow as WorkflowIcon, X, LayoutGrid, MoreHorizontal } from "lucide-react";
 import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, NodeToolbar, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, getRectOfNodes, getViewportForBounds, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
@@ -17,6 +17,7 @@ import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
+import { ProcessingSettings } from "./ProcessingSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
 import { channelTypeName, publishBlockerCopy, useSourcePreview, WorkspaceSourcePicker, type PreviewState } from "./SourcePicker";
@@ -76,6 +77,7 @@ function statusCopy(status: CanvasStatus, tr: Translate) {
 
 const stepIcons = {
   manual: Play, source: Inbox, window: CalendarDays, keyword: ListFilter, semantic: Sparkles,
+  split: Split, merge: Merge, loop: Repeat, wait: Timer, stop: CircleStop, table: Table2,
   choice: Split, condition: GitBranch, summary: FileOutput, action: Send, artifacts: Files,
 } satisfies Record<StepKind, typeof Play>;
 
@@ -129,6 +131,12 @@ function stepName(kind: StepKind, tr: Translate) {
     case "semantic": return tr("ถาม AI", "Ask AI");
     case "choice": return tr("ให้ AI จัดกลุ่ม", "Choice");
     case "condition": return "If/Else";
+    case "table": return tr("ตารางคำนวณ","Table");
+    case "split": return tr("แยกข้อมูล","Split");
+    case "merge": return tr("รวมกิ่ง","Merge");
+    case "loop": return tr("วนทีละชุด","Batch loop");
+    case "wait": return tr("หน่วงเวลา","Wait");
+    case "stop": return tr("จบกิ่ง","Stop");
     case "summary": return tr("สรุปด้วย AI", "LLM Summary");
     case "action": return tr("ส่งรายงาน", "Action");
     case "artifacts": return tr("บันทึกเป็นไฟล์", "Artifacts");
@@ -144,6 +152,12 @@ function stepPurpose(kind: StepKind, tr: Translate) {
     case "semantic": return tr("ให้ AI ตอบว่าบทสนทนาตรงเกณฑ์หรือไม่", "AI answers whether a conversation meets your criterion");
     case "choice": return tr("ให้ AI แยกบทสนทนาเป็นหลายกลุ่ม", "AI sorts conversations into groups");
     case "condition": return tr("แยกทางตามกฎ เช่น จำนวนข้อความหรือคำค้น", "Branches on rules like message count or keywords");
+    case "table": return tr("จัดกลุ่มและคำนวณ","Group and aggregate");
+    case "split": return tr("แยกตามผู้ส่งหรือทำสำเนา","Separate senders or copy");
+    case "merge": return tr("รวมข้อความไม่ซ้ำ","Union of inputs");
+    case "loop": return tr("หยุดตามคำค้นหรือเมื่อข้อมูลหมด","Stop at a keyword or end of input");
+    case "wait": return tr("พักก่อนทำขั้นต่อไป","Delay the next step");
+    case "stop": return tr("หยุดเฉพาะกิ่งนี้","End this path");
     case "summary": return tr("ให้ AI สรุปบทสนทนาเป็นรายงาน", "AI writes a report from the conversations");
     case "action": return tr("ส่งรายงานไปยังระบบปลายทาง", "Sends the report to a Custom API");
     case "artifacts": return tr("บันทึกรายงานเป็นไฟล์", "Saves the report as files");
@@ -309,6 +323,7 @@ function issueCopy(issue: ReturnType<typeof workflowIssues>[number], tr: Transla
     case "channel": return tr("เลือกช่องทาง", "Select a channel");
     case "selection": return tr("เลือกสิ่งที่ Source จะอ่านให้ครบ", "Finish choosing what the Source reads");
     case "rule": return tr("พิมพ์คำถามที่ให้ AI ตอบ", "Enter a semantic criterion");
+    case "merge_inputs": return tr("ต่ออย่างน้อยสองกิ่งเข้าจุดรวม", "Connect at least two inputs to Merge");
     case "integration": return tr("เลือกระบบปลายทาง", "Select a Custom API destination");
     case "formats": return tr("เลือกอย่างน้อยหนึ่งรูปแบบไฟล์", "Select at least one file format");
     case "keywords": return tr("ใช้ไม่เกิน 10 คำค้น คำละ 100 ตัวอักษร", "Use up to 10 keywords, 100 characters each");
@@ -336,9 +351,9 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
       const name = source && branch ? ` "${nodeBranchName(source, branch, tr)}"` : "";
       return tr(`ทางออก${name}ของ ${from} ต่อไปที่อื่นอยู่แล้ว ลบเส้นเดิมก่อน`, `The${name} output of ${from} is already connected. Remove that line first.`);
     }
-    case "action_input": return tr(`ขั้นตอน "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of LLM Summary.`);
-    case "artifacts_input": return tr(`ขั้นตอน "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of LLM Summary.`);
-    case "summary_output": return tr(`"สรุปด้วย AI" ส่งต่อได้เฉพาะ "ส่งรายงาน" และ "บันทึกเป็นไฟล์"`, "LLM Summary only connects to Action and Artifacts.");
+    case "action_input": return tr(`ขั้นตอน "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของตารางหรือสรุป AI เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of Table or LLM Summary.`);
+    case "artifacts_input": return tr(`ขั้นตอน "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของตารางหรือสรุป AI เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of Table or LLM Summary.`);
+    case "summary_output": return tr("ต่อรายงานเข้ากับปลายทางหรือไฟล์เท่านั้น", "Reports only connect to Action and Artifacts.");
     case "cycle": return tr("เส้นนี้จะทำให้ flow วนกลับมาที่เดิม", "This line would make the flow loop back on itself.");
     case "keyword_first": return tr("flow นี้มีคำค้นอยู่ ช่วงเวลาจึงต้องต่อกับคำค้นก่อน", "This flow has a Keyword node, so Time range must connect to it first.");
     case "order": return tr(`${from} ต่อได้เฉพาะ ${kindList(blocker.expected, tr)}`, `${from} can only connect to ${kindList(blocker.expected, tr)}.`);
@@ -346,12 +361,12 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
 }
 
 function acceptedOutputs(source: Step, branch: string | null): StepKind[] {
-  if (source.kind === "summary") return branch === "artifacts" ? ["artifacts"] : branch === "success" ? ["action"] : ["action", "artifacts"];
+  if (source.kind === "summary" || source.kind === "table") return branch === "artifacts" ? ["artifacts"] : branch === "success" ? ["action"] : ["action", "artifacts"];
   return (Object.keys(acceptedInputs) as StepKind[]).filter(kind => kind !== "action" && kind !== "artifacts" && acceptedInputs[kind].includes(source.kind));
 }
 
 const nodeGroups: StepKind[][] = [
-  ["manual", "source"], ["window", "keyword", "semantic", "choice", "condition"], ["summary", "action", "artifacts"],
+  ["manual", "source"], ["window", "keyword", "semantic", "choice", "condition", "split", "merge", "loop", "wait", "stop"], ["table", "summary", "action", "artifacts"],
 ];
 
 type RunOutput = ReturnType<typeof parseRun>;
@@ -393,6 +408,23 @@ function SummaryOutput({ result, messages, tr, hasCoverage }: {
     };
     return <p role="status" className="text-sm text-fg-2">{copy[result.status]}</p>;
   }
+  if (result.rows) return <div className="max-h-80 overflow-auto">
+    <table className="w-full text-start text-sm">
+      <thead className="sticky top-0 bg-surface"><tr>
+        <th className="text-start">{tr("กลุ่ม","Group")}</th>
+        <th className="text-end">{result.metric} ({result.field})</th>
+        <th className="text-end">{tr("หลักฐาน","Evidence")}</th>
+      </tr></thead>
+      <tbody>{result.rows.map((row,index) => <tr key={row.group} className="border-t border-border">
+        <td className="break-all py-2">{row.group}</td><td className="text-end tabular-nums">{row.value}</td>
+        <td className="text-end">{result.points[index]?.ids.map((key,i) => {
+          const message = messages.find(m => m.id === key);
+          return message && <Link className="px-1 text-brand underline" key={key} href={message.href}
+            aria-label={tr("เปิดข้อความ ","Open message ")+key}>{i+1}</Link>;
+        })}</td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
   return <>
     <ul className="grid gap-3">
       {result.points.map((point, index) => <li className="grid gap-1 text-sm" key={index}>
@@ -720,6 +752,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const [error, setError] = useState("");
   const step = definition.nodes.find(node => node.id === selected);
   const dirty = !saved || name !== saved.name || JSON.stringify(definition) !== JSON.stringify(saved.definition);
+  const changedDataset = saved?.definition.nodes.some(old =>
+    old.kind === "condition" && old.scope === "dataset" && definition.nodes.some(node =>
+      node.id === old.id && node.kind === "condition" && node.scope !== "dataset"));
   const visibleExecution = dirty && execution?.phase !== "running" ? null : execution;
   // Step results belong to one saved revision; saving an edit leaves them behind.
   const revisionKey = saved ? `${saved.id}:${saved.revision}` : "";
@@ -731,7 +766,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const checkingSources = dirty && sourcePreview?.status === "loading";
   const canRun = name.trim().length > 0 && issues.length === 0;
   const setupCount = issues.length + (name.trim() ? 0 : 1);
-  const needsSummary = canAddStep(definition.nodes, "summary") && !definition.nodes.some(node => node.kind === "summary");
+  const needsSummary = canAddStep(definition.nodes, "summary") && !definition.nodes.some(node => node.kind === "summary" || node.kind === "table");
   const [setupOpen, setSetupOpen] = useState(false);
   const [sheetTall, setSheetTall] = useState(false);
   const nameField = useRef<HTMLInputElement>(null);
@@ -825,7 +860,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         ...(downstream ? [{ ...downstream, source: node.id }] : [])];
     } else if (kind === "action" || kind === "artifacts") {
       const branch = kind === "action" ? "success" : "artifacts";
-      const summaries = graph.nodes.filter(item => item.kind === "summary"
+      const summaries = graph.nodes.filter(item => (item.kind === "summary" || item.kind === "table")
         && !edges.some(edge => edge.source === item.id && edge.branch === branch));
       const summary = summaries.find(item => item.id === selected) ?? (summaries.length === 1 ? summaries[0] : undefined);
       if (summary) edges = [...edges, { source: summary.id, target: node.id, branch }];
@@ -908,7 +943,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
     if (busy) return;
     setSelectedEdge(null);
     changeUndoably(ids.size === 1 ? tr("ลบเส้นแล้ว", "Line removed") : tr(`ลบ ${ids.size} เส้นแล้ว`, `${ids.size} lines removed`), graph => {
-      const edges = graph.edges.filter(edge => !ids.has(`${edge.source}:${edge.target}`));
+      const edges = graph.edges.filter(edge => !ids.has(`${edge.source}:${edge.branch ?? ""}:${edge.target}`));
       return edges.length === graph.edges.length ? graph : { ...graph, edges };
     });
   }
@@ -984,8 +1019,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy || !!duplicateBlocked}
           onClick={() => duplicateNode(item)} aria-label={tr("ทำสำเนา", "Duplicate")} title={tr("ทำสำเนา", "Duplicate")}><Copy aria-hidden /></Button>
       </span>
-      <span title={item.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
-        <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || item.kind === "artifacts"}
+      <span title={item.kind === "merge" ? tr("รันทั้งกราฟเพื่อรวมกิ่ง","Run the full graph to merge") : item.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
+        <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || item.kind === "artifacts" || item.kind === "merge"}
           onClick={() => requestStep(item.id)} aria-label={tr("รันขั้นนี้", "Run step")} title={tr("รันขั้นนี้", "Run step")}>
           {selectedStep?.phase === "running" ? <LoaderCircle className="motion-safe:animate-spin" aria-hidden /> : <Play aria-hidden />}
           {tr("รันขั้นนี้", "Run step")}
@@ -1103,17 +1138,21 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         detail: item.kind === "window" ? periodLabel(item, tr)
           : item.kind === "source" ? sourceDetail(item, channels, tr)
           : item.kind === "keyword" ? item.words.join(", ")
+          : item.kind === "table" ? `${item.metric}(${item.field}) · ${item.group_by}`
           : item.kind === "semantic" ? item.rule
           : minimum !== null ? tr(`อย่างน้อย ${minimum} ข้อความ`, `At least ${minimum} messages`)
-          : item.kind === "condition" && item.conditions ? `${item.conditions.rules.length} ${tr("เงื่อนไข", item.conditions.rules.length === 1 ? "condition" : "conditions")}${item.conditions.rules.length > 1 ? ` · ${item.conditions.operator === "all" ? "AND" : "OR"}` : ""}` : "",
+          : item.kind === "condition" && item.conditions ? `${item.conditions.rules.length} ${tr("เงื่อนไข", item.conditions.rules.length === 1 ? "condition" : "conditions")}${item.conditions.rules.length > 1 ? ` · ${item.conditions.operator === "all" ? "AND" : item.conditions.operator === "switch" ? "Switch" : "OR"}` : ""}` : "",
       },
     };
   });
   const actionStep = definition.nodes.find(node => node.kind === "action");
   const destination = integrations.find(item => item.id === actionStep?.integration_id && item.version === actionStep.integration_version);
   const incoming = step && definition.edges.find(edge => edge.target === step.id);
-  const previous = incoming && definition.nodes.find(node => node.id === incoming.source);
-  const suggestedFrom = step && !incoming ? definition.nodes.flatMap(node => {
+  const inputs = definition.edges.filter(edge => edge.target === step?.id).flatMap(edge => {
+    const node = definition.nodes.find(item => item.id === edge.source);
+    return node ? [{ node, branch: edge.branch }] : [];
+  });
+  const suggestedFrom = step && (!incoming || step.kind === "merge") ? definition.nodes.flatMap(node => {
     const branches = nodeOutputs(node);
     return (branches?.length ? branches : [null]).flatMap(handle =>
       canConnect({ source: node.id, target: step.id, sourceHandle: handle }) ? [{ node, handle }] : [],
@@ -1230,6 +1269,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
     </div>
     {message && <p role="status" className="px-3 py-1.5 text-sm text-fg-2 sm:px-4">{message}</p>}
     {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">{error}</p>}
+    {changedDataset && <p role="status" className="px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
+      {tr("เปลี่ยนจาก Dataset แล้ว ตรวจผลแยกกลุ่มก่อนบันทึกรุ่นใหม่", "Scope changed from Dataset. Review grouped results before saving a new revision.")}
+    </p>}
     {dirty && saved && (scheduleStatus === "active" || scheduleStatus === "unavailable" || scheduleStatus === "loading") &&
       <p role="status" className="px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
         {scheduleStatus === "active"
@@ -1308,7 +1350,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
               const traversed = source && target && target.status !== "skipped"
                 && (edge.branch === null || source.branches.includes(edge.branch));
               const color = traversed ? "var(--color-brand)" : "var(--text-secondary)";
-              const id = `${edge.source}:${edge.target}`;
+              const id = `${edge.source}:${edge.branch ?? ""}:${edge.target}`;
               return {
                 source: edge.source, target: edge.target, sourceHandle: edge.branch, id, type: "removable", selected: id === selectedEdge,
                 data: { label: tr("ลบเส้นนี้", "Remove this line"), disabled: busy, onRemove: () => removeEdge(id) },
@@ -1399,9 +1441,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         </div>
         <fieldset disabled={busy} aria-labelledby="convoflow-node-settings" className="grid min-h-0 min-w-0 content-start gap-3 overflow-y-auto overscroll-contain p-4 text-sm">
         {selectedIssue && <p className="text-xs text-amber-800 dark:text-amber-300">{issueCopy(selectedIssue, tr)}</p>}
-        {previous && <span className="rounded-md bg-muted px-2.5 py-2 text-xs text-fg-2">
-          {tr("รับจาก", "Input from")} <strong className="font-medium text-fg">{stepTitle(previous, tr)}</strong>{incoming?.branch ? ` · ${nodeBranchName(previous, incoming.branch, tr)}` : ""}
-        </span>}
+        {inputs.map(({ node, branch }) => <span key={`${node.id}:${branch}`} className="rounded-md bg-muted px-2.5 py-2 text-xs text-fg-2">
+          {tr("รับจาก", "Input from")} <strong className="font-medium text-fg">{stepTitle(node, tr)}</strong>{branch ? ` · ${nodeBranchName(node, branch, tr)}` : ""}
+        </span>)}
         {connectionGuide && <p className="text-xs text-fg-2">{connectionGuide}</p>}
         {suggestedFrom.slice(0, 4).map(({ node, handle }) => <Button key={`${node.id}:${handle}`} variant="outline" size="sm" className="h-auto min-h-7 whitespace-normal py-1" onClick={() => step && connect({
           source: node.id, target: step.id, sourceHandle: handle,
@@ -1433,10 +1475,11 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
               </option>)}
             </select>
           </label>
-          {step.scope === "dataset" && <p className="text-xs text-amber-700">{tr("รวมข้อความข้ามห้องและบัญชี", "Combines messages across rooms and accounts")}</p>}
+          {step.scope === "dataset" && <p className="text-xs text-amber-700">{tr("รวมข้ามห้องและบัญชี ตรวจผลก่อนเปลี่ยนหน่วย", "Combines rooms and accounts. Review before changing scope.")}</p>}
           <ConditionSettings linked={definition.edges.some(edge => edge.source === step.id)} key={step.id} minimum={step.minimum} conditions={step.conditions}
           upstream={upstreamBranchNodes(definition, step.id)} title={node => stepTitle(node, tr)}
           onChange={conditions => update({ ...step, conditions })} tr={tr} /></>}
+        {step && <ProcessingSettings step={step} update={update} tr={tr} linked={definition.edges.some(edge => edge.source === step.id)} />}
         {step?.kind === "summary" && <>
           <label className="grid gap-1">{tr("ภาษาของรายงาน", "Report language")}
             <select className={control} value={step.language} onChange={event => update({ ...step, language: event.target.value === "en" ? "en" : "th" })}>

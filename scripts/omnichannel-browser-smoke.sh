@@ -53,6 +53,15 @@ for width in (390,1366):
     body["name"]="Report "+str(width)
     saved=api.post(WORKFLOWS,json=body)
     assert saved.status_code==201,saved.text
+    report = flow({"kind":"workspace","membership":"include_new"}, words=[],
+                  extra=[{"kind":"split","id":"split"}, {"kind":"table","id":"table"}],
+                  edges=[{"source":"keyword","target":"split"},{"source":"split","target":"table","branch":"customer"}])
+    report["name"]="Counts "+str(width)
+    report["definition"]["nodes"][2]["period"]="yesterday"
+    for i,node in enumerate(report["definition"]["nodes"]):
+        node["x"]=210*i
+    response = api.post(WORKFLOWS,json=report)
+    assert response.status_code==201,response.text
 app = uvicorn.Server(uvicorn.Config(api.app,host="127.0.0.1", port=38126, log_level="warning"))
 thread=threading.Thread(target=app.run,daemon=True)
 thread.start()
@@ -135,6 +144,19 @@ try {
  assert.equal(saved.definition.nodes.find(n=>n.kind==="window").period,"yesterday");
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'scope, calendar, save');
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByText('Counts '+width,{exact:false}).first().click();
+ await page.locator('.react-flow__node[data-id="table"]').click();
+ assert.equal(await page.getByLabel('จัดกลุ่มตาม').inputValue(),'channel');
+ await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
+ await page.locator('.react-flow__node[data-id="table"] [data-run-status="succeeded"]').waitFor();
+ await page.getByRole('button',{name:'ผลรัน',exact:true}).click();
+ const counts=page.locator('table').filter({hasText:'distinct (conversation)'});
+ await counts.waitFor();
+ assert.deepEqual(await counts.locator('tbody tr td:first-child').allTextContents(),['line:1','whatsapp:5']);
+ assert.deepEqual(await counts.locator('tbody tr td:nth-child(2)').allTextContents(),['1','1']);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'yesterday table');
  }catch(e){console.log((await page.locator('body').innerText()).slice(0,640));throw e}
  await page.waitForLoadState('networkidle'); await page.unrouteAll({behavior:'wait'});await page.close()
  }

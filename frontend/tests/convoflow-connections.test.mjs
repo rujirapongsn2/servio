@@ -199,3 +199,17 @@ test("scope and calendar survive editing and legacy conditions remain dataset-wi
   definition.nodes[1].scope = "unknown";
   assert.throws(parse);
 });
+
+test("Merge accepts two paths and only reports feed destinations", () => {
+  const nodes = ["split","merge","loop","table","action","artifacts","stop"].map(kind => model.newStep(kind));
+  const flow = graph(nodes, [edge("split","merge","customer")]);
+  assert.equal(connectionBlocker(flow,"split","merge","reply"),null);
+  assert.equal(connectionBlocker(flow,"merge","table","done"),null);
+  assert.equal(connectionBlocker(flow,"table","action","success"),null);
+  assert.equal(connectionBlocker(flow,"table","artifacts","artifacts"),null);
+  assert.ok(connectionBlocker(flow,"table","loop","success"));
+  assert.ok(connectionBlocker(flow,"stop","merge",null));
+  assert.ok(connectionBlocker(flow,"merge","split","done"));
+  const saved = model.parseWorkflow({id:1,name:"Report",revision:1,definition:flow});
+  assert.deepEqual(saved.definition, flow);
+});
