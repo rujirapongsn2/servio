@@ -9,14 +9,14 @@ cd server
 export DATABASE_URL="postgresql://postgres:fixtureonly@127.0.0.1:$port/servio_test" DATABASE_AUTO_INIT=false OPENAI_API_KEY=fixture-only
 export CONVOHUB_TEST_DATABASE_URL="$DATABASE_URL"
 set -o pipefail
-ui=$(mktemp -d ${TMPDIR:-/tmp}/servio26-browser.XXXXXX)
+ui=$(mktemp -d "${TMPDIR:-/tmp}/servio26-browser.XXXXXX")
 echo "$ui"
 trap 'docker stop "$db" >/dev/null; python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$ui"' EXIT
 export UITMP="$ui"
 cat >"$ui/harness.py" <<'PY'
 import os, uvicorn, pytest, subprocess, threading, time
 from tests.test_convoflow import client
-from tests.test_convoflow_sources import shop, WorkspaceChannel
+from tests.test_convoflow_sources import shop
 from app import source_selection
 patch = pytest.MonkeyPatch()
 gen = client.__wrapped__(patch)
@@ -45,6 +45,14 @@ raw = json.dumps({"object":"whatsapp_business_account","entry":[{"id":"WABA_A","
 signature = "sha256=" + hmac.digest(b"fixture", raw, "sha256").hex()
 for key in ("messages","duplicate_messages"):
     assert wa.persist_webhook(1,raw,signature)[0][key] == 1
+from tests.test_convoflow_sources import flow, DATASET, WORKFLOWS
+for width in (390,1366):
+    body=flow({"kind":"accounts","channel_ids":[1,5]},extra=[{**DATASET,"scope":"conversation"}],edges=[{"source":"keyword","target":"both"}])
+    for i,n in enumerate(body["definition"]["nodes"]):
+        n["x"]=230*i
+    body["name"]="Report "+str(width)
+    saved=api.post(WORKFLOWS,json=body)
+    assert saved.status_code==201,saved.text
 app = uvicorn.Server(uvicorn.Config(api.app,host="127.0.0.1", port=38126, log_level="warning"))
 thread=threading.Thread(target=app.run,daemon=True)
 thread.start()
@@ -61,7 +69,15 @@ finally:
     patch.undo()
 PY
 (cd ../frontend && cp -R src public *.json *.mjs next.config.ts next-env.d.ts "$ui/" && ln -s "$PWD/node_modules" "$ui/node_modules")
-mkdir "$ui/src/app/sight"
+mkdir "$ui/src/app/sight" "$ui/src/app/flow"
+echo 'export {default} from "../admin/convoflow/page";' >"$ui/src/app/flow/page.tsx"
+python3 - "$ui/src/app/admin/convoflow/page.tsx" <<'PY'
+from pathlib import Path
+import sys
+page = Path(sys.argv[1])
+page.write_text(page.read_text().replace('import { useAdminLocale } from "@/lib/admin-locale";',
+                                         'const useAdminLocale = () => ({locale:"th"});'))
+PY
 echo 'export {default} from "../admin/analytics/page";' >"$ui/src/app/sight/page.tsx"
 echo '"use client"; import {UnifiedInbox} from "./admin/convohub/UnifiedInbox"; export default function Inbox(){return <UnifiedInbox thai locale="th" openAttachments={()=>{}} renderChat={room=><span>{room.key}</span>}/>;}' >"$ui/src/app/page.tsx"
 echo 'import {AdminLocaleProvider} from "@/lib/admin-locale"; export default function Layout({children}:{children:React.ReactNode}){return <AdminLocaleProvider>{children}</AdminLocaleProvider>}' >"$ui/src/app/sight/layout.tsx"
@@ -101,6 +117,24 @@ try {
  await page.getByText(/WA Sales/).last().waitFor();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'Analytics');
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByText('Report '+width,{exact:false}).first().click();
+ await page.locator('.react-flow__node[data-id="window"]').click();
+ const preview=page.waitForResponse(r=>r.url().includes('/windows/preview')&&r.request().postData().includes("yesterday"));
+ await page.getByLabel('ช่วงข้อมูล').selectOption('yesterday');
+ const bounds=await (await preview).json();assert.ok(bounds.end.startsWith('2026-11-25T17:00'));
+ await page.getByText(/ไม่รวมเวลาสิ้นสุด/).first().waitFor();
+ await page.locator('.react-flow__node[data-id="both"]').click();
+ const scope=page.getByLabel('ประเมินแยกตาม');
+ assert.equal(await scope.inputValue(),'conversation');
+ await scope.selectOption('dataset');
+ const result=page.waitForResponse(r=>r.url().includes('/workflows/')&&r.request().method()==='PUT');
+ await page.getByRole('button',{name:'บันทึกฉบับร่าง'}).click();
+ const saved=await (await result).json();
+ assert.equal(saved.definition.nodes.find(n=>n.kind==="condition").scope,"dataset");
+ assert.equal(saved.definition.nodes.find(n=>n.kind==="window").period,"yesterday");
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'scope, calendar, save');
  }catch(e){console.log((await page.locator('body').innerText()).slice(0,640));throw e}
  await page.waitForLoadState('networkidle'); await page.unrouteAll({behavior:'wait'});await page.close()
  }
