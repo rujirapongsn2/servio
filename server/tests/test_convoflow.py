@@ -33,6 +33,9 @@ def message(key, thread, at, body, status="received", role="user"):
 
 @pytest.fixture
 def client(monkeypatch):
+    # A full graph may reach a summary even when testing an unrelated step.
+    for key in ("OPENAI_API_KEY", "ENRICHMENT_API_KEY"):
+        monkeypatch.setenv(key, "")
     postgres = os.getenv("CONVOHUB_TEST_DATABASE_URL")
     base = create_engine(postgres) if postgres else None
     schema = "convoflow_test_" + uuid4().hex
@@ -43,7 +46,7 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (convoflow.business.BusinessVersion, convoflow.orders.Policy, convoflow.orders.Review, Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination, convoflow_action.WorkspaceReportGrant):
+        for model in (convoflow.business.BusinessVersion, convoflow.orders.Policy, convoflow.orders.Review, Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.orders.ReviewItem, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination, convoflow_action.WorkspaceReportGrant):
             model.__table__.create(engine)
         RegistryBase.metadata.create_all(engine)
 

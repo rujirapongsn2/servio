@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { workflowRequest } from "@/lib/team-workflow";
 import { branchName, extractionTasks, type Proposal, type Step } from "./model";
@@ -27,31 +27,64 @@ export function ExtractionSettings({step,update,tr}:{step:Extraction;update:(s:S
   </>;
 }
 
-type Review = {version:number;reviews:{revision:number;action:string;actor_id:number;at:string;reason:string}[]; messages:{id:string|number;text:string;cited:boolean}[];
+type Review = {proposal:Proposal;version:number;reviews:{revision:number;action:string;actor_id:number;at:string;reason:string}[]; messages:{id:string|number;text:string;cited:boolean}[];
   history:{version:number;status:string;reason:string;data:Record<string,unknown>}[]};
-export function ProposalReview({proposal,path,tr}:{proposal:Proposal;path:string|null;tr:Tr}) {
+type Decision = "approve"|"request_info"|"reject";
+export function RunProposals({items,path,tr}:{items:Proposal[];path:string|null;tr:Tr}) {
+  const [start,setStart] = useState(0);
+  const size = 20;
+  return <>
+    {items.length>size && <div className="flex flex-wrap items-center gap-2">
+      <Button variant="outline" size="sm" disabled={!start} onClick={()=>setStart(start-size)}>
+        {tr("ก่อนหน้า","Previous")}
+      </Button>
+      <span role="status">{start+1}–{Math.min(items.length,start+size)} / {items.length}</span>
+      <Button variant="outline" size="sm" disabled={start+size>=items.length} onClick={()=>setStart(start+size)}>
+        {tr("ถัดไป","Next")}
+      </Button>
+    </div>}
+    {items.slice(start,start+size).map((proposal,i)=><ProposalReview key={start+i}
+      proposal={proposal} tr={tr} path={path ? path+"/"+(start+i) : null}/>)}
+  </>;
+}
+
+function ProposalReview({proposal:initial,path,tr,onDecision,onProposal}:{
+  proposal:Proposal;path:string|null;tr:Tr;onDecision?:(action:Decision,message:string)=>void;
+  onProposal?:(proposal:Proposal)=>void;
+}) {
   const [review,setReview] = useState<Review>();
   const [reason,setReason] = useState("");
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   const [result,setResult] = useState("");
+  const proposal = review?.proposal ?? initial;
   const data = proposal.data;
   const task = extractionTasks.find(t=>t===proposal.task);
   const [edit,setEdit] = useState<Record<string,unknown>>();
   const closed = ["approve","reject"].includes(review?.reviews[0]?.action ?? "");
-  async function request(action?:"approve"|"request_info"|"reject") {
+  async function request(action?:Decision|"retry") {
     if (!path || busy) return;
     setBusy(true);
     setError("");
     try {
-      if (action && review) {
+      setResult("");
+      if (action==="retry") {
+        await workflowRequest(path+"/retry",{method:"POST"});
+        setReason("");
+      } else if (action && review) {
         const response = await workflowRequest(path,{method:"POST",body:JSON.stringify({version:review.version,reason,
           review_revision:review.reviews.length,action,correction:action==="approve"?edit:undefined})}) as {duplicate:boolean;status:string};
         setReason("");
         setEdit(undefined);
-        setResult((response.duplicate ? tr("เคยบันทึกแล้ว","Already recorded") : tr("บันทึกแล้ว","Recorded"))+" · "+response.status);
+        const message = (response.duplicate ? tr("เคยบันทึกแล้ว","Already recorded") : tr("บันทึกแล้ว","Recorded"))+" · "+response.status;
+        onDecision?.(action,message);
+        if (onDecision && action!=="request_info") return;
+        setResult(message);
       }
-      setReview(await workflowRequest(path) as Review);
+      const updated = await workflowRequest(path) as Review;
+      setReview(updated);
+      setEdit(undefined);
+      onProposal?.(updated.proposal);
     } catch (e) {
       setError(e instanceof Error ? e.message : tr("บันทึกไม่ได้","Request failed"));
     } finally {
@@ -61,7 +94,7 @@ export function ProposalReview({proposal,path,tr}:{proposal:Proposal;path:string
   if (!task) return <span>{tr("เข้าถึงต้นทางไม่ได้","Source unavailable")}</span>;
   const inquiry = task==="order" && ["inquiry","interest"].includes(String(data?.intent));
   return <section className="grid min-w-0 gap-2 rounded-md bg-muted p-2 text-sm [overflow-wrap:anywhere]">
-    <strong>{tr(labels[task],task)} · {branchName(proposal.status,tr)} {String(data?.reference ?? "")}</strong>
+    <strong>{tr(labels[task],task)} · {proposal.deferred ? tr("รอวิเคราะห์","Pending analysis") : branchName(proposal.status,tr)} {String(data?.reference ?? "")}</strong>
     {data && <dl>{Object.entries(data).map(([k,v])=>v!=null && <div key={k} className="flex flex-wrap gap-2">
       <dt className="text-fg-2">{k}</dt><dd>{Array.isArray(v) ? v.map(i=><div key={i.sku}>{i.sku} · {i.quantity} × {i.unit_price}</div>) : String(v)}</dd>
     </div>)}</dl>}
@@ -74,6 +107,10 @@ export function ProposalReview({proposal,path,tr}:{proposal:Proposal;path:string
       {review.history.map(v=><details key={v.version}><summary>v{v.version} · {v.status} {String(v.data.confirmed_total ?? "")} {String(v.data.currency ?? "")}</summary>{v.reason}</details>)}
       {review.reviews.map(r=><details key={r.revision}><summary>{r.action} · #{r.actor_id} · {new Date(r.at).toLocaleString()}</summary>{r.reason}</details>)}
       {!closed && !busy && <>
+        {proposal.deferred && <Button size="sm" onClick={()=>request("retry")}>
+          {tr("ให้ AI วิเคราะห์กลุ่มนี้","Analyze this group with AI")}
+        </Button>}
+        {proposal.retrying && <span role="status">{tr("เริ่มวิเคราะห์แล้ว · โหลดหลักฐานอีกครั้ง","Analysis started · Reload evidence")}</span>}
         {data && !inquiry && !["complete","cancel"].includes(String(data.intent)) && <Button size="sm" variant="outline" onClick={()=>setEdit(edit?undefined:data)}>
           {edit ? tr("ยกเลิกการแก้ไข","Discard changes") : tr("แก้ไขก่อนยืนยัน","Edit before approval")}
         </Button>}
@@ -112,12 +149,30 @@ type Rules = {skus:string[];max_quantity:number;currencies:string[];closed_until
 
 export function BusinessQueue({workspace,tr}:{workspace:number;tr:Tr}) {
   const base = "/convoflow/workspaces/"+workspace;
+  const queue = useRef<HTMLDivElement>(null);
   const [page,setPage] = useState<Page>();
   const [policy,setPolicy] = useState<Rules>();
   const [busy,setBusy] = useState(false);
   const [status,setStatus] = useState("");
   const [close,setClose] = useState("");
   const [skus,setSkus] = useState("");
+  function decide(row:Page["items"][number],action:Decision,message:string) {
+    const waiting = action==="request_info";
+    const matches = (item:typeof row)=>item.run_id===row.run_id && item.node_id===row.node_id && item.position===row.position;
+    const index = page?.items.findIndex(matches) ?? -1;
+    const moveFocus = queue.current?.querySelectorAll("details[data-review]")[index]?.contains(document.activeElement)
+      || document.activeElement===document.body;
+    setPage(current=>current && {...current,items:waiting
+      ? current.items.map(item=>matches(item)?{...item,waiting:true}:item)
+      : current.items.filter(item=>!matches(item))});
+    if (waiting) return;
+    setStatus(message);
+    if (!moveFocus) return;
+    requestAnimationFrame(()=>{
+      const list = queue.current?.querySelectorAll<HTMLElement>("details[data-review] > summary");
+      (list?.[index] ?? list?.[index-1] ?? queue.current?.querySelector<HTMLButtonElement>("[data-navigation] button"))?.focus();
+    });
+  }
   async function load(before?:number) {
     setBusy(true);
     setStatus("");
@@ -148,7 +203,7 @@ export function BusinessQueue({workspace,tr}:{workspace:number;tr:Tr}) {
   return <details className="rounded-xl border border-border bg-surface p-3 text-sm"
     onToggle={e=>{if(e.currentTarget.open && !page && !busy) void load();}}>
     <summary className="cursor-pointer font-semibold">{tr("คิวตรวจข้อมูลธุรกิจ","Business review queue")}</summary>
-    <div className="mt-3 grid min-w-0 gap-3">
+    <div ref={queue} className="mt-3 grid min-w-0 gap-3">
       {policy && <details><summary className="cursor-pointer">{tr("กฎคำสั่งซื้อและปิดรอบ","Order policy and period close")}</summary>
         <fieldset disabled={busy} className="mt-2 grid gap-2 sm:grid-cols-2">
           <label>{tr("SKU ที่อนุญาต (คั่นด้วยจุลภาค ว่าง = ทุก SKU)","Allowed SKUs (comma-separated, blank for all)")}
@@ -168,16 +223,22 @@ export function BusinessQueue({workspace,tr}:{workspace:number;tr:Tr}) {
         </fieldset>
       </details>}
       {status && <p role="status">{status}</p>}
-      <div className="flex flex-wrap items-center gap-2">
+      <div data-navigation className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" disabled={busy} onClick={()=>load()}>{tr("โหลดล่าสุด","Refresh")}</Button>
-        {page?.before && <Button size="sm" variant="outline" disabled={busy} onClick={()=>load(page.before!)}>{tr("รอบก่อนหน้า","Older runs")}</Button>}
+        {page?.before && <Button size="sm" variant="outline" disabled={busy} onClick={()=>load(page.before!)}>{tr("หน้าถัดไป","Next page")}</Button>}
         {!busy && page && !page.items.length && <span>{tr("ไม่มีรายการค้างในหน้านี้","No open items on this page")}</span>}
       </div>
       {page?.items.map(row=>{
         const path = "/convoflow/workflows/"+row.workflow_id+"/runs/"+row.run_id+"/proposals/"+row.node_id+"/"+row.position;
-        return <details key={path}><summary className="cursor-pointer break-all">{row.name} · #{row.run_id} · {row.proposal.task}
+        return <details data-review key={path}><summary className="cursor-pointer break-words">{row.name} · #{row.run_id} · {row.proposal.task} · {row.node_id}/{row.position+1}
+          {row.proposal.deferred && tr(" · รอวิเคราะห์"," · Pending analysis")}
+          {row.proposal.retrying && tr(" · เริ่มวิเคราะห์แล้ว"," · Analysis started")}
           {row.waiting && tr(" · รอข้อมูลเพิ่ม"," · Waiting for info")}</summary>
-          <ProposalReview path={path} proposal={row.proposal} tr={tr}/>
+          <ProposalReview path={path} proposal={row.proposal} tr={tr}
+            onDecision={(action,message)=>decide(row,action,message)}
+            onProposal={proposal=>setPage(current=>current && {...current,items:current.items.map(item=>
+              item.run_id===row.run_id && item.node_id===row.node_id && item.position===row.position
+                ? {...item,proposal} : item)})}/>
         </details>;
       })}
     </div>

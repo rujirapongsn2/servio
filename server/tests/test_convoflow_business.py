@@ -417,3 +417,261 @@ def test_stored_unsafe_order_cannot_be_approved(orders, monkeypatch):
     assert api.post(url+"/proposals/ex/0",json={"version":0,"reason":"old model"}).status_code == 422
     with factory() as db:
         assert db.scalar(select(biz.BusinessVersion)) is None
+
+
+def grouped_run(shop, monkeypatch, count):
+    api, _, factory = shop
+    calls = []
+
+    async def fake(task, instruction, texts, model):
+        calls.append(texts)
+        return json.dumps({"status":"uncertain","evidence":[1]})
+
+    monkeypatch.setattr(biz, "propose", fake)
+    with factory() as db:
+        for i in range(count):
+            row = message(100+i, 11, CLOCK-timedelta(seconds=1+i), f"confirm REF42 A 8 x 1000 THB user{i}")
+            row.sender_provider_id = "U"+str(i).zfill(32)
+            db.add(row)
+    path = save(api, flow({"kind":"accounts","channel_ids":[1]}, words=["REF42"],
+                          extra=[{"kind":"extract","task":"order","id":"ex"}],
+                          edges=[{"source":"keyword","target":"ex"}]))
+    result = api.post(path+"/runs", json={"revision":1}).json()
+    assert result["status"] == "partial" and len(calls) == 12
+    assert result["logic"][0]["coverage"]["reasons"] == {"context":12,"budget":count-12}
+    return path+"/runs/"+str(result["id"]), calls
+
+
+def test_overflow_concurrent_retry_and_approval(shop, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    api, actor, factory = shop
+    url, calls = grouped_run(shop, monkeypatch, 13)
+    items = api.get(QUEUE).json()["items"]
+    assert len(items) == 13 and [i["position"] for i in items if i["proposal"].get("deferred")] == [12]
+    assert api.post(url+"/proposals/ex/0/retry").status_code == 409
+    endpoint = url+"/proposals/ex/12"
+    actor[0] = "manager"
+    assert api.post(endpoint+"/retry").status_code in (403,404)
+    actor[0] = "owner"
+    started, release = Event(), Event()
+
+    async def fake(task, instruction, texts, model):
+        assert len(texts) == 1 and texts not in calls
+        calls.append(texts)
+        started.set()
+        assert release.wait(8)
+        return json.dumps({"status":"valid","evidence":[1],"data":{"intent":"confirm","reference":"REF42",
+                           "currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000.00"}]}})
+
+    monkeypatch.setattr(biz, "propose", fake)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(api.post, endpoint+"/retry")
+        try:
+            assert started.wait(5)
+            assert api.post(endpoint+"/retry").status_code == 409
+            assert api.post(endpoint, json={"action":"reject","version":0,"reason":"busy"}).status_code == 409
+        finally:
+            release.set()
+        result = future.result().json()
+    assert result["status"] == "valid"
+    assert api.post(endpoint+"/retry").json() == result and len(calls) == 13
+    assert api.get(endpoint).json()["proposal"] == result
+    assert api.get(url).json()["logic"][0]["proposals"][12]["deferred"]
+    with factory() as db:
+        assert db.scalar(select(biz.BusinessVersion)) is None
+    body = {"reason":"reviewed", "version":0}
+    assert api.post(endpoint, json=body).json()["status"] == "confirmed"
+    assert api.post(endpoint, json=body).json()["duplicate"]
+    assert len(api.get(QUEUE).json()["items"]) == 12
+
+
+def test_item_pages_source_change_and_provider_failure(shop, monkeypatch):
+    from app.convohub_registry_line import HubLineMessage
+    from sqlalchemy import event
+
+    api, _, factory = shop
+    url, calls = grouped_run(shop, monkeypatch, 24)
+    statements = []
+    with factory() as db:
+        engine = db.get_bind()
+
+    def count(*args):
+        statements.append(args[2])
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        first = api.get(QUEUE).json()
+        queries = len(statements)
+        statements.clear()
+        last = api.get(QUEUE, params={"before":first["before"]}).json()
+        assert queries == len(statements) < 30
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert len(first["items"]) == 20 and last["before"] is None
+    assert {i["position"] for i in first["items"]+last["items"]} == set(range(24))
+    endpoint = url+"/proposals/ex/"
+    key = api.get(endpoint+"23").json()["messages"][0]["id"]
+    with factory() as db:
+        db.get(HubLineMessage,key).text = "changed"
+    assert api.post(endpoint+"23/retry").status_code == 409
+    assert len(api.get(QUEUE).json()["items"]) == 19
+    assert api.post(endpoint+"22",json={"action":"reject","reason":"closed","version":0}).status_code == 200
+    assert api.post(endpoint+"22/retry").status_code == 409
+
+    async def unavailable(*args):
+        calls.append(args)
+        raise TimeoutError
+
+    monkeypatch.setattr(biz, "propose", unavailable)
+    for _ in range(2):
+        result = api.post(endpoint+"21/retry").json()
+        assert result["status"] == "unavailable" and not result.get("deferred")
+    assert len(calls) == 13
+
+
+def test_attach_scoped_numeric_and_prefixed_keys(orders):
+    from app.convoflow_orders import attach
+    api, _, factory, _, path = orders
+    url, _ = run(api, path)
+    assert api.post(url+"/proposals/ex/0",json={"reason":"reviewed","version":0}).status_code == 200
+    with factory() as db:
+        version = db.scalar(select(biz.BusinessVersion))
+        version.evidence = {**version.evidence, "evidence":[50,"web:50"]}
+        facts = {50:{}, "web:50":{}, "whatsapp:50":{}}
+        attach(db, 12, facts, CLOCK+timedelta(hours=1))
+        assert not any(facts.values())
+        attach(db, 11, facts, CLOCK+timedelta(hours=1))
+        assert facts[50]["order_quantity"] == 8 and facts["web:50"] == facts[50]
+        assert not facts["whatsapp:50"]
+        numeric = {50:{}}
+        attach(db, 11, numeric, CLOCK+timedelta(hours=1))
+        assert numeric[50] == facts[50]
+
+
+def test_review_projection_upgrade_is_repeatable(shop, monkeypatch):
+    from sqlalchemy import delete, text
+    from app.convoflow_orders import ReviewItem
+    from scripts.install_convoflow_schema import QUEUE_UPGRADES
+    api, _, factory = shop
+    with factory() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            pytest.skip("PostgreSQL upgrade")
+    url, calls = grouped_run(shop, monkeypatch, 13)
+    with factory() as db:
+        db.execute(delete(ReviewItem))
+        upgrade = next(stmt for stmt in QUEUE_UPGRADES if "INSERT INTO convoflow_review_items" in stmt)
+        db.execute(text(upgrade))
+    assert len(api.get(QUEUE).json()["items"]) == 13
+    assert api.post(url+"/proposals/ex/12/retry").json()["status"] == "uncertain"
+    with factory() as db:
+        db.execute(text(upgrade))
+    assert api.post(url+"/proposals/ex/12/retry").json()["status"] == "uncertain"
+    assert len(calls) == 13
+
+
+def test_business_history_load(shop, monkeypatch):
+    import os
+    import tracemalloc
+    from time import perf_counter
+    from sqlalchemy import event, text
+    from app.convoflow_orders import ledger, attach
+    from app.convoflow_sources import Part
+    from scripts.install_convoflow_schema import QUEUE_UPGRADES
+
+    if not os.getenv("CONVOFLOW_LOAD_TEST"):
+        pytest.skip("opt-in business history load")
+    api, _, factory = shop
+    with factory() as db:
+        engine = db.get_bind()
+        if engine.dialect.name != "postgresql":
+            pytest.skip("PostgreSQL load")
+        db.execute(text(next(q for q in QUEUE_UPGRADES if "ix_business_evidence" in q)))
+        db.execute(text("""
+            INSERT INTO convoflow_business_versions
+            (record_id,version,workspace_id,workflow_id,run_id,actor_id,at,task,status,source_at,event_key,
+             evidence,data,reason)
+            SELECT 'order-' || i,1,11+i%4,1,1,1,:at,'order','confirmed',:at,'old',
+                json_build_object('account',json_build_array('line',1),'evidence',json_build_array(i)),
+                json_build_object('currency','THB','intent','confirm','confirmed_total','10.00',
+                    'items',json_build_array(json_build_object('sku','A','quantity',1,'unit_price','10'))),'fixture'
+            FROM generate_series(1,100000) i
+        """), {"at":CLOCK-timedelta(days=30)})
+        db.execute(text("UPDATE convoflow_business_versions SET at=:at WHERE record_id IN ('order-4','order-5')"),
+                   {"at":CLOCK})
+        db.execute(text("ANALYZE convoflow_business_versions"))
+    grouped_run(shop, monkeypatch, 500)
+    end = CLOCK+timedelta(hours=1)
+
+    def report():
+        with factory() as db:
+            entries = ledger(db, 11, [Part("line",1,None)], [(CLOCK,end)])
+            assert set(entries) == {4} and entries[4]["order_amount"] == 10
+            facts = {4:{}, 5:{}, 8:{}}
+            attach(db, 11, facts, end)
+            assert facts[4]["order"] == "order-4" and facts[8]["order"] == "order-8" and not facts[5]
+
+    def queue():
+        response = api.get(QUEUE).json()
+        assert len(response["items"]) == 20 and response["before"]
+
+    for operation in (report, queue):
+        statements = []
+
+        def count(*args):
+            statements.append(args[2])
+
+        operation()
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            times = []
+            for _ in range(20):
+                statements.clear()
+                start = perf_counter()
+                operation()
+                times.append((perf_counter()-start)*1000)
+            statements.clear()
+            tracemalloc.start()
+            operation()
+            peak = tracemalloc.get_traced_memory()[1]
+            print(f"{operation.__name__} queries={len(statements)} p95_ms={sorted(times)[18]:.1f} peak_bytes={peak}")
+            assert len(statements) <= (3 if operation == report else 30)
+        finally:
+            tracemalloc.stop()
+            event.remove(engine, "before_cursor_execute", count)
+
+
+def test_retry_rechecks_revision_after_model(shop, monkeypatch):
+    from app.convoflow import Workflow
+    from app.convoflow_orders import ReviewItem
+
+    api, _, factory = shop
+    url, calls = grouped_run(shop, monkeypatch, 13)
+
+    async def change_workflow(*args):
+        calls.append(args)
+        with factory() as db:
+            db.scalar(select(Workflow)).revision += 1
+        return json.dumps({"status":"uncertain","evidence":[1]})
+
+    monkeypatch.setattr(biz, "propose", change_workflow)
+    for _ in range(2):
+        assert api.post(url+"/proposals/ex/12/retry").status_code == 409
+    assert len(calls) == 13 and api.get(QUEUE).json()["items"] == []
+    with factory() as db:
+        claimed = db.scalar(select(ReviewItem).where(ReviewItem.position == 12))
+        assert claimed.started_at and not claimed.finished_at and claimed.proposal["deferred"]
+        assert db.scalar(select(biz.BusinessVersion)) is None
+
+
+def test_legacy_ledger_uses_original_account(orders):
+    api, _, factory, _, path = orders
+    url, _ = run(api, path)
+    assert api.post(url+"/proposals/ex/0", json={"version":0,"reason":"reviewed"}).status_code == 200
+    with factory() as db:
+        row = db.scalar(select(biz.BusinessVersion))
+        row.evidence = {k:v for k,v in row.evidence.items() if k != "account"}
+        row.data = {k:v for k,v in row.data.items() if k != "adjustment"}
+    _, report = sales_flow(api, CLOCK-timedelta(hours=1), CLOCK+timedelta(hours=1))
+    assert report["logic"][0]["summary"]["rows"] == [{"group":"line:1 · A · THB","value":"8000.00"}]

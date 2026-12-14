@@ -39,7 +39,7 @@ export const salesFields = ["order_amount","order_quantity","order_count"] as co
 export const fields = [...dimensions.filter(d=>d!=="sku"), "customer", "conversation", "characters", ...salesFields] as const;
 export const metrics = ["count", "distinct", "sum", "average", "min", "max"] as const;
 export const extractionTasks = ["order","customer","product","lead","complaint","intent","sentiment","feedback","service_request","follow_up","entity","summary","quality","custom"] as const;
-export type Proposal = {status:string; task?:string; model?:string; data?:Record<string,unknown> | null; evidence?:MessageKey[]};
+export type Proposal = {status:string; deferred?:boolean; retrying?:boolean; task?:string; model?:string; data?:Record<string,unknown> | null; evidence?:MessageKey[]};
 export type Step = StepBase & (
   | { kind: "manual" }
   | { kind: "source"; channel_id: number | null; thread_id: number | null; selection: SourceSelection | null }

@@ -7,7 +7,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.convoflow import Run, StepRun, Workflow, WorkspaceWorkflow
-from app.convoflow_orders import Policy, Review
+from app.convoflow_orders import Policy, Review, ReviewItem
 from app.convoflow_business import BusinessVersion
 from app.convoflow_action import WorkspaceDestination, WorkspaceReportGrant
 from app.convoflow_artifacts import ArtifactFile
@@ -15,13 +15,23 @@ from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Sch
 
 TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, StepRun.__table__, Schedule.__table__, Job.__table__,
           JobPage.__table__, Delivery.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__, WorkspaceReportGrant.__table__,
-          AuditEvent.__table__, WorkerPulse.__table__, BusinessVersion.__table__, Policy.__table__, Review.__table__]
+          AuditEvent.__table__, WorkerPulse.__table__, BusinessVersion.__table__, Policy.__table__, Review.__table__, ReviewItem.__table__]
 SCHEDULE_ACTOR_UPGRADE = (
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS run_as_id INTEGER REFERENCES admins(id) ON DELETE SET NULL"
 )
 
 
 QUEUE_UPGRADES = [
+    """CREATE INDEX IF NOT EXISTS ix_business_evidence ON convoflow_business_versions
+       USING gin ((CAST(evidence->'evidence' AS jsonb)))""",
+    """INSERT INTO convoflow_review_items (workspace_id, run_id, node_id, position, proposal)
+       SELECT w.workspace_id, r.id, n.node->>'node_id', p.ord - 1, p.item
+       FROM convoflow_runs r JOIN convoflow_workspace_workflows w ON w.workflow_id = r.workflow_id
+       CROSS JOIN LATERAL json_array_elements(r.logic) n(node)
+       CROSS JOIN LATERAL json_array_elements(n.node->'proposals') WITH ORDINALITY p(item, ord)
+       WHERE NOT EXISTS (SELECT 1 FROM convoflow_review_items i WHERE i.run_id = r.id)
+       ORDER BY r.id, p.ord
+       ON CONFLICT (run_id, node_id, position) DO NOTHING""",
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS interval_minutes INTEGER NOT NULL DEFAULT 60",
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS cron VARCHAR(100) NOT NULL DEFAULT '0 9 * * *'",
     "ALTER TABLE convoflow_workspace_workflows ALTER COLUMN channel_id DROP NOT NULL",

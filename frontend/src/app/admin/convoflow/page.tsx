@@ -17,7 +17,7 @@ import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
-import { BusinessQueue, ProposalReview, ExtractionSettings } from "./BusinessReview";
+import { BusinessQueue, RunProposals, ExtractionSettings } from "./BusinessReview";
 import { ProcessingSettings } from "./ProcessingSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
@@ -1585,8 +1585,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           {!!node.artifacts?.failed.length && <p role="status" className="text-sm text-red-600">
             {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.map(format => format.toUpperCase()).join(", ")}
           </p>}
-          {node.proposals.map((proposal,i) => <ProposalReview key={`${lastRun.id}-${i}`} proposal={proposal} tr={tr}
-            path={scope && saved && !oldRun ? `${base}/workflows/${saved.id}/runs/${lastRun.id}/proposals/${node.id}/${i}` : null} />)}
+          {!!node.proposals.length && <RunProposals key={`${lastRun.id}-${node.id}`} items={node.proposals} tr={tr}
+            path={scope && saved && !oldRun ? `${base}/workflows/${saved.id}/runs/${lastRun.id}/proposals/${node.id}` : null} />}
           {node.summary && <SummaryOutput hasCoverage={!!node.coverage} result={node.summary} messages={lastRun.messages} tr={tr} />}
           {node.scope && <span className="text-xs text-fg-2">{tr("หน่วย", "Scope")} · {node.scope}</span>}
           {!node.skipped && node.branches.length > 0 && <div className="flex flex-wrap gap-2">

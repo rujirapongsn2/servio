@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_serializer, model_validator
-from sqlalchemy import ForeignKey, Index, Integer, JSON, true, String, and_, delete, func, not_, or_, select, text
+from sqlalchemy import insert, ForeignKey, Index, Integer, JSON, true, String, and_, delete, func, not_, or_, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth import get_current_user
@@ -1518,16 +1518,17 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                             elif not fact.get("sender"):
                                 incomplete["missing_identity_or_field"] += 1
                     for members in groups.values():
-                        if decisions >= DECISION_CALL_LIMIT:
-                            routed["unavailable"].update(members)
-                            incomplete["budget"] += len(members)
-                            continue
-                        decisions += 1
-                        proposal = await business.extract(node, members, facts, context_rows, model_deadline - clock())
+                        remaining = 0 if decisions >= DECISION_CALL_LIMIT else model_deadline - clock()
+                        proposal = await business.extract(node, members, facts, context_rows, remaining)
                         proposals.append(proposal)
                         status = proposal["status"]
-                        if status != "valid":
-                            incomplete["model_error" if status != "uncertain" else "context"] += len(members)
+                        if proposal.get("deferred"):
+                            incomplete["budget"] += len(members)
+                        else:
+                            if not proposal.pop("skipped_input", False):
+                                decisions += 1
+                            if status != "valid":
+                                incomplete["model_error" if status != "uncertain" else "context"] += len(members)
                         routed[status].update(members)
                 elif isinstance(node, Condition):
                     routed, missing = partition(node, selected_rooms, hits, facts, outcomes)
@@ -2097,6 +2098,14 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                   matched_count=total, message_ids=ids, logic=trace)
         db.add(row)
         db.flush()
+        if scope:
+            pending = [
+                dict(workspace_id=scope.workspace_id, run_id=row.id, node_id=node["node_id"],
+                     position=position, proposal=item)
+                for node in trace for position, item in enumerate(node.get("proposals", []))
+            ]
+            if pending:
+                db.execute(insert(orders.ReviewItem), pending)
         if claim:
             job = claim.lock(db, workflow_id)
             if job.actor_id is not None and job.actor_id != authorized_id:
@@ -2690,26 +2699,8 @@ def download_artifact(workflow_id: int, run_id: int, fmt: ArtifactFormat, user: 
 BUSINESS_PATH = "/workflows/{workflow_id}/runs/{run_id}/proposals/{node_id}/{position}"
 
 
-def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=False):
-    workflow = owned(db, user, workflow_id, write=True, lock=lock)
-    scope = db.get(WorkspaceWorkflow, workflow.id)
-    actor = principal(db, user)
-    if not scope or not db.scalar(select(Workspace.id).where(
-            Workspace.id == scope.workspace_id, Workspace.owner_id == actor.id)):
-        raise HTTPException(403, "Workspace owner required.")
-    run = db.get(Run, run_id)
-    if not run or run.workflow_id != workflow.id:
-        raise HTTPException(404, "Run not found.")
-    if lock and run.revision != workflow.revision:
-        raise HTTPException(409, "Workflow changed. Run the latest revision.")
-    items = next((n["proposals"] for n in run.logic if n["node_id"] == node_id and "proposals" in n), [])
-    if not 0 <= position < len(items):
-        raise HTTPException(404, "Proposal not found.")
-    item = items[position]
-    source = Messages(db, recorded_parts(db, user, scope, run_record(run), lock=lock))
+def verified_proposal(item, rows, facts):
     keys = item["input_ids"]
-    rows = source.rows(db, keys, ("text", "at", "room"))
-    facts = dict(event_facts(db, source, keys))
     customers = {fact["customer"] for fact in facts.values() if fact["sender"] == "customer"}
     if (len(rows) != len(keys) or len(facts) != len(keys) or len(customers) != 1
             or any(f["sender"] != "customer" for f in facts.values())
@@ -2718,22 +2709,56 @@ def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=F
     customer = customers.pop()
     if (not customer and item["status"] == "valid") or business.digest(customer) != item["subject"]:
         raise HTTPException(409, "Customer changed.")
-    item = {**item, "account":list(facts[keys[0]]["channel"])}
+    return customer, {**item, "account":list(facts[keys[0]]["channel"])}
+
+
+def review_summary(item, queued):
+    result = {k:item[k] for k in ("task", "status", "data", "evidence", "model")}
+    if item.get("deferred"):
+        result["deferred"] = queued.started_at is None
+        result["retrying"] = queued.started_at is not None
+    return result
+
+
+def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=False):
+    workflow = owned(db, user, workflow_id, write=True, lock=lock)
+    scope = db.get(WorkspaceWorkflow, workflow.id)
+    actor = principal(db, user)
+    if not scope or not db.scalar(select(Workspace.id).where(
+            Workspace.id == scope.workspace_id, Workspace.owner_id == actor.id)):
+        raise HTTPException(403, "Workspace owner required.")
+    run = db.execute(select(Run.revision, Run.sources, Run.channel_id, Run.thread_id)
+                     .where(Run.id == run_id, Run.workflow_id == workflow.id)).first()
+    if not run:
+        raise HTTPException(404, "Run not found.")
+    if lock and run.revision != workflow.revision:
+        raise HTTPException(409, "Workflow changed. Run the latest revision.")
+    index = orders.ReviewItem
+    queued = db.scalar(select(index).where(index.run_id == run_id, index.node_id == node_id,
+                                           index.position == position, index.workspace_id == scope.workspace_id))
+    if not queued:
+        raise HTTPException(404, "Proposal not found.")
+    item = queued.proposal
+    source = Messages(db, recorded_parts(db, user, scope, run_record(run), lock=lock))
+    keys = item["input_ids"]
+    rows = source.rows(db, keys, ("text", "at", "room"))
+    facts = dict(event_facts(db, source, keys))
+    customer, item = verified_proposal(item, rows, facts)
     reference = (item["data"] or {}).get("reference") or (
         "customer" if item["task"] == "customer" else business.digest(sorted(item["evidence"], key=order)))
     record_id = business.digest([scope.workspace_id, customer, item["task"], reference])
     versions = list(db.scalars(select(business.BusinessVersion).where(
         business.BusinessVersion.record_id == record_id).order_by(business.BusinessVersion.version.desc())))
-    return actor.id, scope.workspace_id, record_id, item, versions, rows
+    return actor.id, scope.workspace_id, record_id, item, versions, rows, facts, queued
 
 
 @router.get(BUSINESS_PATH)
 def review_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int,
                     user: str = Depends(require_editor)):
     with get_db() as db:
-        _, _, record_id, item, versions, rows = proposal_context(db, user, workflow_id, run_id, node_id, position)
+        _, _, record_id, item, versions, rows, _, queued = proposal_context(db, user, workflow_id, run_id, node_id, position)
         decisions = orders.reviews(db, run_id, node_id, position)
-        return {"record_id":record_id, "version":len(versions),
+        return {"record_id":record_id, "version":len(versions), "proposal":review_summary(item, queued),
                 "reviews":[{"revision":d.revision, "action":d.action, "at":d.at, "reason":d.reason,
                             "actor_id":d.actor_id, "correction":d.correction} for d in decisions],
                 "messages":[{"id":k, "text":rows[k].text, "cited":k in item["evidence"]} for k in item["input_ids"]],
@@ -2741,13 +2766,43 @@ def review_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: in
                             "run_id":v.run_id, "data":v.data, "reason":v.reason} for v in versions]}
 
 
+@router.post(BUSINESS_PATH + "/retry")
+def retry_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int,
+                   user: str = Depends(require_editor)):
+    """Claim once before I/O. Never replay the graph or retry an ambiguous provider call."""
+    args = user, workflow_id, run_id, node_id, position
+    with get_db() as db:
+        actor, _, _, item, _, rows, facts, queued = proposal_context(db, *args, lock=True)
+        if queued.finished_at:
+            return review_summary(item, queued)
+        decisions = orders.reviews(db, run_id, node_id, position)
+        if (not item.get("deferred") or queued.started_at
+                or (decisions and decisions[0].action in ("approve", "reject"))):
+            raise HTTPException(409, "No unprocessed group.")
+        definition = db.scalar(select(Run.definition).where(Run.id == run_id))
+        node = Extract.model_validate(next(n for n in definition["nodes"] if n["id"] == node_id))
+        queued.started_at, queued.started_by = now_utc(), actor
+        revision = len(decisions)
+    result = asyncio.run(business.extract(node, item["input_ids"], facts, rows, 12))
+    with get_db() as db:
+        current, _, _, original, _, _, _, queued = proposal_context(db, *args, lock=True)
+        if (actor != current or queued.started_by != actor or queued.finished_at
+                or result["fingerprint"] != original["fingerprint"]
+                or revision != len(orders.reviews(db, run_id, node_id, position))):
+            raise HTTPException(409, "Review changed during extraction.")
+        queued.finished_at, queued.proposal = now_utc(), result
+        return review_summary(result, queued)
+
+
 @router.post(BUSINESS_PATH)
 def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int, body: business.Approval,
                      user: str = Depends(require_editor)):
     from sqlalchemy.exc import IntegrityError
     with get_db() as db:
-        actor, workspace, record_id, item, versions, rows = proposal_context(
+        actor, workspace, record_id, item, versions, rows, _, queued = proposal_context(
             db, user, workflow_id, run_id, node_id, position, lock=True)
+        if queued.started_at and not queued.finished_at and now_utc() < queued.started_at + timedelta(minutes=1):
+            raise HTTPException(409, "Extraction in progress.")
         decisions = orders.reviews(db, run_id, node_id, position)
         terminal = decisions and decisions[0].action in ("approve", "reject")
         if terminal and decisions[0].action != body.action:
@@ -2872,27 +2927,49 @@ def business_queue(workspace_id: int, before: int | None = Query(None, gt=0),
                    user: str = Depends(require_editor)):
     with get_db() as db:
         lock_workspace(db, workspace_id, principal(db, user).id, lock=False)
-        query = (select(Run, Workflow).join(Workflow, Workflow.id == Run.workflow_id)
+        index, review = orders.ReviewItem, orders.Review
+        decisions = select(review.revision).where(review.run_id == index.run_id,
+            review.node_id == index.node_id, review.position == index.position)
+        query = (select(index, Run.at, Run.sources, Run.channel_id, Run.thread_id,
+                        WorkspaceWorkflow, Workflow.name, decisions.exists().label("waiting"))
+                 .join_from(index, Run, Run.id == index.run_id)
+                 .join(Workflow, Workflow.id == Run.workflow_id)
                  .join(WorkspaceWorkflow, WorkspaceWorkflow.workflow_id == Workflow.id)
-                 .where(WorkspaceWorkflow.workspace_id == workspace_id, Run.revision == Workflow.revision))
+                 .where(index.workspace_id == workspace_id, WorkspaceWorkflow.workspace_id == workspace_id,
+                        Workflow.id.in_(accessible_ids(db, user, workspace_id)), Run.revision == Workflow.revision,
+                        ~decisions.where(review.action.in_(("approve", "reject"))).exists()))
         if before:
-            query = query.where(Run.id < before)
-        page = db.execute(query.order_by(Run.id.desc()).limit(21)).all()
-        items = []
-        for run, workflow in page[:20]:
-            for node in run.logic:
-                for position, proposal in enumerate(node.get("proposals", [])):
-                    decisions = orders.reviews(db, run.id, node["node_id"], position)
-                    if decisions and decisions[0].action in ("approve", "reject"):
-                        continue
-                    try:
-                        proposal_context(db, user, workflow.id, run.id, node["node_id"], position)
-                    except HTTPException as exc:
-                        if exc.status_code not in (403, 404, 409):
-                            raise
-                        continue
-                    items.append({"workflow_id":workflow.id, "name":workflow.name, "run_id":run.id,
-                                  "node_id":node["node_id"], "position":position, "at":run.at,
-                                  "waiting":bool(decisions), "proposal":{k:proposal[k] for k in
-                                      ("task","status","data","evidence","model")}})
-        return {"items":items, "before":page[19][0].id if len(page)>20 else None}
+            query = query.where(index.id < before)
+        page = db.execute(query.order_by(index.id.desc()).limit(21)).all()
+        groups = defaultdict(list)
+        for row in page[:20]:
+            groups[business.digest(run_record(row)["accounts"])].append(row)
+        visible = {}
+        for group in groups.values():
+            first = group[0]
+            scope = first.WorkspaceWorkflow
+            try:
+                source = Messages(db, recorded_parts(db, user, scope, run_record(first)))
+            except HTTPException as exc:
+                if exc.status_code not in (403, 404, 409):
+                    raise
+                continue
+            keys = list(dict.fromkeys(k for row in group for k in row[0].proposal["input_ids"]))
+            rows = source.rows(db, keys, ("text", "at", "room"))
+            facts = dict(event_facts(db, source, keys))
+            for row in group:
+                queued = row[0]
+                item = queued.proposal
+                keys = item["input_ids"]
+                try:
+                    verified_proposal(item, {k:rows[k] for k in keys if k in rows},
+                                      {k:facts[k] for k in keys if k in facts})
+                except HTTPException as exc:
+                    if exc.status_code != 409:
+                        raise
+                    continue
+                visible[queued.id] = {"workflow_id":row.WorkspaceWorkflow.workflow_id, "name":row.name, "run_id":queued.run_id,
+                                      "node_id":queued.node_id, "position":queued.position, "at":row.at,
+                                      "waiting":row.waiting, "proposal":review_summary(item, queued)}
+        return {"items":[visible[r[0].id] for r in page[:20] if r[0].id in visible],
+                "before":page[19][0].id if len(page)>20 else None}

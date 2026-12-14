@@ -6,8 +6,8 @@ from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import Field
-from sqlalchemy import JSON, String, select
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, String, select, and_, or_, Index, ForeignKey, UniqueConstraint, cast, literal_column
+from sqlalchemy.orm import Mapped, mapped_column, aliased
 
 from app.convoflow_business import Base, BusinessVersion, Code, Strict
 
@@ -40,6 +40,24 @@ class Policy(Base):
     actor_id: Mapped[int]
     at: Mapped[datetime]
     config: Mapped[dict] = mapped_column(JSON)
+
+
+class ReviewItem(Base):
+    """Indexed projection of a run proposal. The original trace never changes."""
+    __tablename__ = "convoflow_review_items"
+    __table_args__ = (
+        UniqueConstraint("run_id", "node_id", "position"),
+        Index("ix_review_page", "workspace_id", "id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int]
+    run_id: Mapped[int] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="CASCADE"))
+    node_id: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int]
+    proposal: Mapped[dict] = mapped_column(JSON)
+    started_at: Mapped[datetime | None]
+    started_by: Mapped[int | None]
+    finished_at: Mapped[datetime | None]
 
 
 class Review(Base):
@@ -86,29 +104,29 @@ def adjustment(data, previous):
 
 def ledger(db, workspace, parts, ranges):
     """Net postings per order. Reversals carry both original and correcting evidence."""
-    query = select(BusinessVersion).where(
-        BusinessVersion.workspace_id == workspace, BusinessVersion.task == "order",
-        BusinessVersion.at < ranges[-1][1]).order_by(BusinessVersion.record_id, BusinessVersion.version)
+    from app.convoflow import Run, run_record
+    prior_version = aliased(BusinessVersion)
+    query = (select(BusinessVersion, prior_version, Run.sources, Run.channel_id, Run.thread_id, Run.id)
+             .outerjoin(prior_version, and_(prior_version.record_id == BusinessVersion.record_id,
+                                           prior_version.version == BusinessVersion.version - 1))
+             .outerjoin(Run, and_(Run.id == BusinessVersion.run_id,
+                                  BusinessVersion.evidence["account"].as_string().is_(None)))
+             .where(BusinessVersion.workspace_id == workspace, BusinessVersion.task == "order",
+                    or_(*(and_(BusinessVersion.at >= a, BusinessVersion.at < b) for a, b in ranges)))
+             .order_by(BusinessVersion.record_id, BusinessVersion.version))
     allowed = {(part.channel_type, part.channel_id):part.rooms for part in parts}
     results = {}
-    previous = None
-    for version in db.scalars(query.execution_options(yield_per=500)):
-        if previous and previous.record_id != version.record_id:
-            previous = None
-        prior, previous = previous, version
-        if not any(a <= version.at < b for a,b in ranges):
-            continue
+    for row in db.execute(query.execution_options(yield_per=500)):
+        version, prior = row[:2]
         proof = version.evidence
         account = tuple(proof.get("account", ()))
         if not account:
             # P4.2 approvals predate the explicit account snapshot.
-            from app.convoflow import Run, run_record
             from app.convoflow_sources import decode
-            run = db.get(Run, version.run_id)
-            if not run:
+            if row.id is None:
                 raise HTTPException(409, "Legacy order needs its original source.")
             kind, _ = decode(proof["evidence"][0])
-            choices = [a for a in run_record(run)["accounts"] if a["channel_type"] == kind]
+            choices = [a for a in run_record(row)["accounts"] if a["channel_type"] == kind]
             if len(choices) != 1:
                 raise HTTPException(409, "Legacy order requires account reconciliation.")
             account = (kind, choices[0]["channel_id"])
@@ -174,14 +192,28 @@ def report(node, ids, facts):
 
 def attach(db, workspace, facts, end):
     """Message-mode conditions group only messages linked to an approved order."""
-    query = select(BusinessVersion).where(BusinessVersion.workspace_id == workspace,
-        BusinessVersion.task == "order", BusinessVersion.at < end).order_by(BusinessVersion.version)
-    latest, membership = {}, defaultdict(set)
-    for version in db.scalars(query.execution_options(yield_per=500)):
-        latest[version.record_id] = version
-        for key in version.evidence["evidence"]:
+    if not facts:
+        return
+    scope = (BusinessVersion.workspace_id == workspace, BusinessVersion.task == "order", BusinessVersion.at < end)
+    query = select(BusinessVersion.record_id, BusinessVersion.evidence["evidence"]).where(*scope)
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import any_, bindparam
+        from sqlalchemy.dialects.postgresql import JSONB, ARRAY
+        keys = cast(BusinessVersion.evidence.op("->")(literal_column("'evidence'")), JSONB)
+        query = query.where(keys.bool_op("@>")(any_(bindparam("inputs", [[k] for k in facts], type_=ARRAY(JSONB)))))
+    membership = defaultdict(set)
+    for record_id, evidence in db.execute(query.execution_options(yield_per=500)):
+        for key in evidence:
             if key in facts:
-                membership[key].add(version.record_id)
+                membership[key].add(record_id)
+    records = {next(iter(ids)) for ids in membership.values() if len(ids) == 1}
+    if not records:
+        return
+    from sqlalchemy import func
+    newest = (select(BusinessVersion.record_id, func.max(BusinessVersion.version).label("version"))
+              .where(*scope, BusinessVersion.record_id.in_(records)).group_by(BusinessVersion.record_id).subquery())
+    latest = {v.record_id:v for v in db.scalars(select(BusinessVersion).join(newest, and_(
+        newest.c.record_id == BusinessVersion.record_id, newest.c.version == BusinessVersion.version)))}
     for key, ids in membership.items():
         if len(ids) != 1:
             continue

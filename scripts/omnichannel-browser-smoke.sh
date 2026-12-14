@@ -57,7 +57,14 @@ proposal=flow({"kind":"accounts","channel_ids":[5]},channel=5,words=["smoke-orde
 proposal["name"]="Order review"
 for i,n in enumerate(proposal["definition"]["nodes"]):
     n["x"]=210*i
-assert api.post(WORKFLOWS,json=proposal).status_code==201
+created = api.post(WORKFLOWS,json=proposal)
+assert created.status_code == 201
+from app import convoflow
+with patch.context() as budget:
+    budget.setattr(convoflow, "DECISION_CALL_LIMIT", 0)
+    for _ in range(2):
+        deferred = api.post(f"{WORKFLOWS}/{created.json()['id']}/runs",json={"revision":1})
+        assert deferred.status_code == 201 and deferred.json()["logic"][0]["proposals"][0]["deferred"]
 sales=flow({"kind":"accounts","channel_ids":[5]},channel=5,words=[],
            extra=[{"id":"sales","kind":"table","group_by":"sku","metric":"sum","field":"order_amount"}],
            edges=[{"source":"keyword","target":"sales"}])
@@ -188,13 +195,26 @@ try {
  await page.getByText('คิวตรวจข้อมูลธุรกิจ',{exact:true}).click();
  await page.locator('summary').filter({hasText:'Order review · #'}).first().click();
  await page.getByRole('button',{name:'ตรวจหลักฐานและประวัติ'}).click();
- if(width===390){
-   await page.getByLabel('เหตุผลการตรวจ').fill('Fixture order');
-   await page.getByRole('button',{name:'ยืนยันข้อมูล',exact:true}).click();
- }
- await page.getByText(/v1 · confirmed 8000.00 THB/).waitFor();
+ const pending=page.locator('details[data-review] > summary');
+ const count=await pending.count();
+ await page.getByLabel('เหตุผลการตรวจ').fill('Fixture follow up');
+ await page.getByRole('button',{name:'ขอข้อมูลเพิ่ม (ภายใน)',exact:true}).click();
+ await pending.filter({hasText:'รอข้อมูลเพิ่ม'}).first().waitFor();
+ await page.getByLabel('เหตุผลการตรวจ').fill('Fixture decision');
+ await page.getByRole('button',{name:width===390?'ยืนยันข้อมูล':'ปฏิเสธ',exact:true}).click();
+ await page.waitForFunction(n=>document.querySelectorAll('details[data-review] > summary').length===n-1,count);
+ await page.waitForFunction(()=>document.activeElement.matches('details[data-review] > summary') || document.activeElement.innerText==='โหลดล่าสุด');
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
- console.log('UI PASS',width,'order review');
+ await pending.filter({hasText:'รอวิเคราะห์'}).first().click();
+ await page.getByRole('button',{name:'ตรวจหลักฐานและประวัติ'}).click();
+ await page.getByRole('button',{name:'ให้ AI วิเคราะห์กลุ่มนี้'}).click();
+ await page.getByRole('button',{name:'ยืนยันข้อมูล',exact:true}).waitFor();
+ assert.equal(await pending.filter({hasText:'รอวิเคราะห์'}).count(),width===390?1:0);
+ await page.getByLabel('เหตุผลการตรวจ').fill('Duplicate fixture');
+ await page.getByRole('button',{name:'ปฏิเสธ',exact:true}).click();
+ await page.waitForFunction(n=>document.querySelectorAll('details[data-review] > summary').length===n-2,count);
+ await page.waitForFunction(()=>document.activeElement.matches('details[data-review] > summary') || document.activeElement.innerText==='โหลดล่าสุด');
+ console.log('UI PASS',width,'order review and retry');
  await page.goto(url+'/flow?workspace=11');
  await page.getByText('Net sales',{exact:false}).first().click();
  await page.locator('.react-flow__node[data-id="sales"]').click();

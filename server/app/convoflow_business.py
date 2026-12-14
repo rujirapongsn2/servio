@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from openai import AsyncOpenAI, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
-from sqlalchemy import JSON, String, UniqueConstraint
+from sqlalchemy import JSON, String, UniqueConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.model_settings import client_options, enrichment_model
@@ -146,10 +146,10 @@ async def extract(node, keys, facts, records, remaining, *, provider=None):
            "evidence":[], "data":None, "subject":digest(facts[keys[0]].get("customer")), "fingerprint":digest([keys, texts])}
     if (not facts[keys[0]].get("customer") or len(keys) > 30 or sum(map(len, texts)) > 12000
             or any(not t.strip() or facts[k].get("message_type") != "text" for k,t in zip(keys, texts))):
-        return row
+        return {**row, "skipped_input": True}
     try:
         if remaining <= 0:
-            raise TimeoutError
+            return {**row, "status":"unavailable", "deferred":True}
         async with asyncio.timeout(min(12, remaining)):
             raw = await generate(node.task, node.instruction, texts, model)
         if raw is None:
@@ -175,7 +175,10 @@ async def extract(node, keys, facts, records, remaining, *, provider=None):
 class BusinessVersion(Base):
     """Immutable approved versions, retained independently of editable workflow definitions."""
     __tablename__ = "convoflow_business_versions"
-    __table_args__ = (UniqueConstraint("record_id", "event_key"),)
+    __table_args__ = (
+        UniqueConstraint("record_id", "event_key"),
+        Index("ix_business_period", "workspace_id", "task", "at"),
+    )
     record_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     version: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int] = mapped_column(index=True)
