@@ -9,7 +9,7 @@ import "reactflow/dist/style.css";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { conditionScopes, acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
@@ -1427,9 +1427,18 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
             nodes: previous.nodes.map(item => item.kind === "choice" && item.id === step.id ? { ...item, decision } : item),
             edges: removed ? previous.edges.filter(edge => edge.source !== step.id || edge.branch !== removed) : previous.edges,
           }))} tr={tr} />}
-        {step?.kind === "condition" && <ConditionSettings key={step.id} minimum={step.minimum} conditions={step.conditions}
+        {step?.kind === "condition" && <>
+          <label className="grid gap-1">{tr("ประเมินแยกตาม", "Evaluate per")}
+            <select className={control} value={step.scope} onChange={e => update({...step, scope:e.target.value as typeof step.scope})}>
+              {conditionScopes.map(scope => <option key={scope} value={scope} disabled={scope === "order"}>
+                {tr({conversation:"ห้องสนทนา",message:"ข้อความ",customer:"ลูกค้าในบัญชี",channel:"บัญชีช่องทาง",dataset:"ข้อมูลทั้งชุด",order:"คำสั่งซื้อ (รอ P4)"}[scope], scope)}
+              </option>)}
+            </select>
+          </label>
+          {step.scope === "dataset" && <p className="text-xs text-amber-700">{tr("รวมข้อความข้ามห้องและบัญชี", "Combines messages across rooms and accounts")}</p>}
+          <ConditionSettings linked={definition.edges.some(edge => edge.source === step.id)} key={step.id} minimum={step.minimum} conditions={step.conditions}
           upstream={upstreamBranchNodes(definition, step.id)} title={node => stepTitle(node, tr)}
-          onChange={conditions => update({ ...step, conditions })} tr={tr} />}
+          onChange={conditions => update({ ...step, conditions })} tr={tr} /></>}
         {step?.kind === "summary" && <>
           <label className="grid gap-1">{tr("ภาษาของรายงาน", "Report language")}
             <select className={control} value={step.language} onChange={event => update({ ...step, language: event.target.value === "en" ? "en" : "th" })}>
@@ -1530,6 +1539,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
             {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.map(format => format.toUpperCase()).join(", ")}
           </p>}
           {node.summary && <SummaryOutput hasCoverage={!!node.coverage} result={node.summary} messages={lastRun.messages} tr={tr} />}
+          {node.scope && <span className="text-xs text-fg-2">{tr("หน่วย", "Scope")} · {node.scope}</span>}
           {!node.skipped && node.branches.length > 0 && <div className="flex flex-wrap gap-2">
             {node.branches.map(outcome => <Button key={outcome.key} size="sm" disabled={!outcome.selected}
               variant={branchFilter?.node === node.id && branchFilter.branch === outcome.key ? "primary" : "outline"}

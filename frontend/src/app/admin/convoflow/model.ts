@@ -11,11 +11,16 @@ export type ChoiceDecision = {
   min_margin: number | null;
 };
 export const maxMessageThreshold = 2_147_483_647;
-export type ConditionRule =
+export const conditionScopes = ["conversation", "message", "customer", "channel", "dataset", "order"] as const;
+export type ConditionScope = typeof conditionScopes[number];
+export const compareFields = ["sender", "message_type", "status", "count", "date"] as const;
+export const comparators = ["eq", "lt", "le", "gt", "ge"] as const;
+export type ConditionRule = { negate?: boolean } & (
+  | { kind: "compare"; field: typeof compareFields[number]; op: typeof comparators[number]; value: string }
   | { kind: "count"; minimum: number }
   | { kind: "keyword"; term: string; match: "contains" | "not_contains" }
-  | { kind: "branch"; node_id: string | null; branch: string | null };
-export type ConditionGroup = { operator: "all" | "any"; rules: ConditionRule[] };
+  | { kind: "branch"; node_id: string | null; branch: string | null });
+export type ConditionGroup = { operator: "all" | "any" | "switch"; rules: ConditionRule[] };
 export type Membership = "static" | "include_new";
 type Pinned = { membership: Membership; pinned: number[] | null };
 export type SourceChannelType = "line" | "whatsapp" | "web_chat";
@@ -35,7 +40,7 @@ export type Step = StepBase & (
   | { kind: "keyword"; words: string[]; match: "any" | "all" }
   | { kind: "semantic"; rule: string }
   | { kind: "choice"; decision: ChoiceDecision | null }
-  | { kind: "condition"; minimum: number; conditions: ConditionGroup | null }
+  | { kind: "condition"; scope: ConditionScope; minimum: number; conditions: ConditionGroup | null }
   | { kind: "summary"; language: "th" | "en"; focus: string }
   | { kind: "action"; integration_id: number | null; integration_version: string }
   | { kind: "artifacts"; formats: ArtifactFormat[] }
@@ -366,6 +371,16 @@ function parseChoiceDecision(value: unknown): ChoiceDecision | null {
 }
 
 function parseConditionRule(value: unknown): ConditionRule {
+  const rule = parsePredicate(value);
+  return isRow(value) && value.negate === true ? { ...rule, negate: true } : rule;
+}
+
+function parsePredicate(value: unknown): ConditionRule {
+  if (isRow(value) && value.kind === "compare" && typeof value.value === "string") {
+    const field = compareFields.find(f => f === value.field);
+    const op = comparators.find(o => o === value.op);
+    if (field && op) return { kind: "compare", field, op, value: value.value };
+  }
   if (isRow(value)) {
     if (value.kind === "count" && id(value.minimum) && value.minimum <= maxMessageThreshold) return { kind: "count", minimum: value.minimum };
     if (value.kind === "keyword" && typeof value.term === "string" && (value.match === "contains" || value.match === "not_contains")) {
@@ -381,7 +396,7 @@ function parseConditionRule(value: unknown): ConditionRule {
 
 function parseConditionGroup(value: unknown): ConditionGroup | null {
   if (value == null) return null;
-  if (!isRow(value) || (value.operator !== "all" && value.operator !== "any") ||
+  if (!isRow(value) || (value.operator !== "all" && value.operator !== "any" && value.operator !== "switch") ||
       !Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > 8) {
     throw new Error("Invalid If/Else conditions");
   }
@@ -421,7 +436,11 @@ function parseStep(value: unknown): Step {
       }
       break;
     case "condition":
-      if (id(value.minimum)) return { ...base, kind, minimum: value.minimum, conditions: parseConditionGroup(value.conditions) };
+      if (id(value.minimum)) {
+        const scope = conditionScopes.find(s => s === (value.scope ?? "dataset"));
+        if (!scope) throw new Error("Invalid condition scope");
+        return { ...base, kind, scope, minimum: value.minimum, conditions: parseConditionGroup(value.conditions) };
+      }
       break;
     case "source":
       if (value.selection != null) return { ...base, kind, channel_id: null, thread_id: null, selection: parseSelection(value.selection) };
@@ -640,7 +659,7 @@ function parseLogic(value: unknown) {
       selected: branch.selected, rooms: branch.room_count, ids };
   });
   const kind: Extract<StepKind, "source" | "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
-  return { id: value.node_id, kind, skipped: value.skipped, branches, conditionGroup: value.condition_group === true,
+  return { id: value.node_id, kind, skipped: value.skipped, branches, scope: kind === "condition" ? conditionScopes.find(s => s === value.scope) ?? "dataset" : null, conditionGroup: value.condition_group === true || value.branches.some(b => isRow(b) && b.key === "default"),
     coverage: parseCoverage(value.coverage),
     inputCount: typeof value.input_count === "number" ? value.input_count : null,
     summary: value.summary == null ? null : parseSummary(value.summary),
@@ -696,6 +715,9 @@ const outputs: Partial<Record<StepKind, string[]>> = {
 type Translate = (thai: string, english: string) => string;
 
 export function nodeOutputs(step: Step) {
+  if (step.kind === "condition" && step.conditions?.operator === "switch") {
+    return [...step.conditions.rules.map((_, index) => `case_${index + 1}`), "default"];
+  }
   if (step.kind === "choice" && step.decision) {
     return [...step.decision.options.map(option => option.key), "uncertain", "error"];
   }
@@ -757,11 +779,14 @@ export function nodeBranchName(step: Step, key: string, tr: Translate) {
 
 export function conditionMinimum(step: Extract<Step, { kind: "condition" }>) {
   if (!step.conditions) return step.minimum;
+  if (step.conditions.operator === "switch" || step.conditions.rules.some(rule => rule.negate)) return null;
   const { rules } = step.conditions;
   return rules.length === 1 && rules[0].kind === "count" ? rules[0].minimum : null;
 }
 
 export function conditionOutcomeName(key: string, tr: Translate) {
+  if (key === "default") return tr("อื่น ๆ", "Default");
+  if (key.startsWith("case_")) return tr("กรณี ", "Case ") + key.slice(5);
   return key === "true" ? tr("ผ่านเงื่อนไข", "Conditions met") : tr("ไม่ผ่านเงื่อนไข", "Conditions not met");
 }
 
@@ -822,7 +847,7 @@ export function newStep(kind: StepKind, nodes: Step[] = [], heights: Partial<Rec
     case "keyword": return { ...base, kind, words: [], match: "any" };
     case "semantic": return { ...base, kind, rule: "" };
     case "choice": return { ...base, kind, decision: null };
-    case "condition": return { ...base, kind, minimum: 1, conditions: null };
+    case "condition": return { ...base, kind, scope: "conversation", minimum: 1, conditions: null };
     case "summary": return { ...base, kind, language: "th", focus: "" };
     case "action": return { ...base, kind, integration_id: null, integration_version: "" };
     case "artifacts": return { ...base, kind, formats: ["md"] };

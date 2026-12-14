@@ -696,3 +696,63 @@ def test_workspace_destinations_are_independent_from_channel_grants(shop, monkey
     assert api.delete(path + "/9").status_code == 204
     assert api.post(f"{runs}/{run['id']}/deliver").status_code == 409
     assert api.get(integrations + "&channel_id=1").json()[0]["id"] == 9
+
+
+def scoped_run(api, condition, window=None):
+    body = flow({"kind": "workspace", "membership": "include_new"},
+                extra=[condition], edges=[{"source": "keyword", "target": "both"}])
+    if window:
+        body["definition"]["nodes"][2].update(window)
+    saved = api.post(WORKFLOWS, json=body)
+    assert saved.status_code == 201, saved.text
+    path = f"{WORKFLOWS}/{saved.json()['id']}/runs"
+    result = api.post(path, json={"revision": 1})
+    assert result.status_code == 201, result.text
+    return result.json()
+
+
+@pytest.mark.parametrize("scope,passed", [
+    ("dataset", 5), ("conversation", 0), ("message", 0), ("channel", 0), ("customer", 0),
+])
+def test_t06_scope_never_combines_different_rooms_by_accident(shop, scope, passed):
+    run = scoped_run(shop[0], {**DATASET, "scope": scope})
+    condition, = run["logic"]
+    assert condition["scope"] == scope
+    yes, no = condition["branches"]
+    assert len(yes["message_ids"]) == passed
+    assert len(no["message_ids"]) == 5 - passed
+
+
+def test_switch_matches_first_and_does_not_leak_sibling_messages(shop):
+    condition = {**DATASET, "scope": "message", "conditions": {"operator": "switch", "rules": [
+        {"kind": "compare", "field": "sender", "op": "eq", "value": "ai"},
+        {"kind": "compare", "field": "message_type", "op": "eq", "value": "text"},
+    ]}}
+    run = scoped_run(shop[0], condition)
+    first, second, other = run["logic"][0]["branches"]
+    assert first["key"] == "case_1" and first["message_ids"] == ["whatsapp:2"]
+    assert len(second["message_ids"]) == 4 and not other["selected"]
+
+
+def test_unknown_order_identity_is_partial_never_false(shop):
+    run = scoped_run(shop[0], {**DATASET, "scope": "order"})
+    assert run["status"] == "partial"
+    entry, = run["logic"]
+    assert entry["coverage"]["incomplete"] == 5
+    assert all(not branch["selected"] for branch in entry["branches"])
+
+
+def test_not_and_compares_filter_before_summary(shop, monkeypatch):
+    cite_everything(monkeypatch)
+    condition = {**DATASET, "scope": "message", "conditions": {"operator": "all", "rules": [
+        {"kind": "compare", "field": "sender", "value": "ai", "negate": True},
+        {"kind": "compare", "field": "status", "value": "received"},
+        {"kind": "compare", "field": "date", "op": "ge", "value": "2026-11-26T17:30:00+07:00"},
+        {"kind": "compare", "field": "count", "op": "gt", "value": "0"},
+    ]}}
+    api = shop[0]
+    created = api.post(WORKFLOWS, json=flow({"kind": "workspace", "membership": "include_new"},
+        extra=[condition, SUMMARY[0]], edges=[{"source": "keyword", "target": "both"},
+                                             {"source": "both", "target": "summary", "branch": "true"}]))
+    run = api.post(f"{WORKFLOWS}/{created.json()['id']}/runs", json={"revision": 1}).json()
+    assert run["logic"][1]["summary"]["points"][0]["message_ids"] == ["whatsapp:1"]
