@@ -258,10 +258,12 @@ def test_large_report_keeps_all_evidence_and_exports(shop, monkeypatch):
     nodes[3].update(words=["big-report"])
     nodes[4].update(kind="table", metric="count")
     nodes.append({"id":"split","kind":"split","x":0,"y":0})
+    nodes.append({"id":"file","kind":"artifacts","formats":["xlsx"],"x":0,"y":0})
     edges = body["definition"]["edges"]
     link = next(edge for edge in edges if edge["target"] == "summary")
     link["target"] = "split"
     edges.append({"source":"split","target":"summary","branch":"customer"})
+    edges.append({"source":"summary","target":"file","branch":"artifacts"})
     path = save(api, body)
     result = api.post(path+"/runs", json={"revision":1}).json()
     assert result["matched_count"] == 12001
@@ -269,6 +271,10 @@ def test_large_report_keeps_all_evidence_and_exports(shop, monkeypatch):
     assert len(branch["message_ids"]) == 50 and branch["message_count"] == 12001
     assert result["logic"][1]["summary"]["rows"] == [{"group":"line:1","value":12001}]
     assert result["logic"][-1]["action"]["arguments"]["message_count"] == 12001
+    from io import BytesIO
+    from openpyxl import load_workbook
+    download = path+"/runs/"+str(result["id"])+"/artifacts/xlsx"
+    assert load_workbook(BytesIO(api.get(download).content)).active["B3"].value == 12001
     assert api.put(path+"/schedule",json={"enabled":True,"revision":1,"local_time":"19:01"}).status_code == 200
     due = CLOCK + timedelta(minutes=1)
     worker.enqueue_due(due)
@@ -280,5 +286,30 @@ def test_large_report_keeps_all_evidence_and_exports(shop, monkeypatch):
         db.execute(text("DELETE FROM convohub_registry_line_messages WHERE id=101"))
     redacted = api.get(path+"/runs/"+str(result["id"])).json()["logic"]
     assert redacted[-1]["action"]["status"] == "source_unavailable"
+    assert redacted[-2]["artifacts"]["status"] == "source_unavailable"
+    assert api.get(download).status_code in (403,404,409)
     monkeypatch.setattr(cf, "REPORT_LIMIT", 11000)
+    assert api.post(path+"/runs",json={"revision":1}).status_code == 413
+
+
+def test_report_limit_boundary(shop):
+    import os
+    from sqlalchemy import text
+    api, _, factory = shop
+    if os.getenv("CONVOFLOW_LOAD_TEST") != "1":
+        pytest.skip("Opt-in PostgreSQL load test")
+    with factory() as db:
+        db.execute(text("""
+            INSERT INTO convohub_registry_line_messages (id, thread_id, role, status, at, text)
+            SELECT n+100, 12, 'user', 'received', :at, 'boundary'
+            FROM generate_series(1,100000) n
+        """), {"at": CLOCK - timedelta(minutes=1)})
+    body = graph([{"id":"table","kind":"table","metric":"count"}], [("keyword","table",None)])
+    body["definition"]["nodes"][3]["words"] = ["boundary"]
+    path = save(api, body)
+    result = api.post(path+"/runs", json={"revision":1}).json()
+    assert result["logic"][0]["summary"]["rows"] == [{"group":"line:1","value":100000}]
+    with factory() as db:
+        from tests.test_convoflow import message
+        db.add(message(100101,12,CLOCK-timedelta(minutes=1),"boundary"))
     assert api.post(path+"/runs",json={"revision":1}).status_code == 413

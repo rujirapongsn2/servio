@@ -62,7 +62,7 @@ export function reasonLabel(reason: string | null, tr: Translate): string | null
     case "source_incomplete": return tr("อ่านบัญชีต้นทางไม่ครบ ไม่ส่งรายงานรอบนี้", "Some Source accounts unreadable. Report not sent");
     case "revision_changed": return tr("รุ่นตารางหรือ Workflow เปลี่ยน", "Schedule or workflow version changed");
     case "access_changed": return tr("ตรวจสิทธิ์และปลายทาง", "Check access and destination");
-    case "input_limit": return tr("เกิน 10,000 ข้อความ ลดช่วงเวลาหรือเพิ่มตัวกรอง", "Over 10,000 messages. Narrow the window or filter.");
+    case "input_limit": return tr("เกินจำนวนข้อความที่กราฟรองรับ ลดช่วงเวลาหรือเพิ่มตัวกรอง", "Workflow input limit exceeded. Narrow the window or filter.");
     case "backfill": return tr("ย้อนหลังตามเวลาเดิม", "Backfilled");
     case "run_once": return tr("เฉพาะรอบล่าสุด", "Latest slot only");
     case "coalesce": return tr("รวมช่วงที่พลาด", "Combined windows");
