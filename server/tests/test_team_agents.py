@@ -3,11 +3,15 @@ Team Agents Test Suite
 
 Run inside Docker: docker exec voice-agent-backend /app/.venv/bin/python -m pytest tests/ -v
 """
-import pytest
-import sys
 import os
+from uuid import uuid4
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from app import db_config
+from app.orm_models import Admin, Agent, AgentHandoff, Base, ChannelConfig, TeamAgent, TeamAgentMember, Tool
 
 from app.database import (
     get_all_team_agents,
@@ -37,6 +41,58 @@ from app.database import (
     get_channel_config,
 )
 from app.agent_config import get_runtime_starting_agent
+
+
+@pytest.fixture(scope="module")
+def team_engine():
+    """Never seed or mutate an existing team's configuration."""
+    url = os.environ.get("CONVOHUB_TEST_DATABASE_URL")
+    schema = "team_test_" + uuid4().hex
+    engine = create_engine(url or "sqlite://")
+    try:
+        with engine.begin() as connection:
+            if url:
+                connection.execute(text(f"CREATE SCHEMA {schema}"))
+                connection.execute(text(f"SET LOCAL search_path TO {schema}"))
+            Base.metadata.create_all(connection)
+        yield engine, schema if url else None
+    finally:
+        if url:
+            with engine.begin() as connection:
+                connection.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def team_data(team_engine, monkeypatch):
+    # Session commits release savepoints only. Roll back the outer transaction even on failure.
+    engine, schema = team_engine
+    with engine.connect() as connection:
+        tx = connection.begin()
+        if schema:
+            connection.execute(text(f"SET LOCAL search_path TO {schema}"))
+        else:
+            connection.exec_driver_sql("BEGIN")
+        factory = sessionmaker(bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint")
+        monkeypatch.setattr(db_config, "SessionLocal", factory)
+        try:
+            with factory.begin() as db:
+                db.add(TeamAgent(id=1, name="Default Team", slug="default"))
+                member = Agent(name="Test Specialist", instructions="Handle test requests.")
+                start = Agent(name="Test Router", instructions="Route to the specialist.", is_starting_agent=True)
+                db.add_all([member, start])
+                db.add(Admin(username="admin", password_hash="unused", is_super_admin=False))
+                db.flush()
+                if schema:
+                    connection.execute(text("SELECT setval(pg_get_serial_sequence('team_agents','id'), 1)"))
+                db.add(AgentHandoff(from_agent_id=start.id, to_agent_id=member.id))
+                db.add(TeamAgentMember(team_agent_id=1, agent_id=member.id, role="member"))
+                db.add(Tool(name="fixture", type="custom_api", visibility="global", config={}))
+                for kind in ("line", "facebook"):
+                    db.add(ChannelConfig(type=kind, name=kind, team_agent_id=1, is_active=False, config={}))
+            yield
+        finally:
+            tx.rollback()
 
 
 class TestTeamAgentCRUD:
@@ -161,8 +217,8 @@ class TestRuntimeAgentResolution:
 
     def test_resolve_without_team(self):
         agent = get_runtime_starting_agent()
-        assert agent is not None
-        assert len(agent.handoffs) > 0
+        assert agent.name == "Test Router"
+        assert [target.name for target in agent.handoffs] == ["Test Specialist"]
 
     def test_different_teams_different_agents(self):
         # Create a temporary team with no members
@@ -215,9 +271,10 @@ class TestChannelConfigs:
     def test_team_channel_isolation(self):
         team_id = create_team_agent("Channel Test Team", "channel-test")
         configs = get_all_channel_configs(team_agent_id=team_id)
-        # Auto-created defaults for new team
-        types = {c["type"] for c in configs}
-        assert "line" in types or "facebook" in types
+        assert configs == []
+        upsert_channel_config("line", "Team-specific LINE", {}, False, team_agent_id=team_id)
+        assert [c["name"] for c in get_all_channel_configs(team_agent_id=team_id)] == ["Team-specific LINE"]
+        assert get_channel_config("line", team_agent_id=1)["name"] == "line"
         delete_team_agent(team_id)
 
     def test_upsert_channel(self):
@@ -233,13 +290,12 @@ class TestRBAC:
     """Phase 7: Role-based access control"""
 
     def test_has_team_access_legacy(self):
-        # Legacy fallback: no memberships = full access
         result = has_team_access("admin", 1, "viewer")
         assert result is True
 
-    def test_role_ranking(self):
+    def test_legacy_admin_has_owner_access(self):
         result = has_team_access("admin", 1, "owner")
-        assert result is True  # Legacy fallback grants owner
+        assert result is True
 
     def test_create_and_assign_user(self):
         user_id = create_admin("testuser_rbac", "test123")

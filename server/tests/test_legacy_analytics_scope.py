@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 
 import pytest
 from fastapi import HTTPException
@@ -19,6 +18,8 @@ class Cursor:
         return []
 
     def fetchone(self):
+        if self.calls[-1][0].startswith("SELECT * FROM conversations WHERE id"):
+            return None
         return {"count": 0}
 
 
@@ -85,8 +86,9 @@ def test_trends_and_detail_without_a_team_are_scoped(sql):
     run(admin_routes.get_analytics_trends(period="week", team_agent_id=None, current_user="member"))
     assert sql and all(SCOPED.replace("c.", "") in query.replace("c.", "") and params == ([7], False) for query, params in sql)
     sql.clear()
-    with pytest.raises(Exception):
+    with pytest.raises(HTTPException) as error:
         run(admin_routes.get_conversation_detail(conversation_id=5, team_agent_id=None, current_user="member"))
+    assert error.value.status_code == 404
     assert sql[0] == ("SELECT * FROM conversations WHERE id = %s AND (team_agent_id = ANY(%s) OR (%s AND team_agent_id IS NULL))", (5, [7], False))
 
 
@@ -112,8 +114,9 @@ def test_choosing_a_team_covers_conversations_without_a_team_only_for_the_defaul
     run(admin_routes.get_conversations(team_agent_id=team, current_user="default_member"))
     assert sql and all(SCOPED in query and scope_of(params) == ([team], unassigned) for query, params in sql)
     sql.clear()
-    with contextlib.suppress(Exception):  # the fake cursor cannot answer the later queries
+    with pytest.raises(HTTPException) as error:
         run(admin_routes.get_conversation_detail(conversation_id=5, team_agent_id=team, current_user="default_member"))
+    assert error.value.status_code == 404
     assert sql[0] == ("SELECT * FROM conversations WHERE id = %s AND (team_agent_id = ANY(%s) OR (%s AND team_agent_id IS NULL))",
                       (5, [team], unassigned))
 
