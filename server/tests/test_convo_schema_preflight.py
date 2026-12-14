@@ -38,7 +38,7 @@ def test_core_upgrade_preflight_and_repeat_install():
         check = run("-m", "app.schema_preflight", auto="true")
         assert check.returncode == 1, check.stdout
         missing = json.loads(check.stdout)["missing_schema"]
-        assert {"convoflow_jobs", "convohub_line_entries", "convohub_whatsapp_messages",
+        assert {"convoflow_business_versions", "convoflow_jobs", "convohub_line_entries", "convohub_whatsapp_messages",
                 "servio_conversation_events", "servio_contact_consent", "servio_workspace_whatsapp_agents"} <= set(missing)
         assert inspect(engine).get_table_names(schema=schema) == before
         for attempt in range(2):

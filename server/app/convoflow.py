@@ -23,6 +23,7 @@ from app.convoflow_action import (
     WorkspaceDestination, WorkspaceReportGrant, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
 )
+from app import convoflow_business as business
 from app.convoflow_conditions import CompareRule, event_facts, partition
 from app.convoflow_paged import paged_trace
 from app.convoflow_table import table_report
@@ -303,6 +304,12 @@ class Table(Step):
         return self
 
 
+class Extract(Step):
+    kind: Literal["extract"]
+    task: business.Task = "order"
+    instruction: str = Field("", max_length=240)
+
+
 class Summary(Step):
     kind: Literal["summary"]
     language: Literal["th", "en"] = "th"
@@ -320,10 +327,11 @@ class Artifacts(Step):
     formats: list[ArtifactFormat] = Field(default_factory=lambda: ["md"], max_length=5)
 
 
-Logic = Table | Semantic | Choice | Condition | Summary | Action | Artifacts | Split | Merge | Loop | Stop | Wait
+Logic = Extract | Table | Semantic | Choice | Condition | Summary | Action | Artifacts | Split | Merge | Loop | Stop | Wait
 Node = Annotated[Manual | Source | Window | Keywords | Logic, Field(discriminator="kind")]
-LOGIC_TYPES = (Table, Semantic, Choice, Condition, Summary, Action, Artifacts, Split, Merge, Loop, Stop, Wait)
+LOGIC_TYPES = (Extract, Table, Semantic, Choice, Condition, Summary, Action, Artifacts, Split, Merge, Loop, Stop, Wait)
 BRANCHES = {
+    "extract": ("valid", "uncertain", "invalid", "unavailable"),
     "split": ("customer", "reply"),
     "merge": ("done", "error"),
     "loop": ("done", "error"),
@@ -1388,7 +1396,7 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
             selected, outcomes = list(rooms), {}
             merge_failed = node.empty == "fail" and not all(incoming)
             skipped = (not all(incoming) if node.empty == "stop" else not selected) and not merge_failed
-        nonlocal summaries
+        nonlocal summaries, decisions
         if not skipped:
             progress(node.id, "running", [])
         if isinstance(node, (Summary, Table)):
@@ -1469,12 +1477,34 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
         routed_rooms = {}
         incomplete = defaultdict(int)
         iterations = 0
+        proposals = []
         if not skipped:
-            if isinstance(node, (Condition, Split, Merge, Loop, Wait, Stop)):
+            if isinstance(node, (Extract, Condition, Split, Merge, Loop, Wait, Stop)):
                 selected_rooms = {room: rooms[room] for room in selected}
                 keys = [key for room in selected for key in rooms[room][0]]
                 routed = defaultdict(set)
-                if isinstance(node, Condition):
+                if isinstance(node, Extract):
+                    groups = defaultdict(list)
+                    for room in selected:
+                        for key in rooms[room][0]:
+                            fact = facts.get(key, {})
+                            if fact.get("sender") == "customer":
+                                groups[room, fact.get("customer") or key].append(key)
+                            elif not fact.get("sender"):
+                                incomplete["missing_identity_or_field"] += 1
+                    for members in groups.values():
+                        if decisions >= DECISION_CALL_LIMIT:
+                            routed["unavailable"].update(members)
+                            incomplete["budget"] += len(members)
+                            continue
+                        decisions += 1
+                        proposal = await business.extract(node, members, facts, context_rows, model_deadline - clock())
+                        proposals.append(proposal)
+                        status = proposal["status"]
+                        if status != "valid":
+                            incomplete["model_error" if status != "uncertain" else "context"] += len(members)
+                        routed[status].update(members)
+                elif isinstance(node, Condition):
                     routed, missing = partition(node, selected_rooms, hits, facts, outcomes)
                     if missing:
                         incomplete["missing_identity_or_field"] = missing
@@ -1529,6 +1559,7 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                     branches[outcome].append(key)
         trace.append({
             "node_id": node.id, "kind": node.kind, "input_count": len(selected), "skipped": skipped,
+            **({"proposals": proposals} if isinstance(node, Extract) else {}),
             **({"iterations": iterations} if isinstance(node, Loop) else {}),
             **({"scope": node.scope} if isinstance(node, Condition) else {}),
             **({"condition_group": True} if isinstance(node, Condition) and node.conditions and (
@@ -1620,6 +1651,11 @@ def visible_entry(node: dict, visible_ids: set[int], delivery_status: str | None
         {**branch, "message_ids": [key for key in branch["message_ids"] if key in visible_ids]}
         for branch in node["branches"]
     ]}
+    if "proposals" in node:
+        public["proposals"] = [
+            {k:v for k,v in item.items() if k not in ("fingerprint", "input_ids", "subject")}
+            if set(item["input_ids"]) <= visible_ids else {"status":"source_unavailable"}
+            for item in node["proposals"]]
     if summary := node.get("summary"):
         # A removed input could have contributed to uncited details in the prose.
         # Suppress the whole report rather than exposing any of that input.
@@ -1637,6 +1673,8 @@ def visible_entry(node: dict, visible_ids: set[int], delivery_status: str | None
 
 def entry_message_ids(node: dict) -> set[int]:
     ids = {key for branch in node["branches"] for key in branch["message_ids"]}
+    for item in node.get("proposals", []):
+        ids.update(item["input_ids"])
     for part in ("summary", "action"):
         if part in node:
             ids.update(node[part]["input_ids"])
@@ -1670,6 +1708,7 @@ def run_info(db: Session, user: str, row: Run) -> dict:
     visible = visible_ids(db, messages, row.message_ids)
     cited = {key for node in row.logic for point in node.get("summary", {}).get("points", [])
              for key in point["message_ids"]}
+    cited.update(key for node in row.logic for item in node.get("proposals", []) for key in item["evidence"])
     preview_set = set()
     for prefer_cited in (True, False):
         for key in row.message_ids:
@@ -1778,7 +1817,7 @@ class PredicateHits(dict):
 
 
 def needs_facts(node):
-    if isinstance(node, Table):
+    if isinstance(node, (Table, Extract)):
         return True
     if isinstance(node, Split):
         return node.mode == "sender"
@@ -1787,9 +1826,9 @@ def needs_facts(node):
 
 
 def needs_detail(node):
-    if isinstance(node, (Table, Split, Merge, Loop, Stop, Wait)):
+    if isinstance(node, (Extract, Table, Split, Merge, Loop, Stop, Wait)):
         return True
-    return (not isinstance(node, Condition) and isinstance(node, (Semantic, Choice, Summary))) or (
+    return (not isinstance(node, Condition) and isinstance(node, (Extract, Semantic, Choice, Summary))) or (
         isinstance(node, Condition) and (node.scope != "dataset" or node.conditions and (
             node.conditions.operator == "switch" or any(isinstance(r, CompareRule) or r.negate for r in node.conditions.rules))))
 
@@ -1814,7 +1853,7 @@ def load_rooms(db: Session, messages: Messages, ids: list[Key], nodes, projectio
     contexts = defaultdict(list)
     excerpts = []
     want_summary = any(isinstance(node, Summary) for node in nodes)
-    want_context = any(isinstance(node, (Choice, Semantic)) for node in nodes)
+    want_context = any(isinstance(node, (Extract, Choice, Semantic)) for node in nodes)
     want_table = any(isinstance(node, Table) for node in nodes)
     if want_summary or want_context or want_table:
         for page in pages(ids):
@@ -1850,7 +1889,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         definition = load_definition(workflow.definition, scope)
         source, window, keyword, logic_root, connections = graph_steps(definition)
         batch_report = any(isinstance(n, Table) for n in definition.nodes) and not any(
-            isinstance(n, (Summary, Semantic, Choice)) for n in definition.nodes)
+            isinstance(n, (Extract, Summary, Semantic, Choice)) for n in definition.nodes)
         if schedule_generation is not None:
             require_current_schedule(db, workflow, schedule_generation, actor_id)
         reading = read_source(db, user, source, scope)
@@ -1953,7 +1992,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 if len(visible_ids(db, messages, ids)) != len(ids):
                     raise SourceChanged()
             rooms, excerpts, hits, facts, context_rows = load_rooms(db, messages, ids, definition.nodes, projections)
-            if claim and ids and any(isinstance(node, (Semantic, Choice, Summary)) for node in definition.nodes):
+            if claim and ids and any(isinstance(node, (Extract, Semantic, Choice, Summary)) for node in definition.nodes):
                 # Commit this boundary before any potentially billable call. Never replay an
                 # interrupted model stage without a saved Run to establish what completed.
                 claim.lock(db, workflow_id).model_started = True
@@ -2588,3 +2627,92 @@ def download_artifact(workflow_id: int, run_id: int, fmt: ArtifactFormat, user: 
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
         })
+
+
+BUSINESS_PATH = "/workflows/{workflow_id}/runs/{run_id}/proposals/{node_id}/{position}"
+
+
+def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=False):
+    workflow = owned(db, user, workflow_id, write=True, lock=lock)
+    scope = db.get(WorkspaceWorkflow, workflow.id)
+    actor = principal(db, user)
+    if not scope or not db.scalar(select(Workspace.id).where(
+            Workspace.id == scope.workspace_id, Workspace.owner_id == actor.id)):
+        raise HTTPException(403, "Workspace owner required.")
+    run = db.get(Run, run_id)
+    if not run or run.workflow_id != workflow.id:
+        raise HTTPException(404, "Run not found.")
+    if lock and run.revision != workflow.revision:
+        raise HTTPException(409, "Workflow changed. Run the latest revision.")
+    items = next((n["proposals"] for n in run.logic if n["node_id"] == node_id and "proposals" in n), [])
+    if not 0 <= position < len(items):
+        raise HTTPException(404, "Proposal not found.")
+    item = items[position]
+    if item["status"] != "valid":
+        raise HTTPException(409, "Insufficient evidence.")
+    source = Messages(db, recorded_parts(db, user, scope, run_record(run), lock=lock))
+    keys = item["input_ids"]
+    rows = source.rows(db, keys, ("text", "at"))
+    facts = dict(event_facts(db, source, keys))
+    customers = {fact["customer"] for fact in facts.values() if fact["sender"] == "customer"}
+    if (len(rows) != len(keys) or len(facts) != len(keys) or len(customers) != 1
+            or any(f["sender"] != "customer" for f in facts.values())
+            or business.digest([keys, [rows[k].text or "" for k in keys]]) != item["fingerprint"]):
+        raise HTTPException(409, "Source changed.")
+    customer = customers.pop()
+    if not customer or business.digest(customer) != item["subject"]:
+        raise HTTPException(409, "Customer changed.")
+    reference = item["data"].get("reference") or (
+        "customer" if item["task"] == "customer" else business.digest(sorted(item["evidence"], key=order)))
+    record_id = business.digest([scope.workspace_id, customer, item["task"], reference])
+    versions = list(db.scalars(select(business.BusinessVersion).where(
+        business.BusinessVersion.record_id == record_id).order_by(business.BusinessVersion.version.desc())))
+    return actor.id, scope.workspace_id, record_id, item, versions, rows
+
+
+@router.get(BUSINESS_PATH)
+def review_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int,
+                    user: str = Depends(require_editor)):
+    with get_db() as db:
+        _, _, record_id, item, versions, rows = proposal_context(db, user, workflow_id, run_id, node_id, position)
+        return {"record_id":record_id, "version":len(versions),
+                "messages":[{"id":k, "text":rows[k].text, "cited":k in item["evidence"]} for k in item["input_ids"]],
+                "history":[{"version":v.version, "status":v.status, "at":v.at, "actor_id":v.actor_id,
+                            "run_id":v.run_id, "data":v.data, "reason":v.reason} for v in versions]}
+
+
+@router.post(BUSINESS_PATH)
+def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int, body: business.Approval,
+                     user: str = Depends(require_editor)):
+    from sqlalchemy.exc import IntegrityError
+    with get_db() as db:
+        actor, workspace, record_id, item, versions, rows = proposal_context(
+            db, user, workflow_id, run_id, node_id, position, lock=True)
+        event = business.digest(sorted(item["evidence"], key=order))
+        previous = versions[0] if versions else None
+        duplicate = next((v for v in versions if v.event_key == event), None)
+        if duplicate:
+            if duplicate.evidence["proposal"] != item["data"]:
+                raise HTTPException(409, "Evidence already used with different data.")
+            return {"record_id":record_id, "version":previous.version, "status":previous.status, "duplicate":True}
+        source_at = max(rows[k].at for k in item["evidence"])
+        if previous and source_at < previous.source_at:
+            raise HTTPException(409, "This proposal predates the latest approved change.")
+        if body.version != len(versions):
+            raise HTTPException(409, "Review the latest record version.")
+        try:
+            status, data = business.transition(item["task"], item["data"], previous, record_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        row = business.BusinessVersion(
+            record_id=record_id, version=body.version+1, workspace_id=workspace, workflow_id=workflow_id,
+            run_id=run_id, task=item["task"], actor_id=actor, at=now_utc(), reason=body.reason,
+            status=status, data=data, event_key=event, source_at=source_at,
+            evidence={"input_ids":item["input_ids"], "node_id":node_id, "position":position, "proposal":item["data"],
+                      **{k:item[k] for k in ("evidence","model","prompt_version","schema_version","fingerprint")}})
+        db.add(row)
+        try:
+            db.flush()
+        except IntegrityError:
+            raise HTTPException(409, "Concurrent approval. Reload the record.") from None
+        return {"record_id":record_id, "version":row.version, "status":status, "duplicate":False}
