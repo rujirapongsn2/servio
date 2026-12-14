@@ -7,7 +7,10 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from app import agent_config, agent_execution, product_catalog_labels
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app import agent_config, agent_execution, knowledge_image_search, product_catalog_labels
 from app.convohub_line_products import agent_reply, clean_line_answer, line_carousel, public_base_url
 from app.convohub_line_transport import deliver
 from app import utils
@@ -49,7 +52,15 @@ def test_same_turn_knowledge_tools_drive_line_reply(monkeypatch, has_images):
                         if has_images and team == 7 and bundle == 15 else None)
     monkeypatch.setattr(product_catalog_labels, "catalog_labels", lambda assets, team:
                         {ASSET: {"title": "ตู้เสื้อผ้า 3 บาน", "part_number": "WD-3"}})
-    response = asyncio.run(agent_reply(7, ctx))
+    # Exercise real product deduplication with no bundle metadata and the fixture catalog fallback.
+    engine = create_engine("sqlite://")
+    try:
+        for table in (knowledge_image_search.OKFBundle, knowledge_image_search.OKFConceptIndex):
+            table.__table__.create(engine)
+        monkeypatch.setattr(knowledge_image_search, "get_db", lambda: Session(engine))
+        response = asyncio.run(agent_reply(7, ctx))
+    finally:
+        engine.dispose()
     assert response.text == "มีตู้เสื้อผ้าครับ ส่วนราคาไม่มีระบุ"
     if has_images:
         assert response.carousel["type"] == "flex"
