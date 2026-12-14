@@ -1,7 +1,7 @@
 import { isRow } from "@/lib/convohub-inbox";
 
 export const periods = ["rolling", "today", "yesterday", "this_week", "last_week", "this_month", "last_month", "since_success", "custom"] as const;
-export type StepKind = "manual" | "source" | "window" | "keyword" | "semantic" | "choice" | "condition" | "split" | "merge" | "loop" | "wait" | "stop" | "table" | "summary" | "action" | "artifacts";
+export type StepKind = "manual" | "source" | "window" | "keyword" | "semantic" | "choice" | "condition" | "extract" | "split" | "merge" | "loop" | "wait" | "stop" | "table" | "summary" | "action" | "artifacts";
 type StepBase = { id: string; x: number; y: number };
 export type ChoiceOption = { key: string; label: string; criterion: string };
 export type ChoiceDecision = {
@@ -37,6 +37,8 @@ export type MessageKey = number | string;
 export const dimensions = ["channel", "sender", "status", "message_type", "date"] as const;
 export const fields = [...dimensions, "customer", "conversation", "characters"] as const;
 export const metrics = ["count", "distinct", "sum", "average", "min", "max"] as const;
+export const extractionTasks = ["order","customer","product","lead","complaint","intent","sentiment","feedback","service_request","follow_up","entity","summary","quality","custom"] as const;
+export type Proposal = {status:string; task?:string; model?:string; data?:Record<string,unknown> | null; evidence?:MessageKey[]};
 export type Step = StepBase & (
   | { kind: "manual" }
   | { kind: "source"; channel_id: number | null; thread_id: number | null; selection: SourceSelection | null }
@@ -45,6 +47,7 @@ export type Step = StepBase & (
   | { kind: "semantic"; rule: string }
   | { kind: "choice"; decision: ChoiceDecision | null }
   | { kind: "condition"; scope: ConditionScope; minimum: number; conditions: ConditionGroup | null }
+  | { kind: "extract"; task:typeof extractionTasks[number]; instruction:string }
   | { kind: "split"; mode: "sender" | "copy" }
   | { kind: "merge"; empty: "continue" | "stop" | "fail" }
   | { kind: "loop"; batch_size: number; max_iterations: number; until: string }
@@ -442,6 +445,11 @@ function parseStep(value: unknown): Step {
         return { ...base, kind, integration_id: value.integration_id, integration_version: value.integration_version };
       }
       break;
+    case "extract": {
+      const task = extractionTasks.find(t => t === value.task);
+      if (task && typeof value.instruction === "string") return {...base,kind,task,instruction:value.instruction};
+      break;
+    }
     case "split":
       if (value.mode === "copy" || value.mode === "sender") return {...base, kind, mode:value.mode};
       break;
@@ -700,7 +708,7 @@ function parseCoverage(value: unknown) {
 
 function parseLogic(value: unknown) {
   if (!isRow(value) || typeof value.node_id !== "string" || typeof value.skipped !== "boolean"
-    || (value.kind !== "source" && value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && !["split","merge","wait","stop","loop","table"].includes(String(value.kind)) && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
+    || (value.kind !== "source" && value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && !["extract","split","merge","wait","stop","loop","table"].includes(String(value.kind)) && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
     || !Array.isArray(value.branches)) throw new Error("Invalid logic result");
   const branches = value.branches.map((branch: unknown) => {
     if (!isRow(branch) || typeof branch.key !== "string" || typeof branch.selected !== "boolean"
@@ -713,6 +721,12 @@ function parseLogic(value: unknown) {
   });
   const kind = value.kind as Exclude<StepKind, "manual" | "window" | "keyword">;
   return { id: value.node_id, kind, skipped: value.skipped, branches, scope: kind === "condition" ? conditionScopes.find(s => s === value.scope) ?? "dataset" : null, conditionGroup: value.condition_group === true || value.branches.some(b => isRow(b) && b.key === "default"),
+    proposals: Array.isArray(value.proposals) ? value.proposals.map((item):Proposal => {
+      if (!isRow(item) || typeof item.status !== "string" || (item.data != null && !isRow(item.data))
+        || (item.task != null && typeof item.task !== "string") || (item.model != null && typeof item.model !== "string")
+        || (item.evidence != null && (!Array.isArray(item.evidence) || !item.evidence.every(messageKey)))) throw new Error("Invalid proposal");
+      return item as Proposal;
+    }) : [],
     coverage: parseCoverage(value.coverage),
     inputCount: typeof value.input_count === "number" ? value.input_count : null,
     summary: value.summary == null ? null : parseSummary(value.summary),
@@ -740,9 +754,9 @@ export function parseStepRun(value: unknown): StepResult {
   return { progress, skippedBy, messages, output: { kind: "logic", logic: parseLogic(entry) } };
 }
 
-export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "split", "merge", "loop", "wait", "stop", "table", "summary", "action", "artifacts"];
+export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary", "action", "artifacts"];
 export const maxWorkflowNodes = 30;
-const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "split", "merge", "loop", "wait", "stop", "table", "summary"]);
+const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary"]);
 
 export function canAddStep(nodes: Step[], kind: StepKind) {
   return nodes.length < maxWorkflowNodes && (repeatableKinds.has(kind) || !nodes.some(node => node.kind === kind));
@@ -760,6 +774,7 @@ const outputs: Partial<Record<StepKind, string[]>> = {
   semantic: ["match", "no_match", "uncertain", "error"],
   choice: ["complaint", "product_info", "product_usage", "other", "uncertain", "error"],
   condition: ["true", "false"],
+  extract: ["valid","uncertain","invalid","unavailable"],
   split: ["customer","reply"], merge: ["done","error"], loop: ["done","error"], wait: ["done"], stop: [],
   table: ["success","artifacts"], summary: ["success", "artifacts"],
   artifacts: [],
@@ -779,7 +794,7 @@ export function nodeOutputs(step: Step) {
   return outputs[step.kind];
 }
 
-const decisionKinds: StepKind[] = ["semantic", "choice", "condition", "split", "merge", "loop", "wait", "stop", "table", "summary"];
+const decisionKinds: StepKind[] = ["semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary"];
 
 export type ConnectionBlocker =
   | { code: "self" | "manual_input" | "target_has_input" | "branch_used" | "action_input" | "artifacts_input"
@@ -818,14 +833,14 @@ export function connectionBlocker(graph: Definition, sourceId: string, targetId:
   return { code: "order", expected: [] };
 }
 
-const streamInputs: StepKind[] = ["window", "keyword", "semantic", "choice", "condition", "merge", "split", "loop", "wait"];
+const streamInputs: StepKind[] = ["window", "keyword", "semantic", "choice", "condition", "extract", "merge", "split", "loop", "wait"];
 export const acceptedInputs: Record<StepKind, StepKind[]> = {
   manual: [], source: ["manual"], window: ["source"], keyword: ["window"],
   semantic: streamInputs,
   choice: streamInputs,
   condition: streamInputs,
   summary: streamInputs,
-  table: streamInputs, merge: streamInputs, split: streamInputs, wait: streamInputs, stop: streamInputs, loop: streamInputs,
+  extract: streamInputs, table: streamInputs, merge: streamInputs, split: streamInputs, wait: streamInputs, stop: streamInputs, loop: streamInputs,
   action: ["summary","table"], artifacts: ["summary","table"],
 };
 
@@ -866,6 +881,9 @@ export function upstreamBranchNodes(definition: Definition, nodeId: string) {
 
 export function branchName(key: string, tr: Translate) {
   switch (key) {
+    case "valid": return tr("ข้อมูลครบ","Valid");
+    case "invalid": return tr("ผลผิดรูปแบบ","Invalid");
+    case "unavailable": return tr("AI ไม่พร้อม","Unavailable");
     case "left": return tr("สำเนา 1","Copy 1");
     case "right": return tr("สำเนา 2","Copy 2");
     case "done": return tr("เสร็จแล้ว","Done");
@@ -912,6 +930,7 @@ export function newStep(kind: StepKind, nodes: Step[] = [], heights: Partial<Rec
     case "semantic": return { ...base, kind, rule: "" };
     case "choice": return { ...base, kind, decision: null };
     case "condition": return { ...base, kind, scope: "conversation", minimum: 1, conditions: null };
+    case "extract": return {...base,kind,task:"order",instruction:""};
     case "split": return {...base,kind,mode:"sender"};
     case "merge": return {...base,kind,empty:"continue"};
     case "loop": return {...base,kind,batch_size:100,max_iterations:100,until:""};

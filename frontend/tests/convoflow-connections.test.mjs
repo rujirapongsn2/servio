@@ -213,3 +213,19 @@ test("Merge accepts two paths and only reports feed destinations", () => {
   const saved = model.parseWorkflow({id:1,name:"Report",revision:1,definition:flow});
   assert.deepEqual(saved.definition, flow);
 });
+
+test("business extraction round trips typed tasks and separates model outcomes from delivery", () => {
+  const extract = model.newStep("extract");
+  const flow = graph([extract, model.newStep("table"), model.newStep("action")]);
+  const parse = () => model.parseWorkflow({id:1,name:"Approval",revision:1,definition:flow});
+  assert.equal(extract.task, "order");
+  assert.deepEqual(nodeOutputs(extract), ["valid","uncertain","invalid","unavailable"]);
+  for (const task of model.extractionTasks) {
+    extract.task = task;
+    assert.deepEqual(parse().definition,flow);
+  }
+  assert.equal(connectionBlocker(flow,"extract","table","valid"),null);
+  assert.ok(connectionBlocker(flow,"extract","action","valid"));
+  extract.task = "unknown";
+  assert.throws(parse);
+});

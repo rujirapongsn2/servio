@@ -39,13 +39,27 @@ with factory() as db:
     db.execute(text("SELECT setval(pg_get_serial_sequence(:table,'id'), 50)"), {"table":wa.WhatsAppMessage.__tablename__})
 value = {"metadata":{"phone_number_id":"PHONE_5"}, "messages":[{
     "id":"wamid.smoke", "timestamp":str(int(CLOCK.replace(tzinfo=timezone.utc).timestamp())-60),
-    "type":"text", "from":"15550001", "text":{"body":"smoke-order"}}]}
+    "type":"text", "from":"15550001", "text":{"body":"confirm smoke-order REF42 A 8 x 1000 THB"}}]}
 raw = json.dumps({"object":"whatsapp_business_account","entry":[{"id":"WABA_A","changes":[
     {"field":"messages","value":value}]}]}).encode()
 signature = "sha256=" + hmac.digest(b"fixture", raw, "sha256").hex()
 for key in ("messages","duplicate_messages"):
     assert wa.persist_webhook(1,raw,signature)[0][key] == 1
 from tests.test_convoflow_sources import flow, DATASET, WORKFLOWS
+from app import convoflow_business as business
+with factory() as db:
+    business.BusinessVersion.__table__.create(db.connection())
+async def fake_extract(task, instruction, texts, model):
+    assert task == "order" and len(texts) == 1
+    return json.dumps({"status":"valid","evidence":[1],"data":{"reference":"REF42","intent":"confirm",
+                       "currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000"}]}})
+patch.setattr(business, "propose", fake_extract)
+proposal=flow({"kind":"accounts","channel_ids":[5]},channel=5,words=["smoke-order"],
+              extra=[{"id":"ex","kind":"extract"}],edges=[{"source":"keyword","target":"ex"}])
+proposal["name"]="Order review"
+for i,n in enumerate(proposal["definition"]["nodes"]):
+    n["x"]=210*i
+assert api.post(WORKFLOWS,json=proposal).status_code==201
 for width in (390,1366):
     body=flow({"kind":"accounts","channel_ids":[1,5]},extra=[{**DATASET,"scope":"conversation"}],edges=[{"source":"keyword","target":"both"}])
     for i,n in enumerate(body["definition"]["nodes"]):
@@ -157,6 +171,19 @@ try {
  assert.deepEqual(await counts.locator('tbody tr td:nth-child(2)').allTextContents(),['1','1']);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'yesterday table');
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByText('Order review',{exact:false}).first().click();
+ await page.locator('.react-flow__node[data-id="ex"]').click();
+ assert.equal(await page.getByLabel('ประเภทข้อมูล').inputValue(),'order');
+ await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
+ await page.locator('.react-flow__node[data-id="ex"] [data-run-status="succeeded"]').waitFor();
+ await page.getByRole('button',{name:'ผลรัน',exact:true}).click();
+ await page.getByRole('button',{name:'ตรวจหลักฐานและประวัติ'}).click();
+ await page.getByLabel('เหตุผลที่ยืนยัน').fill('Fixture order');
+ await page.getByRole('button',{name:'ยืนยันข้อมูล',exact:true}).click();
+ await page.getByText(/v1 · confirmed 8000.00 THB/).waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'order review');
  }catch(e){console.log((await page.locator('body').innerText()).slice(0,640));throw e}
  await page.waitForLoadState('networkidle'); await page.unrouteAll({behavior:'wait'});await page.close()
  }

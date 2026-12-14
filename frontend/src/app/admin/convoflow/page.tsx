@@ -17,6 +17,7 @@ import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
+import { ProposalReview, ExtractionSettings } from "./BusinessReview";
 import { ProcessingSettings } from "./ProcessingSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
@@ -77,7 +78,7 @@ function statusCopy(status: CanvasStatus, tr: Translate) {
 
 const stepIcons = {
   manual: Play, source: Inbox, window: CalendarDays, keyword: ListFilter, semantic: Sparkles,
-  split: Split, merge: Merge, loop: Repeat, wait: Timer, stop: CircleStop, table: Table2,
+  extract: Sparkles, split: Split, merge: Merge, loop: Repeat, wait: Timer, stop: CircleStop, table: Table2,
   choice: Split, condition: GitBranch, summary: FileOutput, action: Send, artifacts: Files,
 } satisfies Record<StepKind, typeof Play>;
 
@@ -132,6 +133,7 @@ function stepName(kind: StepKind, tr: Translate) {
     case "choice": return tr("ให้ AI จัดกลุ่ม", "Choice");
     case "condition": return "If/Else";
     case "table": return tr("ตารางคำนวณ","Table");
+    case "extract": return tr("สกัดข้อมูลธุรกิจ","Extract business data");
     case "split": return tr("แยกข้อมูล","Split");
     case "merge": return tr("รวมกิ่ง","Merge");
     case "loop": return tr("วนทีละชุด","Batch loop");
@@ -153,6 +155,7 @@ function stepPurpose(kind: StepKind, tr: Translate) {
     case "choice": return tr("ให้ AI แยกบทสนทนาเป็นหลายกลุ่ม", "AI sorts conversations into groups");
     case "condition": return tr("แยกทางตามกฎ เช่น จำนวนข้อความหรือคำค้น", "Branches on rules like message count or keywords");
     case "table": return tr("จัดกลุ่มและคำนวณ","Group and aggregate");
+    case "extract": return tr("วิเคราะห์ข้อความลูกค้าด้วย AI","Analyze customer messages with AI");
     case "split": return tr("แยกตามผู้ส่งหรือทำสำเนา","Separate senders or copy");
     case "merge": return tr("รวมข้อความไม่ซ้ำ","Union of inputs");
     case "loop": return tr("หยุดตามคำค้นหรือเมื่อข้อมูลหมด","Stop at a keyword or end of input");
@@ -366,7 +369,7 @@ function acceptedOutputs(source: Step, branch: string | null): StepKind[] {
 }
 
 const nodeGroups: StepKind[][] = [
-  ["manual", "source"], ["window", "keyword", "semantic", "choice", "condition", "split", "merge", "loop", "wait", "stop"], ["table", "summary", "action", "artifacts"],
+  ["manual", "source"], ["window", "keyword", "semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop"], ["table", "summary", "action", "artifacts"],
 ];
 
 type RunOutput = ReturnType<typeof parseRun>;
@@ -1479,6 +1482,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           <ConditionSettings linked={definition.edges.some(edge => edge.source === step.id)} key={step.id} minimum={step.minimum} conditions={step.conditions}
           upstream={upstreamBranchNodes(definition, step.id)} title={node => stepTitle(node, tr)}
           onChange={conditions => update({ ...step, conditions })} tr={tr} /></>}
+        {step?.kind === "extract" && <ExtractionSettings step={step} update={update} tr={tr} />}
         {step && <ProcessingSettings step={step} update={update} tr={tr} linked={definition.edges.some(edge => edge.source === step.id)} />}
         {step?.kind === "summary" && <>
           <label className="grid gap-1">{tr("ภาษาของรายงาน", "Report language")}
@@ -1579,6 +1583,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           {!!node.artifacts?.failed.length && <p role="status" className="text-sm text-red-600">
             {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.map(format => format.toUpperCase()).join(", ")}
           </p>}
+          {node.proposals.map((proposal,i) => <ProposalReview key={`${lastRun.id}-${i}`} proposal={proposal} tr={tr}
+            path={scope && saved && !oldRun ? `${base}/workflows/${saved.id}/runs/${lastRun.id}/proposals/${node.id}/${i}` : null} />)}
           {node.summary && <SummaryOutput hasCoverage={!!node.coverage} result={node.summary} messages={lastRun.messages} tr={tr} />}
           {node.scope && <span className="text-xs text-fg-2">{tr("หน่วย", "Scope")} · {node.scope}</span>}
           {!node.skipped && node.branches.length > 0 && <div className="flex flex-wrap gap-2">
