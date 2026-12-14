@@ -137,3 +137,15 @@ test("picker options and rooms parse only well-formed accounts", () => {
     { items: [{ id: 3, name: null, kind: null }, { id: 4, name: "G", kind: "group" }], next: 4 });
   assert.throws(() => model.parseSourceRooms({ items: [{ id: 3, name: null, kind: "channel" }], next_after: null }));
 });
+
+test("workspace ownership stays distinct from both personal and delegated workflows", () => {
+  const base = { id: 3, name: "Weekly", revision: 1, definition: model.initialDefinition() };
+  assert.equal(model.parseWorkflow(base).scope, undefined);
+  assert.throws(() => model.parseWorkflow({ ...base, workspace_id: 11 }));
+  assert.deepEqual(model.parseWorkflow({ ...base, workspace_id: 11, channel_id: null }).scope,
+    { workspaceId: 11, channelId: null });
+  assert.deepEqual(model.parseWorkflow({ ...base, workspace_id: 11, channel_id: 22 }).scope,
+    { workspaceId: 11, channelId: 22 });
+  assert.deepEqual(model.channelSelection(null, null), { kind: "workspace", membership: "static", pinned: null });
+  assert.deepEqual(model.channelSelection(22, null), { kind: "accounts", channel_ids: [22] });
+});

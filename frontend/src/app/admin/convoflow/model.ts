@@ -41,7 +41,7 @@ export type Step = StepBase & (
   | { kind: "artifacts"; formats: ArtifactFormat[] }
 );
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
-export type WorkflowScope = { workspaceId: number; channelId: number };
+export type WorkflowScope = { workspaceId: number; channelId: number | null };
 export type WorkflowActivity = {
   reviewCount: number;
   schedule: { enabled: boolean; pausedByEdit: boolean; nextAt: string | null } | null;
@@ -170,8 +170,9 @@ export function parseSelection(value: unknown): SourceSelection {
   throw new Error("Invalid Source selection");
 }
 
-// The selection that reads one Workspace channel, or one conversation in it: a new Workspace workflow's first Source.
-export function channelSelection(channelId: number, roomId: number | null): SourceSelection {
+// Owner-only drafts start with a preview of current accounts and pin them on save.
+export function channelSelection(channelId: number | null, roomId: number | null): SourceSelection {
+  if (channelId === null) return { kind: "workspace", membership: "static", pinned: null };
   return roomId === null ? { kind: "accounts", channel_ids: [channelId] } : { kind: "rooms", rooms: [{ channel_id: channelId, room_id: roomId }] };
 }
 
@@ -447,8 +448,8 @@ export function parseWorkflow(value: unknown): Workflow {
     return { source: edge.source, target: edge.target, branch: typeof edge.branch === "string" ? edge.branch : null };
   });
   const scoped = value.workspace_id !== undefined || value.channel_id !== undefined;
-  if (scoped && (!id(value.workspace_id) || !id(value.channel_id))) throw new Error("Invalid workflow scope");
-  const scope = id(value.workspace_id) && id(value.channel_id)
+  if (scoped && (!id(value.workspace_id) || (value.channel_id !== null && !id(value.channel_id)))) throw new Error("Invalid workflow scope");
+  const scope = id(value.workspace_id) && (value.channel_id === null || id(value.channel_id))
     ? { workspaceId: value.workspace_id, channelId: value.channel_id } : undefined;
   return { id: value.id, name: value.name, revision: value.revision,
     definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges }, ...(scope && { scope }),

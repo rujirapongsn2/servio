@@ -43,7 +43,7 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
+        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination, convoflow_action.WorkspaceReportGrant):
             model.__table__.create(engine)
         RegistryBase.metadata.create_all(engine)
 

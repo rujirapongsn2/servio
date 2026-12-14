@@ -25,6 +25,8 @@ def missing_schema(connection):
             continue
         columns = {column["name"]: column for column in inspector.get_columns(name)}
         missing.extend(f"{name}.{column.name}" for column in table.columns if column.name not in columns)
+        if name in ("convoflow_workspace_workflows", "convoflow_runs") and not columns.get("channel_id", {}).get("nullable", True):
+            missing.append(f"{name}.channel_id (must allow NULL)")
         if name == "convohub_whatsapp_messages":
             if not columns.get("wamid", {}).get("nullable", True):
                 missing.append(f"{name}.wamid (must allow NULL)")

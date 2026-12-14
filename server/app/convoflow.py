@@ -19,7 +19,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.auth import get_current_user
 from app.convoflow_artifacts import ArtifactFile, ArtifactFormat, FILENAME, MAX_FILE_BYTES, MIME_TYPES, RENDERERS, make_report
 from app.convoflow_action import (
-    WorkspaceDestination, action_integration, available_integrations, eligible, send_report, version,
+    WorkspaceDestination, WorkspaceReportGrant, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
 )
 from app.convoflow_monitor import health
@@ -37,6 +37,7 @@ from app.database import is_viewer_only_user
 from app.db_config import get_db
 from app.intent_contract import DECISION_MAX_CONTEXT_BYTES, WORKFLOW_TOPICS, WorkflowChoiceSettings
 from app.intent_decision import DecisionUnavailable, classify_workflow_context
+from app.omnichannel_ledger import scoped_channels
 from app.orm_models import Admin, Base, Tool
 from app.source_selection import (
     MAX_ITEMS, AccountSelection, Exclusion, Resolution, RoomRef, RoomSelection, RuleSelection, Selection, resolve, room_names,
@@ -252,7 +253,7 @@ class Draft(StrictModel):
 
 class CreateDraft(Draft):
     workspace_id: PositiveId | None = None
-    # The Workspace LINE channel that owns the workflow: its managers see it, and its destinations receive reports.
+    # Optional delegation to managers of a specific channel. No channel means owner-only.
     channel_id: PositiveId | None = None
 
 
@@ -279,7 +280,7 @@ class WorkspaceWorkflow(Base):
 
     workflow_id: Mapped[int] = mapped_column(ForeignKey(Workflow.id, ondelete="CASCADE"), primary_key=True)
     workspace_id: Mapped[int] = mapped_column(index=True)
-    channel_id: Mapped[int] = mapped_column(index=True)
+    channel_id: Mapped[int | None] = mapped_column(index=True)
 
 
 class Run(Base):
@@ -292,7 +293,7 @@ class Run(Base):
     definition: Mapped[dict] = mapped_column(JSON)
     at: Mapped[datetime]
     start_at: Mapped[datetime]
-    channel_id: Mapped[int]
+    channel_id: Mapped[int | None]
     thread_id: Mapped[int | None]
     matched_count: Mapped[int]
     message_ids: Mapped[list[Key]] = mapped_column(JSON)
@@ -472,7 +473,7 @@ def managed_channels(actor_id: int, workspace_id: int | None = None):
              .join(Workspace, Workspace.id == WorkspaceChannel.workspace_id)
              .outerjoin(WorkspaceAccess, and_(WorkspaceAccess.channel_id == HubChannel.id,
                                              WorkspaceAccess.user_id == actor_id))
-             .where(HubChannel.kind == "line", HubChannel.deleted_at.is_(None),
+             .where(HubChannel.kind.in_(("line", "whatsapp", "team_agent")), HubChannel.deleted_at.is_(None),
                     or_(Workspace.owner_id == actor_id, WorkspaceAccess.role == "manager")))
     return query if workspace_id is None else query.where(WorkspaceChannel.workspace_id == workspace_id)
 
@@ -498,7 +499,7 @@ def owned(db: Session, username: str, workflow_id: int, *, lock: bool = False, w
     if row:
         scope = db.get(WorkspaceWorkflow, row.id)
         if scope:
-            if db.execute(managed_channels(actor.id, scope.workspace_id).where(HubChannel.id == scope.channel_id)).first():
+            if db.scalar(accessible_ids(db, username, scope.workspace_id).where(WorkspaceWorkflow.workflow_id == row.id)):
                 return row
         elif not workspace_only_request.get() and row.owner_id == actor.id:
             if write:
@@ -546,12 +547,31 @@ def hold(db: Session, username: str, scope: WorkspaceWorkflow, ids=()) -> None:
     """Lock the owning channel and every read account before any role is read, as access changes lock the channel row
     first. One ascending pass over the union, so two holders cannot deadlock. Access rows this session cached before the
     lock are expired, so the roles checked after it are the committed ones."""
-    channel_ids = sorted({scope.channel_id, *ids})
+    channel_ids = sorted({scope.channel_id, *ids} - {None})
     db.scalars(select(HubChannel.id).where(HubChannel.id.in_(channel_ids)).order_by(HubChannel.id).with_for_update()).all()
     for row in list(db.identity_map.values()):
         if isinstance(row, ACCESS_ROWS):
             db.expire(row)
-    source_channel(db, username, scope.channel_id, scope)
+    workflow_authority(db, username, scope, lock=True)
+
+
+def workflow_authority(db, username, scope, *, lock=False):
+    """Authorize an owner-only workspace or its explicitly delegated channel."""
+    if scope.channel_id is None:
+        actor = principal(db, username)
+        query = select(Workspace).where(Workspace.id == scope.workspace_id, Workspace.owner_id == actor.id)
+        workspace = db.scalar(query.with_for_update() if lock else query)
+        if workspace is None:
+            raise HTTPException(404, "Workspace not found")
+        return workspace
+    channel = db.get(HubChannel, scope.channel_id)
+    if channel is not None and channel.kind == "line":
+        return source_channel(db, username, scope.channel_id, scope)
+    result = resolve(db, principal(db, username), scope.workspace_id,
+                     AccountSelection(kind="accounts", channel_ids=(scope.channel_id,)))
+    if not result.complete or not result.accounts:
+        raise HTTPException(404, "Channel not found")
+    return channel
 
 
 def selected_channels(db: Session, workspace_id: int, selection: Selection) -> set[int]:
@@ -570,12 +590,13 @@ def held_resolution(db: Session, username: str, scope: WorkspaceWorkflow, select
     were listed is locked as soon as it resolves, and the selection is resolved again under that lock."""
     held: set[int] = set()
     wanted = selected_channels(db, scope.workspace_id, selection)
-    while not wanted <= held:
+    while True:
         held |= wanted
         hold(db, username, scope, held)
         resolution = resolve(db, principal(db, username), scope.workspace_id, selection)
         wanted = {account.scope.channel_id for account in resolution.accounts}
-    return resolution
+        if wanted <= held:
+            return resolution
 
 
 def read_source(db: Session, username: str, source: Source | None, scope: WorkspaceWorkflow | None,
@@ -594,14 +615,14 @@ def read_source(db: Session, username: str, source: Source | None, scope: Worksp
         if lock:
             hold(db, username, scope)
         else:
-            source_channel(db, username, scope.channel_id, scope)
+            workflow_authority(db, username, scope)
         if source is None:
             return None
         raise HTTPException(422, "Select the Workspace Sources.")
     if lock:
         resolution = held_resolution(db, username, scope, source.selection)
     else:
-        source_channel(db, username, scope.channel_id, scope)
+        workflow_authority(db, username, scope)
         resolution = resolve(db, principal(db, username), scope.workspace_id, source.selection)
     parts = tuple(Part.of(account.scope, None if account.rooms is None else tuple(room.id for room in account.rooms))
                   for account in resolution.accounts)
@@ -705,10 +726,12 @@ def sources(workspace_id: int | None = Query(None, gt=0), user: str = Depends(ge
         if workspace_id is not None:
             if not db.execute(eligible_workspaces(actor.id).where(Workspace.id == workspace_id)).first():
                 raise HTTPException(404, "Workspace not found")
-            query = managed_channels(actor.id, workspace_id).join(HubLineAccount, HubLineAccount.channel_id == HubChannel.id).where(
-                HubLineAccount.enabled.is_(True),
-            )
-            return [{"id": row.id, "name": row.name} for row in db.execute(query.order_by(HubChannel.name, HubChannel.id))]
+            live = {part.channel_id for part in scoped_channels(db, workspace_id)}
+            query = managed_channels(actor.id, workspace_id).outerjoin(
+                HubLineAccount, HubLineAccount.channel_id == HubChannel.id
+            ).where(or_(HubChannel.kind != "line", HubLineAccount.enabled.is_(True)))
+            return [{"id": row.id, "name": row.name} for row in db.execute(query.order_by(HubChannel.name, HubChannel.id))
+                    if row.id in live]
         if workspace_only_request.get():
             return []
         query = select(HubChannel.id, HubChannel.name).join(HubLineAccount).where(
@@ -739,10 +762,11 @@ def accessible_ids(db, user, workspace_id):
     if workspace_id is not None:
         if not db.execute(eligible_workspaces(actor.id).where(Workspace.id == workspace_id)).first():
             raise HTTPException(404, "Workspace not found")
-        managed = managed_channels(actor.id, workspace_id).subquery()
-        return select(WorkspaceWorkflow.workflow_id).join(
-            managed, managed.c.id == WorkspaceWorkflow.channel_id,
-        ).where(WorkspaceWorkflow.workspace_id == workspace_id)
+        delegated = managed_channels(actor.id, workspace_id).with_only_columns(HubChannel.id)
+        return select(WorkspaceWorkflow.workflow_id).join(Workspace, Workspace.id == WorkspaceWorkflow.workspace_id).where(
+            WorkspaceWorkflow.workspace_id == workspace_id,
+            or_(WorkspaceWorkflow.channel_id.in_(delegated),
+                and_(WorkspaceWorkflow.channel_id.is_(None), Workspace.owner_id == actor.id)))
     if workspace_only_request.get():
         raise HTTPException(404, "Workspace required")
     return select(Workflow.id).where(
@@ -788,12 +812,9 @@ def workflows(workspace_id: int | None = Query(None, gt=0), user: str = Depends(
     with get_db() as db:
         actor = principal(db, user)
         if workspace_id is not None:
-            if not db.execute(eligible_workspaces(actor.id).where(Workspace.id == workspace_id)).first():
-                raise HTTPException(404, "Workspace not found")
-            managed = managed_channels(actor.id, workspace_id).subquery()
-            rows = db.execute(select(Workflow, WorkspaceWorkflow).join(WorkspaceWorkflow).join(
-                managed, managed.c.id == WorkspaceWorkflow.channel_id,
-            ).where(WorkspaceWorkflow.workspace_id == workspace_id).order_by(Workflow.id.desc()))
+            ids = accessible_ids(db, user, workspace_id)
+            rows = db.execute(select(Workflow, WorkspaceWorkflow).join(WorkspaceWorkflow)
+                              .where(Workflow.id.in_(ids)).order_by(Workflow.id.desc()))
             return listed(db, [(row, scope) for row, scope in rows])
         if workspace_only_request.get():
             return []
@@ -818,8 +839,9 @@ def create(draft: CreateDraft, user: str = Depends(get_current_user)):
         if draft.workspace_id is not None:
             # A client that predates selections names the owning channel as its Source.
             legacy = next((node.channel_id for node in definition.nodes if isinstance(node, Source) and node.channel_id), None)
-            if (channel_id := draft.channel_id or legacy) is None:
-                raise HTTPException(422, "Select a Workspace LINE channel.")
+            if "channel_id" not in draft.model_fields_set and legacy is None:
+                raise HTTPException(422, "Select a channel or explicitly choose workspace ownership.")
+            channel_id = draft.channel_id if "channel_id" in draft.model_fields_set else legacy
             workspace = db.get(Workspace, draft.workspace_id)
             if workspace is None:
                 raise HTTPException(404, "Workspace not found")
@@ -1385,8 +1407,17 @@ def run_messages(db: Session, user: str, row: Run) -> Messages:
     return Messages(db, recorded_parts(db, user, db.get(WorkspaceWorkflow, row.workflow_id), run_record(row), strict=False))
 
 
+def run_authority(db: Session, user: str, row: Run):
+    scope = db.get(WorkspaceWorkflow, row.workflow_id)
+    if scope:
+        if row.channel_id != scope.channel_id:
+            raise HTTPException(404, "Run not found.")
+        return workflow_authority(db, user, scope)
+    return source_channel(db, user, row.channel_id, None)
+
+
 def run_info(db: Session, user: str, row: Run) -> dict:
-    channel = source_channel(db, user, row.channel_id, db.get(WorkspaceWorkflow, row.workflow_id))
+    channel = run_authority(db, user, row)
     messages = run_messages(db, user, row)
     visible = visible_ids(db, messages, row.message_ids)
     cited = {key for node in row.logic for point in node.get("summary", {}).get("points", [])
@@ -1814,7 +1845,7 @@ def recent_runs(workflow_id: int, user: str = Depends(get_current_user)):
         query = select(Run.id, Run.at, Run.revision).where(Run.workflow_id == workflow.id)
         if not scope:
             raise HTTPException(404, "Workspace workflow required.")
-        source_channel(db, user, scope.channel_id, scope)
+        workflow_authority(db, user, scope)
         query = query.where(Run.channel_id == scope.channel_id)
         return [{"id": row.id, "at": utc_string(row.at), "revision": row.revision}
                 for row in db.execute(query.order_by(Run.id.desc()).limit(20))]
@@ -1832,12 +1863,12 @@ def latest_run(workflow_id: int, user: str = Depends(get_current_user)):
 def integrations(workspace_id: Annotated[int | None, Query(gt=0)] = None,
                  channel_id: Annotated[int | None, Query(gt=0)] = None, user: str = Depends(get_current_user)):
     with get_db() as db:
-        if workspace_id is not None and channel_id is not None:
-            source_channel(db, user, channel_id, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=channel_id))
+        if workspace_id is not None:
+            workflow_authority(db, user, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=channel_id))
             tools = [tool for tool, approved_version in db.execute(workspace_integrations(workspace_id, channel_id)
                      .order_by(Tool.name, Tool.id)) if version(tool) == approved_version and eligible(tool)]
-        elif workspace_id is not None or channel_id is not None:
-            raise HTTPException(422, "Select a Workspace and LINE channel.")
+        elif channel_id is not None:
+            raise HTTPException(422, "Select a Workspace.")
         elif workspace_only_request.get():
             return []
         else:
@@ -1847,15 +1878,19 @@ def integrations(workspace_id: Annotated[int | None, Query(gt=0)] = None,
         return [{"id": tool.id, "name": tool.name, "version": version(tool)} for tool in tools]
 
 
+WORKSPACE_DESTINATIONS = "/workspaces/{workspace_id}/destinations"
 DESTINATIONS = "/workspaces/{workspace_id}/channels/{channel_id}/destinations"
 
 
-def destination_admin(db: Session, user: str, workspace_id: int, channel_id: int, *, lock=False):
+def destination_admin(db: Session, user: str, workspace_id: int, channel_id: int | None, *, lock=False):
     actor = principal(db, user)
+    if channel_id is None:
+        workflow_authority(db, user, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=None), lock=lock)
+        return actor
     query = select(HubChannel.id).join(WorkspaceChannel, WorkspaceChannel.channel_id == HubChannel.id).join(
         Workspace, Workspace.id == WorkspaceChannel.workspace_id,
     ).where(HubChannel.id == channel_id, Workspace.id == workspace_id,
-            HubChannel.kind == "line", HubChannel.deleted_at.is_(None))
+            HubChannel.kind.in_(("line", "whatsapp", "team_agent")), HubChannel.deleted_at.is_(None))
     if not (actor.is_super_admin and not workspace_only_request.get()):
         query = query.where(Workspace.owner_id == actor.id)
     if db.scalar(query.with_for_update(of=HubChannel) if lock else query) is None:
@@ -1863,8 +1898,13 @@ def destination_admin(db: Session, user: str, workspace_id: int, channel_id: int
     return actor
 
 
+@router.get(WORKSPACE_DESTINATIONS)
+def workspace_report_destinations(workspace_id: int, user: str = Depends(get_current_user)):
+    return report_destinations(workspace_id, None, user)
+
+
 @router.get(DESTINATIONS)
-def report_destinations(workspace_id: int, channel_id: int, user: str = Depends(get_current_user)):
+def report_destinations(workspace_id: int, channel_id: int | None, user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = destination_admin(db, user, workspace_id, channel_id)
         result = {tool.id: {"id": tool.id, "name": tool.name, "granted": True,
@@ -1877,26 +1917,41 @@ def report_destinations(workspace_id: int, channel_id: int, user: str = Depends(
         return sorted(result.values(), key=lambda item: (item["name"].casefold(), item["id"]))
 
 
+@router.put(WORKSPACE_DESTINATIONS + "/{tool_id}", status_code=204)
+def workspace_allow_report_destination(workspace_id: int, tool_id: int, user: str = Depends(get_current_user)):
+    return allow_report_destination(workspace_id, None, tool_id, user)
+
+
 @router.put(DESTINATIONS + "/{tool_id}", status_code=204)
-def allow_report_destination(workspace_id: int, channel_id: int, tool_id: int, user: str = Depends(get_current_user)):
+def allow_report_destination(workspace_id: int, channel_id: int | None, tool_id: int, user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = destination_admin(db, user, workspace_id, channel_id, lock=True)
         tool = db.scalar(select(Tool).where(Tool.id == tool_id, Tool.created_by_admin_id == actor.id).with_for_update())
         if tool is None or not eligible(tool):
             raise HTTPException(404, "Report destination not found.")
-        key = (workspace_id, channel_id, tool_id)
-        grant = db.get(WorkspaceDestination, key)
+        model = WorkspaceReportGrant if channel_id is None else WorkspaceDestination
+        key = {"workspace_id": workspace_id, "tool_id": tool_id}
+        if channel_id is not None:
+            key["channel_id"] = channel_id
+        grant = db.get(model, key)
         if grant is None:
-            grant = WorkspaceDestination(workspace_id=workspace_id, channel_id=channel_id, tool_id=tool_id)
+            grant = model(**key)
             db.add(grant)
         grant.tool_version = version(tool)
 
 
+@router.delete(WORKSPACE_DESTINATIONS + "/{tool_id}", status_code=204)
+def workspace_revoke_report_destination(workspace_id: int, tool_id: int, user: str = Depends(get_current_user)):
+    return revoke_report_destination(workspace_id, None, tool_id, user)
+
+
 @router.delete(DESTINATIONS + "/{tool_id}", status_code=204)
-def revoke_report_destination(workspace_id: int, channel_id: int, tool_id: int, user: str = Depends(get_current_user)):
+def revoke_report_destination(workspace_id: int, channel_id: int | None, tool_id: int, user: str = Depends(get_current_user)):
     with get_db() as db:
         destination_admin(db, user, workspace_id, channel_id, lock=True)
-        if (grant := db.get(WorkspaceDestination, (workspace_id, channel_id, tool_id))) is not None:
+        grant = (db.get(WorkspaceReportGrant, (workspace_id, tool_id)) if channel_id is None
+                 else db.get(WorkspaceDestination, (workspace_id, channel_id, tool_id)))
+        if grant is not None:
             db.delete(grant)
 
 
@@ -2143,7 +2198,7 @@ def get_run(workflow_id: int, run_id: int, user: str = Depends(get_current_user)
 
 
 def artifact_access(db: Session, user: str, run: Run):
-    source_channel(db, user, run.channel_id, db.get(WorkspaceWorkflow, run.workflow_id))
+    run_authority(db, user, run)
     messages = run_messages(db, user, run)
     entry = next((node["artifacts"] for node in run.logic if "artifacts" in node), None)
     if entry is None:

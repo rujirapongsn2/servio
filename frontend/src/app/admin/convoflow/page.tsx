@@ -137,7 +137,7 @@ function stepName(kind: StepKind, tr: Translate) {
 function stepPurpose(kind: StepKind, tr: Translate) {
   switch (kind) {
     case "manual": return tr("เริ่ม workflow เมื่อกดรัน", "Starts when you press Run");
-    case "source": return tr("เลือกช่องทาง LINE ที่จะอ่านบทสนทนา", "Picks the LINE channel to read");
+    case "source": return tr("เลือกแหล่งบทสนทนา", "Select conversation sources");
     case "window": return tr("กำหนดช่วงเวลาย้อนหลัง", "Sets how far back to look");
     case "keyword": return tr("คัดเฉพาะข้อความที่มีคำที่กำหนด", "Keeps messages with chosen words");
     case "semantic": return tr("ให้ AI ตอบว่าบทสนทนาตรงเกณฑ์หรือไม่", "AI answers whether a conversation meets your criterion");
@@ -305,7 +305,7 @@ function issueCopy(issue: ReturnType<typeof workflowIssues>[number], tr: Transla
     case "connect": return issue.from
       ? tr(`เชื่อมจาก ${stepName(issue.from, tr)}`, `Connect from ${stepName(issue.from, tr)}`)
       : tr("ต่อขั้นนี้เข้ากับขั้นก่อนหน้า", "Connect to the workflow");
-    case "channel": return tr("เลือกช่องทาง LINE", "Select a LINE channel");
+    case "channel": return tr("เลือกช่องทาง", "Select a channel");
     case "selection": return tr("เลือกสิ่งที่ Source จะอ่านให้ครบ", "Finish choosing what the Source reads");
     case "rule": return tr("พิมพ์คำถามที่ให้ AI ตอบ", "Enter a semantic criterion");
     case "integration": return tr("เลือกระบบปลายทาง", "Select a Custom API destination");
@@ -726,6 +726,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const sourceNode = definition.nodes.find(node => node.kind === "source");
   const workspaceSelection = scope && sourceNode?.kind === "source" ? sourceNode.selection : null;
   const sourcePreview = useSourcePreview(scope?.workspaceId, workspaceSelection);
+  const checkingSources = dirty && sourcePreview?.status === "loading";
   const canRun = name.trim().length > 0 && issues.length === 0;
   const setupCount = issues.length + (name.trim() ? 0 : 1);
   const needsSummary = canAddStep(definition.nodes, "summary") && !definition.nodes.some(node => node.kind === "summary");
@@ -785,7 +786,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
 
   const needsIntegrationList = definition.nodes.some(item => item.kind === "action");
   const [integrationReload, setIntegrationReload] = useState(0);
-  const integrationQuery = scope ? `?workspace_id=${scope.workspaceId}&channel_id=${scope.channelId}` : "";
+  const integrationQuery = scope
+    ? `?workspace_id=${scope.workspaceId}` + (scope.channelId === null ? "" : `&channel_id=${scope.channelId}`)
+    : "";
   const integrationKey = `${integrationQuery}#${integrationReload}`;
   // The empty-list advice waits for the list that matches the current channel and reload.
   const [loadedIntegrations, setLoadedIntegrations] = useState("");
@@ -1181,8 +1184,11 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
               setPanel("runs");
             }).catch(() => setError(tr("เปิดผลรอบตามเวลาไม่สำเร็จ", "Could not open the scheduled run.")));
           }} />}
-        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" variant="outline" disabled={busy || !dirty || !name.trim() || choiceInvalid} onClick={() => void submit(false)}>{tr("บันทึกฉบับร่าง", "Save draft")}</Button>
-        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" disabled={busy || !canRun} onClick={() => void submit(true)}><Play aria-hidden />
+        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" variant="outline" disabled={busy || checkingSources || !dirty || !name.trim() || choiceInvalid} onClick={() => void submit(false)}>
+          {checkingSources && <LoaderCircle aria-hidden className="animate-spin" />}
+          {tr("บันทึกฉบับร่าง", "Save draft")}
+        </Button>
+        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" disabled={busy || checkingSources || !canRun} onClick={() => void submit(true)}><Play aria-hidden />
           {dirty ? tr("บันทึกและรัน", "Save & run") : tr("รันตอนนี้", "Run now")}
         </Button>
       </div>
@@ -1191,7 +1197,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
       <p className="me-auto text-sm">{tr("ต้องการเก็บการแก้ไขก่อนกลับหรือไม่?", "Save your changes before leaving?")}</p>
       <Button size="sm" variant="outline" onClick={() => setLeaving(false)}>{tr("แก้ต่อ", "Keep editing")}</Button>
       <Button size="sm" variant="outline" disabled={busy} onClick={onBack}>{tr("ทิ้งการแก้ไข", "Discard changes")}</Button>
-      <Button size="sm" data-viewer-action-bypass={!!scope} disabled={busy || !name.trim() || choiceInvalid} onClick={() => void submit(false, true)}>
+      <Button size="sm" data-viewer-action-bypass={!!scope} disabled={busy || checkingSources || !name.trim() || choiceInvalid} onClick={() => void submit(false, true)}>
         {tr("บันทึกแล้วกลับ", "Save and leave")}
       </Button>
     </div>}
@@ -1596,12 +1602,12 @@ export default function ConvoFlowPage() {
       setListStale(false);
       const loaded = parseChannels(sources);
       setChannels(loaded);
-      // With a single channel there is nothing to choose.
-      if (selectedScope !== "personal" && loaded.length === 1) setCreateChannel(String(loaded[0].id));
+      if (workspace?.canManageDestinations) setCreateChannel("workspace");
+      else if (workspace && loaded.length === 1) setCreateChannel(String(loaded[0].id));
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [selectedScope, listVersion]);
+  }, [selectedScope, listVersion, workspace]);
 
   useEffect(() => {
     if (!selectedScope || loading || failed || active || deleting !== null) return;
@@ -1644,10 +1650,11 @@ export default function ConvoFlowPage() {
     } finally { setDeleting(null); }
   }
 
-  const needsChannel = !!workspace && !createChannel && !loading && !failed;
+  const delegatedChannel = createChannel === "workspace" ? null : Number(createChannel);
+  const needsChannel = !!workspace && (!createChannel || !channels.length) && !loading && !failed;
 
   if (active) return <Editor initialReviews={initialReviews} initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
-    scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: Number(createChannel) } : undefined) : active.scope}
+    scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: delegatedChannel } : undefined) : active.scope}
     workspaceName={workspace?.name} canManageDestinations={!!workspace?.canManageDestinations}
     onBack={() => { setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
     onSaved={workflow => setWorkflows(previous => [workflow, ...previous.filter(item => item.id !== workflow.id)])} />;
@@ -1657,8 +1664,8 @@ export default function ConvoFlowPage() {
       <h1 className="flex items-center gap-2 text-2xl font-semibold"><WorkflowIcon aria-hidden />ConvoFlow</h1>
       {selectedScope && <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
         {needsChannel && <p id="convoflow-create-reason" className="text-sm text-fg-2">
-          {channels.length ? tr("เลือกช่องทาง LINE ด้านล่างก่อนสร้าง", "Pick a LINE channel below first.")
-            : tr("พื้นที่นี้ยังไม่มีช่องทาง LINE ที่เปิดใช้", "This workspace has no enabled LINE channel yet.")}</p>}
+          {channels.length ? tr("เลือกช่องทางก่อนสร้าง", "Pick a channel first.")
+            : tr("ยังไม่มีช่องทางที่พร้อมใช้งาน", "No active channels available.")}</p>}
         <Button data-viewer-action-bypass={!!workspace} aria-describedby={needsChannel ? "convoflow-create-reason" : undefined}
           disabled={loading || failed || deleting !== null || needsChannel}
           onClick={() => setActive("new")}><Plus size={16} />{tr("สร้าง Workflow", "Create workflow")}</Button>
@@ -1674,16 +1681,18 @@ export default function ConvoFlowPage() {
           {scopes.workspaces.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>
-      {workspace && <label className="grid min-w-0 gap-1 text-sm">{tr("ช่องทางสำหรับ Workflow ใหม่", "Channel for new workflow")}
+      {workspace && <label className="grid min-w-0 gap-1 text-sm">{tr("สิทธิ์จัดการ Workflow ใหม่", "Who can manage new workflows")}
         <select className={control} value={createChannel} disabled={loading || !channels.length}
           onChange={event => setCreateChannel(event.target.value)}>
-          <option value="">{channels.length || loading ? tr("เลือกช่องทาง LINE", "Select a LINE channel") : tr("ไม่มีช่องทางที่เปิดใช้", "No enabled channels")}</option>
-          {channels.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {workspace.canManageDestinations
+            ? <option value="workspace">{tr("เจ้าของพื้นที่เท่านั้น", "Workspace owner only")}</option>
+            : <option value="">{tr("เลือกช่องทาง", "Select a channel")}</option>}
+          {channels.map(item => <option key={item.id} value={item.id}>{tr(`เจ้าของและผู้จัดการ · ${item.name}`, `Owner and managers · ${item.name}`)}</option>)}
         </select>
       </label>}
       {workspace?.canManageDestinations && createChannel &&
         <WorkspaceDestinations key={`${workspace.id}:${createChannel}`} workspaceId={workspace.id}
-          channelId={Number(createChannel)} tr={tr} />}
+          channelId={delegatedChannel} tr={tr} />}
     </div>}
     {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
     {listStale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตรายการไม่สำเร็จ ข้อมูลอาจล้าสมัย", "Refresh failed. Status may be outdated.")}</p>}
@@ -1697,7 +1706,8 @@ export default function ConvoFlowPage() {
           <button disabled={deleting !== null} className="flex min-w-0 flex-1 flex-col items-start justify-between gap-2 px-3 py-3 text-start sm:flex-row sm:items-center hover:bg-hover" onClick={() => setActive(workflow)}>
             <span className="min-w-0 break-words font-medium">{workflow.name}
               {workflow.scope && <span className="block text-xs font-normal text-fg-2">
-                {channels.find(channel => channel.id === workflow.scope?.channelId)?.name ?? tr("ช่องทาง LINE ที่บันทึกไว้", "Saved LINE channel")}
+                {workflow.scope.channelId === null ? tr("เจ้าของพื้นที่เท่านั้น", "Workspace owner only")
+                  : channels.find(channel => channel.id === workflow.scope?.channelId)?.name ?? tr("ช่องทางที่บันทึกไว้", "Saved channel")}
               </span>}
             </span>
             {workflow.activity && <ActivitySummary activity={workflow.activity} locale={locale} tr={tr} />}

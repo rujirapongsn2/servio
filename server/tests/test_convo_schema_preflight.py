@@ -50,9 +50,15 @@ def test_core_upgrade_preflight_and_repeat_install():
             if not attempt:
                 with engine.begin() as conn:
                     conn.exec_driver_sql(f'ALTER TABLE "{schema}".convoflow_jobs DROP COLUMN sources')
+                    conn.exec_driver_sql(f'ALTER TABLE "{schema}".convoflow_runs ALTER COLUMN channel_id SET NOT NULL')
+                    conn.exec_driver_sql(f'ALTER TABLE "{schema}".convohub_whatsapp_messages '
+                                         'DROP CONSTRAINT uq_convohub_whatsapp_messages_request')
                 check = run("-m", "app.schema_preflight")
                 assert check.returncode == 1
-                assert json.loads(check.stdout)["missing_schema"] == ["convoflow_jobs.sources"]
+                assert set(json.loads(check.stdout)["missing_schema"]) == {
+                    "convoflow_jobs.sources", "convoflow_runs.channel_id (must allow NULL)",
+                    "convohub_whatsapp_messages.unique(channel_id, request_id)",
+                }
     finally:
         with engine.begin() as conn:
             conn.execute(DropSchema(schema, cascade=True))

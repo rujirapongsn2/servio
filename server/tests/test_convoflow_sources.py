@@ -628,3 +628,71 @@ def test_each_citation_links_to_its_own_whatsapp_number(shop):
         "whatsapp:1": "/admin/convohub?whatsapp_channel_id=5&thread_id=11&message_id=1",
         "whatsapp:3": "/admin/convohub?whatsapp_channel_id=5&thread_id=11&message_id=3",
     }
+
+
+@pytest.mark.parametrize("account", [WHATSAPP, WEB])
+def test_workspace_without_line_owns_flow_and_delegates_separately(shop, account, monkeypatch):
+    cite_everything(monkeypatch)
+    api, actor, get_db = shop
+    with get_db() as db:
+        db.delete(db.get(WorkspaceChannel, 1))
+        if account == WEB:
+            db.add(WorkspaceAccess(channel_id=WEB, user_id=3, role="manager"))
+    payload = flow({"kind": "accounts", "channel_ids": [account]}, channel=None,
+                   extra=SUMMARY, edges=SUMMARY_EDGES)
+    created = api.post(WORKFLOWS, json=payload)
+    assert created.status_code == 201, created.text
+    assert created.json()["channel_id"] is None
+    path = f"{WORKFLOWS}/{created.json()['id']}"
+    run = api.post(path + "/runs", json={"revision": 1}).json()
+    assert run["status"] == "succeeded" and run["channel"] == "Shop A"
+    artifact = f"{path}/runs/{run['id']}/artifacts/md"
+    assert api.get(artifact).status_code == 200
+    assert api.get(path + "/artifacts").json()["items"][0]["run_id"] == run["id"]
+    assert api.get(path + "/runs").json()[0]["id"] == run["id"]
+    assert api.put(path + "/schedule", json={"enabled": True, "local_time": "19:01", "revision": 1}).is_success
+    due = CLOCK + timedelta(minutes=1)
+    convoflow_worker.enqueue_due(due)
+    convoflow_worker.process(convoflow_worker.claim(due))
+    assert api.get(path + "/schedule").json()["last"]["status"] == "succeeded"
+    assert len(api.get(WORKFLOWS, params={"workspace_id": WORKSPACE}).json()) == 1
+    actor[0] = "manager"
+    assert api.get(WORKFLOWS, params={"workspace_id": WORKSPACE}).json() == []
+    assert api.post(WORKFLOWS, json=payload).status_code == 404
+    assert api.get(path + "/runs/latest").status_code == 404
+    assert api.get(artifact).status_code == 404
+    assert account in [a["id"] for a in api.get(URL + "/sources?workspace_id=11").json()]
+    delegated = api.post(WORKFLOWS, json={**payload, "channel_id": account})
+    assert delegated.status_code == 201, delegated.text
+    delegated_path = f"{WORKFLOWS}/{delegated.json()['id']}"
+    assert api.post(delegated_path + "/runs", json={"revision": 1}).json()["status"] == "succeeded"
+    with get_db() as db:
+        db.get(WorkspaceAccess, (account, 3)).role = "operator"
+    assert api.get(delegated_path + "/runs").status_code == 404
+
+
+def test_workspace_destinations_are_independent_from_channel_grants(shop, monkeypatch):
+    api, actor, get_db = shop
+    cite_everything(monkeypatch)
+    payload = reporting_flow(api, get_db, {"kind": "accounts", "channel_ids": [WHATSAPP]})
+    payload["channel_id"] = None
+    path = f"{URL}/workspaces/{WORKSPACE}/destinations"
+    integrations = f"{URL}/integrations?workspace_id={WORKSPACE}"
+    assert api.get(integrations).json() == []
+    assert api.post(WORKFLOWS, json=payload).status_code == 409
+    assert api.put(path + "/9").status_code == 204
+    assert api.get(integrations).json()[0]["id"] == 9
+    assert api.get(path).json()[0]["granted"]
+    assert api.get(integrations + f"&channel_id={WHATSAPP}").json() == []
+    actor[0] = "manager"
+    assert api.get(integrations).status_code == 404
+    assert api.delete(path + "/9").status_code == 404
+    actor[0] = "owner"
+    created = api.post(WORKFLOWS, json=payload)
+    assert created.status_code == 201, created.text
+    runs = f"{WORKFLOWS}/{created.json()['id']}/runs"
+    run = api.post(runs, json={"revision": 1}).json()
+    assert run["status"] == "succeeded"
+    assert api.delete(path + "/9").status_code == 204
+    assert api.post(f"{runs}/{run['id']}/deliver").status_code == 409
+    assert api.get(integrations + "&channel_id=1").json()[0]["id"] == 9
