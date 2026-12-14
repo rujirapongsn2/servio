@@ -34,7 +34,7 @@ export function ConditionSettings({ minimum, conditions, upstream, title, onChan
     </div>
     <label className="grid gap-1">
       {tr("วิธีรวมเงื่อนไข", "Combine conditions")}
-      <select className={control} disabled={linked && group.operator === "switch"} value={group.operator}
+      <select className={control} title={linked ? tr("ถอดสายออกก่อนเปลี่ยนชนิดกิ่ง", "Disconnect outputs to change branch type") : undefined} disabled={linked && group.operator === "switch"} value={group.operator}
         onChange={event => onChange({ ...group, operator: event.target.value as ConditionGroup["operator"] })}>
         <option value="all">{tr("ผ่านทุกเงื่อนไข (AND)", "All conditions (AND)")}</option>
         <option disabled={linked} value="switch">{tr("ทางแรกที่ตรง (Switch)", "First match (Switch)")}</option>

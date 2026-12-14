@@ -16,6 +16,7 @@ import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 
 import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
+import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
 import { channelTypeName, publishBlockerCopy, useSourcePreview, WorkspaceSourcePicker, type PreviewState } from "./SourcePicker";
@@ -138,7 +139,7 @@ function stepPurpose(kind: StepKind, tr: Translate) {
   switch (kind) {
     case "manual": return tr("เริ่ม workflow เมื่อกดรัน", "Starts when you press Run");
     case "source": return tr("เลือกแหล่งบทสนทนา", "Select conversation sources");
-    case "window": return tr("กำหนดช่วงเวลาย้อนหลัง", "Sets how far back to look");
+    case "window": return tr("เลือกช่วงข้อมูล", "Select the data window");
     case "keyword": return tr("คัดเฉพาะข้อความที่มีคำที่กำหนด", "Keeps messages with chosen words");
     case "semantic": return tr("ให้ AI ตอบว่าบทสนทนาตรงเกณฑ์หรือไม่", "AI answers whether a conversation meets your criterion");
     case "choice": return tr("ให้ AI แยกบทสนทนาเป็นหลายกลุ่ม", "AI sorts conversations into groups");
@@ -361,6 +362,7 @@ function Coverage({ coverage, tr }: { coverage: RunOutput["logic"][number]["cove
     budget: tr("เกินเวลา/จำนวนครั้ง", "AI limit reached"),
     context: tr("ข้อความไม่ครบหรือยาวเกิน", "Missing or truncated text"),
     model_error: tr("AI ขัดข้อง", "AI error"),
+    missing_identity_or_field: tr("ขาดรหัสหรือข้อมูลสำหรับประเมิน", "Missing identity or field"),
     no_permission: tr("ไม่มีสิทธิ์อ่านบัญชี", "No access to the account"),
     inactive: tr("บัญชีหยุดใช้งาน", "Account inactive"),
     not_found: tr("ไม่พบบัญชี", "Account not found"),
@@ -610,7 +612,7 @@ function KeywordSettings({ step, update, tr }: { step: Extract<Step, { kind: "ke
       <select className={control} value={step.match}
         onChange={event => update({ ...step, match: event.target.value === "all" ? "all" : "any" })}>
         <option value="any">{tr("อย่างน้อยหนึ่งคำ", "Any keyword")}</option>
-        <option value="all">{tr("ทุกคำ", "All keywords")}</option>
+        <option value="all">{tr("ทุกคำในข้อความเดียว", "All keywords in one message")}</option>
       </select>
     </label>
   </>;
@@ -1098,7 +1100,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         status: stepState?.phase === "running" ? "running" : stepResult?.progress.status
           ?? visibleExecution?.nodes.get(item.id)?.status ?? (visibleExecution ? "pending" : undefined),
         roomCounts: stepLogic ? Object.fromEntries(stepLogic.branches.map(branch => [branch.key, branch.rooms])) : undefined,
-        detail: item.kind === "window" ? tr(`ย้อนหลัง ${item.days} วัน`, `Last ${item.days} ${item.days === 1 ? "day" : "days"}`)
+        detail: item.kind === "window" ? periodLabel(item, tr)
           : item.kind === "source" ? sourceDetail(item, channels, tr)
           : item.kind === "keyword" ? item.words.join(", ")
           : item.kind === "semantic" ? item.rule
@@ -1173,7 +1175,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         </span>
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
-        {saved && <ScheduleSettings initialReviews={initialReviews} key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
+        {saved && <ScheduleSettings windowStep={definition.nodes.find(n => n.kind === "window")} initialReviews={initialReviews} key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
           scoped={!!scope} disabled={busy || dirty} hasAction={!!actionStep} destination={destination?.name}
           date={date} locale={locale} tr={tr} onStatus={setScheduleStatus}
           onRun={id => {
@@ -1407,11 +1409,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           {handle && ` · ${nodeBranchName(node, handle, tr)}`}</Button>)}
         {noInputReason && <p className="text-xs text-amber-800 dark:text-amber-300">{noInputReason}</p>}
         {step?.kind === "source" && <SourceSettings key={scope ? step.id : selectedChannel(step)?.channelId ?? "none"} step={step} update={update} channels={channels} tr={tr} scope={scope} preview={sourcePreview} />}
-        {step?.kind === "window" && <label className="grid gap-1">{tr("ย้อนหลัง", "Lookback")}
-          <select className={control} value={step.days} onChange={event => update({ ...step, days: event.target.value === "7" ? 7 : 1 })}>
-            <option value={1}>{tr("1 วัน", "1 day")}</option><option value={7}>{tr("7 วัน", "7 days")}</option>
-          </select>
-        </label>}
+        {step?.kind === "window" && <WindowSettings step={step} workflowId={dirty ? undefined : savedId} update={update} tr={tr} locale={locale} />}
         {step?.kind === "keyword" && <>
           <KeywordSettings key={step.id} step={step} update={update} tr={tr} />
           {!step.words.length && <p className="text-xs text-fg-2">{tr("ถ้าเว้นว่าง ข้อความทั้งหมดจะผ่านตัวกรองนี้", "With no keywords, all messages pass this filter.")}</p>}
@@ -1518,7 +1516,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
       </div>
       {oldRun && <p className="text-sm text-fg-2">{tr("ผลนี้มาจาก Workflow ฉบับที่ระบุด้านล่าง", "This result belongs to the revision shown below.")}</p>}
       <p className="text-sm text-fg-2">{lastRun.channel} · {tr(`พบ ${lastRun.count} ข้อความ`, `${lastRun.count} matching messages`)} · {date(lastRun.at)}</p>
-      <p className="text-xs text-fg-2">{date(lastRun.startAt)} – {date(lastRun.at)} · {tr("ฉบับ", "Revision")} {lastRun.revision}</p>
+      <p className="text-xs text-fg-2">{windowLabel(lastRun.startAt, lastRun.endAt, lastRun.timezone, locale)} · {tr("ฉบับ", "Revision")} {lastRun.revision}</p>
       {lastRun.messages.length < lastRun.count && <p className="text-xs text-fg-2">{tr(`แสดงตัวอย่าง ${lastRun.messages.length} จาก ${lastRun.count} ข้อความ`, `Previewing ${lastRun.messages.length} of ${lastRun.count} messages`)}</p>}
       {lastRun.logic.length > 0 && <div className="grid gap-2">
         {lastRun.logic.map(node => <div key={node.id} className="grid gap-1 rounded-lg border border-border p-2">
@@ -1545,7 +1543,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
               variant={branchFilter?.node === node.id && branchFilter.branch === outcome.key ? "primary" : "outline"}
               onClick={() => setBranchFilter({ node: node.id, branch: outcome.key, ids: outcome.ids })}>
               {outcome.label ?? (node.conditionGroup ? conditionOutcomeName(outcome.key, tr) : branchName(outcome.key, tr))}
-              {" · "}{tr(`${outcome.rooms} ห้อง`, `${outcome.rooms} ${outcome.rooms === 1 ? "conversation" : "conversations"}`)}
+              {" · "}{node.scope === "message" ? tr(`${outcome.count} ข้อความ`, `${outcome.count} messages`) : tr(`${outcome.rooms} ห้อง`, `${outcome.rooms} ${outcome.rooms === 1 ? "conversation" : "conversations"}`)}
             </Button>)}
           </div>}
         </div>)}

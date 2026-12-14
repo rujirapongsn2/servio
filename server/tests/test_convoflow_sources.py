@@ -698,7 +698,7 @@ def test_workspace_destinations_are_independent_from_channel_grants(shop, monkey
     assert api.get(integrations + "&channel_id=1").json()[0]["id"] == 9
 
 
-def scoped_run(api, condition, window=None):
+def scoped_run(api, condition, window=None, *, repeat=False):
     body = flow({"kind": "workspace", "membership": "include_new"},
                 extra=[condition], edges=[{"source": "keyword", "target": "both"}])
     if window:
@@ -708,6 +708,11 @@ def scoped_run(api, condition, window=None):
     path = f"{WORKFLOWS}/{saved.json()['id']}/runs"
     result = api.post(path, json={"revision": 1})
     assert result.status_code == 201, result.text
+    if repeat:
+        replay = api.post(path, json={"revision": 1})
+        assert replay.status_code == 201
+        for key in ("logic", "messages", "matched_count", "start_at", "end_at"):
+            assert replay.json()[key] == result.json()[key]
     return result.json()
 
 
@@ -756,3 +761,78 @@ def test_not_and_compares_filter_before_summary(shop, monkeypatch):
                                              {"source": "both", "target": "summary", "branch": "true"}]))
     run = api.post(f"{WORKFLOWS}/{created.json()['id']}/runs", json={"revision": 1}).json()
     assert run["logic"][1]["summary"]["points"][0]["message_ids"] == ["whatsapp:1"]
+
+
+def test_t06_yesterday_at_eight_bangkok_includes_start_only(shop, monkeypatch):
+    api, _, factory = shop
+    now = CLOCK.replace(hour=1)
+    monkeypatch.setattr(convoflow, "now_utc", lambda: now)
+    end = now - timedelta(hours=8)
+    with factory() as db:
+        db.add(message(21, 12, end - timedelta(days=1), "สั่งซื้อ 2 ชิ้น"))
+        db.add(message(22, 12, end, "ยกเลิกนัด"))
+        db.add(message(23, 12, end - timedelta(days=1, microseconds=1), "ยกเลิกนัด"))
+    for scope in ("conversation", "dataset"):
+        run = scoped_run(api, {**DATASET, "scope": scope}, {"period":"yesterday"}, repeat=True)
+        assert [m["id"] for m in run["messages"]] == ["whatsapp:3", 21]
+        assert run["logic"][0]["branches"][0]["selected"] == (scope == "dataset")
+        assert run["end_at"].startswith("2026-11-25T17:00")
+
+
+@pytest.mark.parametrize("period,instant,start,end", [
+    ("yesterday", "2026-03-09T12", "2026-03-08T05", "2026-03-09T04"),
+    ("yesterday", "2026-11-02T12", "2026-11-01T04", "2026-11-02T05"),
+    ("rolling", "2026-11-02T12", "2026-11-01T12", "2026-11-02T12"),
+    ("today", "2026-11-02T12", "2026-11-02T05", "2026-11-02T12"),
+    ("last_week", "2026-11-02T12", "2026-10-26T04", "2026-11-02T05"),
+    ("this_week", "2026-11-04T12", "2026-11-02T05", "2026-11-04T12"),
+    ("last_month", "2026-01-02T12", "2025-12-01T05", "2026-01-01T05"),
+    ("this_month", "2026-11-02T12", "2026-11-01T04", "2026-11-02T12"),
+])
+def test_business_windows_across_dst_and_year(period, instant, start, end):
+    from datetime import datetime
+    window = convoflow.Window(id="window", kind="window", x=0, y=0, timezone="America/New_York", period=period)
+    assert window.bounds(datetime.fromisoformat(instant)) == (datetime.fromisoformat(start), datetime.fromisoformat(end))
+
+
+def test_custom_preview_and_last_success(shop, monkeypatch):
+    api, _, _ = shop
+    body = flow({"kind": "workspace", "membership": "include_new"})
+    window = body["definition"]["nodes"][2]
+    window.update(period="custom", start="2026-11-26T00:00", end="2026-11-27T00:00")
+    path = URL + "/windows/preview"
+    assert api.post(path, json={"window":window}).json()["start"].startswith("2026-11-25T17:00")
+    assert api.post(path, json={"window":{**window, "timezone":"Unknown/Zone"}}).status_code == 422
+    for start in ("2026-03-08T02:30", "2026-11-01T01:30", "2026-11-28T00:00"):
+        assert api.post(path, json={"window":{**window, "timezone":"America/New_York", "start":start}}).status_code == 422
+    window.update(period="since_success", start=None, end=None)
+    saved = api.post(WORKFLOWS, json=body).json()
+    runs = f"{WORKFLOWS}/{saved['id']}/runs"
+    first = api.post(runs, json={"revision":1}).json()
+    assert first["matched_count"] == 5
+    monkeypatch.setattr(convoflow, "now_utc", lambda: CLOCK + timedelta(hours=2))
+    second = api.post(runs, json={"revision":1}).json()
+    assert second["start_at"] == first["at"]
+    assert [row["id"] for row in second["messages"]] == ["whatsapp:4"]
+
+
+def test_schedule_preview_and_worker_agree_on_yesterday(shop):
+    api, _, factory = shop
+    body = flow({"kind":"workspace","membership":"include_new"}, extra=[{**DATASET,"scope":"conversation"}],
+                edges=[{"source":"keyword","target":"both"}])
+    window = body["definition"]["nodes"][2]
+    window.update(period="yesterday")
+    key = api.post(WORKFLOWS, json=body).json()["id"]
+    schedule = {"enabled":True,"local_time":"08:00","revision":1}
+    bounds = api.post(f"{URL}/windows/preview?workflow_id={key}", json={"window":window,"schedule":schedule}).json()
+    assert api.put(f"{WORKFLOWS}/{key}/schedule", json=schedule).status_code == 200
+    due = CLOCK + timedelta(hours=13)
+    convoflow_worker.enqueue_due(due)
+    while (batch := convoflow_worker.claim(due)) is not None:
+        convoflow_worker.process(batch)
+    with factory() as db:
+        job = db.scalar(select(Job))
+        assert job.status == "succeeded"
+        info = convoflow.run_info(db, "owner", db.get(convoflow.Run, job.run_id))
+        assert (info["start_at"], info["end_at"]) == (bounds["start"], bounds["end"])
+        assert not info["logic"][0]["branches"][0]["selected"]

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import Annotated, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
@@ -150,6 +151,51 @@ class Source(Step):
 class Window(Step):
     kind: Literal["window"]
     days: Literal[1, 7] = 1
+    period: Literal["rolling", "today", "yesterday", "this_week", "last_week", "this_month",
+                    "last_month", "since_success", "custom"] = "rolling"
+    timezone: str = Field(default="Asia/Bangkok", max_length=64)
+    start: str | None = Field(None, max_length=40)
+    end: str | None = Field(None, max_length=40)
+
+    @model_validator(mode="after")
+    def valid_range(self):
+        ScheduleInput.known_timezone(self.timezone)
+        if self.period == "custom":
+            if not self.start or not self.end or self.instant(self.start) >= self.instant(self.end):
+                raise ValueError("Enter a start before the exclusive end.")
+        return self
+
+    def instant(self, value):
+        local = datetime.fromisoformat(value)
+        if local.tzinfo is None:
+            zone = ZoneInfo(self.timezone)
+            local = local.replace(tzinfo=zone)
+            if local.utcoffset() != local.replace(fold=1).utcoffset():
+                raise ValueError("Ambiguous or missing local time. Supply an explicit UTC offset.")
+        return local.astimezone(timezone.utc).replace(tzinfo=None)
+
+    def bounds(self, now, previous=None):
+        """UTC naive [start, end). Calendar arithmetic is local, rolling arithmetic is UTC."""
+        if self.period == "rolling":
+            return now - timedelta(days=self.days), now
+        if self.period == "since_success":
+            return previous or now - timedelta(days=1), now
+        if self.period == "custom":
+            return self.instant(self.start), self.instant(self.end)
+        local = now.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(self.timezone))
+        day = local.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+        start, end = day, local
+        if self.period == "yesterday":
+            start, end = day - timedelta(days=1), day
+        elif self.period in ("this_week", "last_week"):
+            start = day - timedelta(days=day.weekday())
+            if self.period == "last_week":
+                start, end = start - timedelta(days=7), start
+        elif self.period in ("this_month", "last_month"):
+            start = day.replace(day=1)
+            if self.period == "last_month":
+                start, end = (start - timedelta(days=1)).replace(day=1), start
+        return tuple(t.astimezone(timezone.utc).replace(tzinfo=None) for t in (start, end))
 
 
 class Keywords(Step):
@@ -987,7 +1033,35 @@ class BatchClaim:
         return job
 
 
-def scheduled_ranges(db, job, duration):
+def previous_success(db, workflow, window, now, *, scheduled=False):
+    if window.period != "since_success" or workflow is None:
+        return None
+    query = select(Run.at, Run.matched_count, Run.logic).outerjoin(Job, Job.run_id == Run.id).where(
+        Run.workflow_id == workflow.id, Run.revision == workflow.revision, Run.at < now,
+        Job.status == "succeeded" if scheduled else Job.id.is_(None),
+    ).order_by(Run.at.desc()).execution_options(yield_per=20)
+    for at, count, logic in db.execute(query):
+        if processing_status(count, logic) == "succeeded":
+            return at
+    return None
+
+
+@router.post("/windows/preview")
+def preview_window(window: Window, schedule: ScheduleInput | None = None, workflow_id: int | None = None, user: str = Depends(require_editor)):
+    now = now_utc()
+    with get_db() as db:
+        workflow = owned(db, user, workflow_id, write=True) if workflow_id else None
+        if schedule:
+            now = next_occurrence(schedule, now)
+        previous = previous_success(db, workflow, window, now, scheduled=schedule is not None)
+        start, end = window.bounds(now, previous)
+        return {"start": utc_string(start), "end": utc_string(end), "timezone": window.timezone,
+                "first": window.period == "since_success" and previous is None}
+
+
+def scheduled_ranges(db, job, window, previous=None):
+    if job.sources and job.sources.get("ranges"):
+        return [tuple(datetime.fromisoformat(t) for t in pair) for pair in job.sources["ranges"]]
     ends = []
     if job.slot_reason == "coalesce":
         ends = list(db.scalars(select(Job.due_at).where(
@@ -995,10 +1069,11 @@ def scheduled_ranges(db, job, duration):
             Job.merged_into_at == job.due_at, Job.status == "merged",
         ).order_by(Job.due_at)))
     ranges = []
-    for end in [*ends, job.due_at]:
-        start = end - duration
+    for due in [*ends, job.due_at]:
+        start, end = window.bounds(due, previous)
         if ranges and ranges[-1][1] >= start:
-            start = ranges.pop()[0]
+            left, right = ranges.pop()
+            start, end = min(start, left), max(end, right)
         ranges.append((start, end))
     return ranges
 
@@ -1458,8 +1533,12 @@ def run_info(db: Session, user: str, row: Run) -> dict:
     receipt = db.get(Delivery, row.id)
     receipt_status = current_delivery_status(receipt) if receipt else None
     completed = {node["node_id"]: completed_node(node) for node in row.logic}
+    window = next(n for n in row.definition["nodes"] if n["kind"] == "window")
+    ranges = (row.sources or {}).get("ranges")
+    end = datetime.fromisoformat(ranges[-1][1]) if ranges else row.at
     return {
         "id": row.id, "actor_id": row.actor_id, "revision": row.revision, "at": utc_string(row.at), "start_at": utc_string(row.start_at),
+        "end_at": utc_string(end), "timezone": window.get("timezone", "Asia/Bangkok"),
         "matched_count": row.matched_count, "channel": channel.name,
         "status": processing_status(row.matched_count, row.logic),
         "logic": visible_node_results(row, visible, receipt_status),
@@ -1629,7 +1708,8 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         progress(source.id, "running", [])
         progress(source.id, *(completed_node(entry) if entry else ("succeeded", [])))
         progress(window.id, "running", [])
-        start = now - timedelta(days=window.days)
+        previous = previous_success(db, workflow, window, now, scheduled=bool(claim))
+        start, end = window.bounds(now, previous)
         if keyword:
             # The query applies both filters together. With a keyword node, it owns the query.
             progress(window.id, "succeeded", [])
@@ -1637,11 +1717,14 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         authorized_id = principal(db, user).id
         workflow_key, revision, snapshot, name = workflow.id, workflow.revision, workflow.definition, workflow.name
         if claim:
-            ranges = scheduled_ranges(db, job, timedelta(days=window.days))
-            start = ranges[0][0]
+            ranges = scheduled_ranges(db, job, window, previous)
+            start, end = ranges[0][0], ranges[-1][1]
+            if window.period != "rolling":
+                record = {**record, "ranges": [[a.isoformat(), b.isoformat()] for a, b in ranges]}
+                job.sources = record
             page_count, total = frozen_pages(db, job, messages, ranges, keyword)
         else:
-            ids = read_matches(db, messages, start, now, keyword)
+            ids = read_matches(db, messages, start, end, keyword)
             total = len(ids)
 
     compact = total > TRACE_LIMIT
@@ -1700,6 +1783,8 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             verify_action(db, user, definition, scope)
         if principal(db, user).id != authorized_id:
             raise HTTPException(403, "Run authority changed.")
+        if not claim and window.period != "rolling":
+            record = {**record, "ranges": [[start.isoformat(), end.isoformat()]]}
         row = Run(workflow_id=workflow_key, actor_id=authorized_id, revision=revision, definition=snapshot,
                   at=now, start_at=start, channel_id=scope.channel_id if scope else source.channel_id,
                   thread_id=None if scope else source.thread_id, sources=record,
@@ -1828,14 +1913,14 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             raise HTTPException(409, {"code": "upstream_required", "node_id": found.node_id})
         authorized_id = principal(db, user).id
         revision, name = workflow.revision, workflow.name
-        start = now - timedelta(days=window.days)
+        start, end = window.bounds(now, previous_success(db, workflow, window, now))
         entry = None
         if isinstance(found, Skipped):
             branches = [] if isinstance(node, (Summary, Action)) else [
                 {"key": key, "selected": False, "room_count": 0, "message_ids": []} for key in branches_for(node)]
             entry = {"node_id": node.id, "kind": node.kind, "input_count": 0, "skipped": True, "branches": branches}
         elif not isinstance(node, LOGIC_TYPES):
-            count, room_count = messages.counts(db, filters(start, now, keyword if isinstance(node, Keywords) else None))
+            count, room_count = messages.counts(db, filters(start, end, keyword if isinstance(node, Keywords) else None))
             entry = {"node_id": node.id, "kind": node.kind, "input_count": count, "room_count": room_count,
                      "skipped": False, "branches": []}
         elif isinstance(node, Action):
@@ -1846,7 +1931,7 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             if isinstance(found, Upstream):
                 ids = next(item["message_ids"] for item in found.entry["branches"] if item["key"] == found.branch)
             else:
-                ids = read_matches(db, messages, start, now, keyword)
+                ids = read_matches(db, messages, start, end, keyword)
             rooms, excerpts, hits, facts, context_rows = load_rooms(db, messages, ids, [node])
 
     if entry is None:

@@ -6,6 +6,7 @@ import { CalendarClock, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { id, jobStatus, missedPolicy, type MissedPolicy, runLabel, runTone, scheduleRows } from "./model";
 import { isRow } from "@/lib/convohub-inbox";
+import { WindowPreview, type WindowStep } from "./WindowSettings";
 import { workflowRequest } from "@/lib/team-workflow";
 
 const commonZones: [string, string, string][] = [
@@ -120,8 +121,8 @@ function parseSchedule(value: unknown) {
   return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last, checkedAt, ...history };
 }
 
-export function ScheduleSettings({ initialReviews, workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
-  initialReviews: boolean; workflowId: number; revision: number; scoped: boolean; disabled: boolean; hasAction: boolean; destination?: string;
+export function ScheduleSettings({ windowStep, initialReviews, workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
+  windowStep?: WindowStep; initialReviews: boolean; workflowId: number; revision: number; scoped: boolean; disabled: boolean; hasAction: boolean; destination?: string;
   date: (value: string) => string; locale: string; tr: Translate; onRun: (id: number) => void; onStatus: (status: ScheduleStatus) => void;
 }) {
   const path = `/convoflow/workflows/${workflowId}/schedule`;
@@ -333,6 +334,8 @@ export function ScheduleSettings({ initialReviews, workflowId, revision, scoped,
         {destination ? tr(`ส่งรายงานไปที่ ${destination} ในแต่ละรอบ`, `Send the report to ${destination} on each run`)
           : tr("ส่งรายงานในแต่ละรอบ", "Send the report on each run")}
       </label>}
+      {windowStep && schedule.enabled && <WindowPreview step={windowStep} workflowId={workflowId}
+        schedule={{ ...schedule, revision }} locale={locale} tr={tr} />}
       <Button data-viewer-action-bypass={scoped} className="w-fit" disabled={!schedule.local_time || !schedule.timezone.trim()}
         onClick={() => void save()}>{tr("บันทึกตารางเวลา", "Save schedule")}</Button>
     </fieldset>

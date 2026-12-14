@@ -1,5 +1,6 @@
 import { isRow } from "@/lib/convohub-inbox";
 
+export const periods = ["rolling", "today", "yesterday", "this_week", "last_week", "this_month", "last_month", "since_success", "custom"] as const;
 export type StepKind = "manual" | "source" | "window" | "keyword" | "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts";
 type StepBase = { id: string; x: number; y: number };
 export type ChoiceOption = { key: string; label: string; criterion: string };
@@ -36,7 +37,7 @@ export type MessageKey = number | string;
 export type Step = StepBase & (
   | { kind: "manual" }
   | { kind: "source"; channel_id: number | null; thread_id: number | null; selection: SourceSelection | null }
-  | { kind: "window"; days: 1 | 7 }
+  | { kind: "window"; days: 1 | 7; period: typeof periods[number]; timezone: string; start?: string; end?: string }
   | { kind: "keyword"; words: string[]; match: "any" | "all" }
   | { kind: "semantic"; rule: string }
   | { kind: "choice"; decision: ChoiceDecision | null }
@@ -449,7 +450,14 @@ function parseStep(value: unknown): Step {
       }
       break;
     case "window":
-      if (value.days === 1 || value.days === 7) return { ...base, kind, days: value.days };
+      if (value.days === 1 || value.days === 7) {
+        const period = periods.find(p => p === (value.period ?? "rolling"));
+        if (!period) throw new Error("Invalid window");
+        return { ...base, kind, days: value.days, period,
+          timezone: typeof value.timezone === "string" ? value.timezone : "Asia/Bangkok",
+          start: typeof value.start === "string" ? value.start : undefined,
+          end: typeof value.end === "string" ? value.end : undefined };
+      }
       break;
     case "keyword":
       if (Array.isArray(value.words) && value.words.every((word: unknown): word is string => typeof word === "string")
@@ -583,7 +591,8 @@ export function parseRun(value: unknown) {
   const logic = Array.isArray(value.logic) ? value.logic.map(parseLogic) : [];
   const progress = Array.isArray(value.node_progress) ? value.node_progress.map(parseNodeProgress) : [];
   return { logic, progress, status: typeof value.status === "string" ? value.status : "unknown", id: value.id, revision: value.revision, count: value.matched_count,
-    at: value.at, startAt: value.start_at, channel: value.channel, messages };
+    at: value.at, startAt: value.start_at, endAt: typeof value.end_at === "string" ? value.end_at : value.at,
+    timezone: typeof value.timezone === "string" ? value.timezone : "Asia/Bangkok", channel: value.channel, messages };
 }
 
 type SummaryStatus = "ready" | "no_evidence" | "unavailable" | "invalid_response" | "source_unavailable";
@@ -843,7 +852,7 @@ export function newStep(kind: StepKind, nodes: Step[] = [], heights: Partial<Rec
   switch (kind) {
     case "manual": return { ...base, kind };
     case "source": return { ...base, kind, channel_id: null, thread_id: null, selection: null };
-    case "window": return { ...base, kind, days: 1 };
+    case "window": return { ...base, kind, days: 1, period: "rolling", timezone: "Asia/Bangkok" };
     case "keyword": return { ...base, kind, words: [], match: "any" };
     case "semantic": return { ...base, kind, rule: "" };
     case "choice": return { ...base, kind, decision: null };

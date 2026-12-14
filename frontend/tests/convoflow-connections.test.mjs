@@ -180,3 +180,22 @@ test("large branches use exact counts independently of the evidence preview", ()
   assert.equal(run.logic[0].branches[0].count, 1000000);
   assert.deepEqual(run.logic[0].branches[0].ids, [1, 2]);
 });
+
+test("scope and calendar survive editing and legacy conditions remain dataset-wide", () => {
+  const definition = graph([step("window", "w", {days:1}), step("condition", "c", {minimum:1})]);
+  const parse = () => model.parseWorkflow({id:1, name:"Report", revision:1, definition}).definition.nodes;
+  const [time, legacy] = parse();
+  assert.equal(legacy.scope, "dataset");
+  assert.equal(time.period, "rolling");
+  Object.assign(definition.nodes[0], {period:"yesterday", timezone:"Asia/Bangkok"});
+  Object.assign(definition.nodes[1], {scope:"message", conditions:{operator:"switch",rules:[
+    {kind:"compare", field:"sender", op:"eq", value:"ai", negate:true}, {kind:"count",minimum:3},
+  ]}});
+  const [calendar, condition] = parse();
+  assert.equal(calendar.period, "yesterday");
+  assert.equal(condition.scope, "message");
+  assert.deepEqual(nodeOutputs(condition), ["case_1","case_2","default"]);
+  assert.equal(condition.conditions.rules[0].negate, true);
+  definition.nodes[1].scope = "unknown";
+  assert.throws(parse);
+});
