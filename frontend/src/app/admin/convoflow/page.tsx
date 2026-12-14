@@ -17,7 +17,7 @@ import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
-import { ProposalReview, ExtractionSettings } from "./BusinessReview";
+import { BusinessQueue, ProposalReview, ExtractionSettings } from "./BusinessReview";
 import { ProcessingSettings } from "./ProcessingSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
@@ -1015,6 +1015,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   }
 
   function stepActions(item: Step) {
+    const wholeOrderRun = definition.nodes.some(n=>n.kind==="table" && n.field.startsWith("order_")) ||
+      (item.kind==="condition" && item.scope==="order");
     return <>
       <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy} onClick={removeSelected}
         aria-label={tr("ลบขั้นตอน", "Delete node")} title={tr("ลบขั้นตอน", "Delete node")}><Trash2 aria-hidden /></Button>
@@ -1022,8 +1024,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy || !!duplicateBlocked}
           onClick={() => duplicateNode(item)} aria-label={tr("ทำสำเนา", "Duplicate")} title={tr("ทำสำเนา", "Duplicate")}><Copy aria-hidden /></Button>
       </span>
-      <span title={item.kind === "merge" ? tr("รันทั้งกราฟเพื่อรวมกิ่ง","Run the full graph to merge") : item.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
-        <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || item.kind === "artifacts" || item.kind === "merge"}
+      <span title={wholeOrderRun ? tr("รันทั้งกราฟเพื่อคำนวณยอดที่อนุมัติ","Run the whole graph for approved orders") : item.kind === "merge" ? tr("รันทั้งกราฟเพื่อรวมกิ่ง","Run the full graph to merge") : item.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
+        <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || wholeOrderRun || item.kind === "artifacts" || item.kind === "merge"}
           onClick={() => requestStep(item.id)} aria-label={tr("รันขั้นนี้", "Run step")} title={tr("รันขั้นนี้", "Run step")}>
           {selectedStep?.phase === "running" ? <LoaderCircle className="motion-safe:animate-spin" aria-hidden /> : <Play aria-hidden />}
           {tr("รันขั้นนี้", "Run step")}
@@ -1473,8 +1475,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         {step?.kind === "condition" && <>
           <label className="grid gap-1">{tr("ประเมินแยกตาม", "Evaluate per")}
             <select className={control} value={step.scope} onChange={e => update({...step, scope:e.target.value as typeof step.scope})}>
-              {conditionScopes.map(scope => <option key={scope} value={scope} disabled={scope === "order"}>
-                {tr({conversation:"ห้องสนทนา",message:"ข้อความ",customer:"ลูกค้าในบัญชี",channel:"บัญชีช่องทาง",dataset:"ข้อมูลทั้งชุด",order:"คำสั่งซื้อ (รอ P4)"}[scope], scope)}
+              {conditionScopes.map(scope => <option key={scope} value={scope}>
+                {tr({conversation:"ห้องสนทนา",message:"ข้อความ",customer:"ลูกค้าในบัญชี",channel:"บัญชีช่องทาง",dataset:"ข้อมูลทั้งชุด",order:"คำสั่งซื้อ"}[scope], scope)}
               </option>)}
             </select>
           </label>
@@ -1562,9 +1564,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         }}>{tr("ดูสถานะบน Canvas", "View execution on canvas")}</Button>}
       </div>
       {oldRun && <p className="text-sm text-fg-2">{tr("ผลนี้มาจาก Workflow ฉบับที่ระบุด้านล่าง", "This result belongs to the revision shown below.")}</p>}
-      <p className="text-sm text-fg-2">{lastRun.channel} · {tr(`พบ ${lastRun.count} ข้อความ`, `${lastRun.count} matching messages`)} · {date(lastRun.at)}</p>
+      <p className="text-sm text-fg-2">{lastRun.channel} · {lastRun.orders ? tr(`${lastRun.count} คำสั่งซื้อ`,`${lastRun.count} orders`) : tr(`พบ ${lastRun.count} ข้อความ`, `${lastRun.count} matching messages`)} · {date(lastRun.at)}</p>
       <p className="text-xs text-fg-2">{windowLabel(lastRun.startAt, lastRun.endAt, lastRun.timezone, locale)} · {tr("ฉบับ", "Revision")} {lastRun.revision}</p>
-      {lastRun.messages.length < lastRun.count && <p className="text-xs text-fg-2">{tr(`แสดงตัวอย่าง ${lastRun.messages.length} จาก ${lastRun.count} ข้อความ`, `Previewing ${lastRun.messages.length} of ${lastRun.count} messages`)}</p>}
+      {!lastRun.orders && lastRun.messages.length < lastRun.count && <p className="text-xs text-fg-2">{tr(`แสดงตัวอย่าง ${lastRun.messages.length} จาก ${lastRun.count} ข้อความ`, `Previewing ${lastRun.messages.length} of ${lastRun.count} messages`)}</p>}
       {lastRun.logic.length > 0 && <div className="grid gap-2">
         {lastRun.logic.map(node => <div key={node.id} className="grid gap-1 rounded-lg border border-border p-2">
           <h3 className="text-sm font-semibold">{stepTitle(node, tr)} {node.skipped && <span className="text-fg-2">{tr("· ข้าม", "· Skipped")}</span>}</h3>
@@ -1592,7 +1594,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
               variant={branchFilter?.node === node.id && branchFilter.branch === outcome.key ? "primary" : "outline"}
               onClick={() => setBranchFilter({ node: node.id, branch: outcome.key, ids: outcome.ids })}>
               {outcome.label ?? (node.conditionGroup ? conditionOutcomeName(outcome.key, tr) : branchName(outcome.key, tr))}
-              {" · "}{node.scope === "message" ? tr(`${outcome.count} ข้อความ`, `${outcome.count} messages`) : tr(`${outcome.rooms} ห้อง`, `${outcome.rooms} ${outcome.rooms === 1 ? "conversation" : "conversations"}`)}
+              {" · "}{lastRun.orders ? tr(`${outcome.count} คำสั่งซื้อ`,`${outcome.count} orders`) : node.scope === "message" ? tr(`${outcome.count} ข้อความ`, `${outcome.count} messages`) : tr(`${outcome.rooms} ห้อง`, `${outcome.rooms} ${outcome.rooms === 1 ? "conversation" : "conversations"}`)}
             </Button>)}
           </div>}
         </div>)}
@@ -1751,6 +1753,7 @@ export default function ConvoFlowPage() {
         <WorkspaceDestinations key={`${workspace.id}:${createChannel}`} workspaceId={workspace.id}
           channelId={delegatedChannel} tr={tr} />}
     </div>}
+    {workspace?.canManageDestinations && <BusinessQueue key={workspace.id} workspace={workspace.id} tr={tr} />}
     {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
     {listStale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตรายการไม่สำเร็จ ข้อมูลอาจล้าสมัย", "Refresh failed. Status may be outdated.")}</p>}
     {deleteError && <p role="alert" className="text-sm text-danger">{deleteError}</p>}

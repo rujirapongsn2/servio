@@ -47,8 +47,6 @@ for key in ("messages","duplicate_messages"):
     assert wa.persist_webhook(1,raw,signature)[0][key] == 1
 from tests.test_convoflow_sources import flow, DATASET, WORKFLOWS
 from app import convoflow_business as business
-with factory() as db:
-    business.BusinessVersion.__table__.create(db.connection())
 async def fake_extract(task, instruction, texts, model):
     assert task == "order" and len(texts) == 1
     return json.dumps({"status":"valid","evidence":[1],"data":{"reference":"REF42","intent":"confirm",
@@ -60,6 +58,14 @@ proposal["name"]="Order review"
 for i,n in enumerate(proposal["definition"]["nodes"]):
     n["x"]=210*i
 assert api.post(WORKFLOWS,json=proposal).status_code==201
+sales=flow({"kind":"accounts","channel_ids":[5]},channel=5,words=[],
+           extra=[{"id":"sales","kind":"table","group_by":"sku","metric":"sum","field":"order_amount"}],
+           edges=[{"source":"keyword","target":"sales"}])
+sales["name"]="Net sales"
+sales["definition"]["nodes"][2].update(period="custom",start="2026-11-26T00:00:00Z",end="2026-11-27T00:00:00Z")
+for i,n in enumerate(sales["definition"]["nodes"]):
+    n["x"]=210*i
+assert api.post(WORKFLOWS,json=sales).status_code==201
 for width in (390,1366):
     body=flow({"kind":"accounts","channel_ids":[1,5]},extra=[{**DATASET,"scope":"conversation"}],edges=[{"source":"keyword","target":"both"}])
     for i,n in enumerate(body["definition"]["nodes"]):
@@ -178,12 +184,27 @@ try {
  await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
  await page.locator('.react-flow__node[data-id="ex"] [data-run-status="succeeded"]').waitFor();
  await page.getByRole('button',{name:'ผลรัน',exact:true}).click();
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByText('คิวตรวจข้อมูลธุรกิจ',{exact:true}).click();
+ await page.locator('summary').filter({hasText:'Order review · #'}).first().click();
  await page.getByRole('button',{name:'ตรวจหลักฐานและประวัติ'}).click();
- await page.getByLabel('เหตุผลที่ยืนยัน').fill('Fixture order');
- await page.getByRole('button',{name:'ยืนยันข้อมูล',exact:true}).click();
+ if(width===390){
+   await page.getByLabel('เหตุผลการตรวจ').fill('Fixture order');
+   await page.getByRole('button',{name:'ยืนยันข้อมูล',exact:true}).click();
+ }
  await page.getByText(/v1 · confirmed 8000.00 THB/).waitFor();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'order review');
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByText('Net sales',{exact:false}).first().click();
+ await page.locator('.react-flow__node[data-id="sales"]').click();
+ await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
+ await page.locator('.react-flow__node[data-id="sales"] [data-run-status="succeeded"]').waitFor();
+ await page.getByRole('button',{name:'ผลรัน',exact:true}).click();
+ await page.getByText('whatsapp:5 · A · THB',{exact:true}).waitFor();
+ await page.getByText('8000.00',{exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'net sales');
  }catch(e){console.log((await page.locator('body').innerText()).slice(0,640));throw e}
  await page.waitForLoadState('networkidle'); await page.unrouteAll({behavior:'wait'});await page.close()
  }

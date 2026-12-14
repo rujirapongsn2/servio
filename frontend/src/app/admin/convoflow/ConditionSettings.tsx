@@ -78,10 +78,10 @@ export function ConditionSettings({ minimum, conditions, upstream, title, onChan
           <label className="grid gap-1">{tr("ข้อมูล", "Field")}
             <select className={control} value={rule.field} onChange={event => {
               const field = event.target.value as typeof rule.field;
-              update(index, { ...rule, field, op: "eq", value: { sender: "customer", status: "received", message_type: "text", count: "1", date: new Date().toISOString() }[field] });
-            }}>{compareFields.map(f => <option key={f} value={f}>{tr({ sender:"ผู้ส่ง", status:"สถานะ", message_type:"ประเภทข้อความ", count:"จำนวนข้อความ", date:"เวลาเกิดเหตุการณ์" }[f], f)}</option>)}</select>
+              update(index, { ...rule, field, op: "eq", value: { order_amount:"0", order_quantity:"1", currency:"THB", order_status:"confirmed", sender: "customer", status: "received", message_type: "text", count: "1", date: new Date().toISOString() }[field] });
+            }}>{compareFields.map(f => <option key={f} value={f}>{tr({ order_amount:"ยอดสุทธิ", order_quantity:"จำนวนสินค้าสุทธิ", currency:"สกุลเงิน", order_status:"สถานะคำสั่งซื้อ", sender:"ผู้ส่ง", status:"สถานะ", message_type:"ประเภทข้อความ", count:"จำนวนข้อความ", date:"เวลาเกิดเหตุการณ์" }[f], f)}</option>)}</select>
           </label>
-          {["count", "date"].includes(rule.field) && <label className="grid gap-1">{tr("เปรียบเทียบ", "Operator")}
+          {["count", "date", "order_amount", "order_quantity"].includes(rule.field) && <label className="grid gap-1">{tr("เปรียบเทียบ", "Operator")}
             <select className={control} value={rule.op} onChange={event => update(index, { ...rule, op: event.target.value as typeof rule.op })}>
               {comparators.map(op => <option key={op} value={op}>{({eq:"=",lt:"<",le:"≤",gt:">",ge:"≥"})[op]}</option>)}
             </select></label>}

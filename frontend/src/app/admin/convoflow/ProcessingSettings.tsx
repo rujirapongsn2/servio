@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { dimensions, fields, metrics, type Step } from "./model";
+import { dimensions, fields, metrics, salesFields, type Step } from "./model";
 
 const input = "min-w-0 w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm";
 const names: Record<string,string> = {
+  sku:"บัญชีและ SKU", order_amount:"ยอดขายสุทธิ", order_quantity:"จำนวนสินค้าสุทธิ", order_count:"จำนวนคำสั่งซื้อสุทธิ",
   channel:"บัญชีช่องทาง", sender:"ผู้ส่ง", status:"สถานะ", message_type:"ชนิดข้อความ", date:"วันที่",
   conversation:"ห้องสนทนา", customer:"ลูกค้า", characters:"จำนวนตัวอักษร",
   count:"นับ", distinct:"นับไม่ซ้ำ", sum:"ผลรวม", average:"เฉลี่ย", min:"ต่ำสุด", max:"สูงสุด",
@@ -48,26 +49,44 @@ export function ProcessingSettings({step, update, tr, linked}: {
       <label>{tr("หยุดเมื่อพบคำ (ถ้ามี)","Stop after keyword (optional)")}<input className={input} maxLength={100} value={step.until}
         onChange={e=>update({...step,until:e.target.value})}/></label>
     </>;
-    case "table": return <>
-      {choose(tr("จัดกลุ่มตาม","Group by"),dimensions,step.group_by,group_by=>update({...step,group_by,labels:{}}))}
+    case "table": {
+      const sales = salesFields.find(f=>f===step.field);
+      const regular = fields.filter(f=>!f.startsWith("order_"));
+      return <>
+      <label>{tr("แหล่งข้อมูล","Data source")}
+        <select className={input} value={sales ? "orders":"messages"} onChange={e=>update({...step,
+          field:e.target.value==="orders"?"order_amount":"conversation", metric:e.target.value==="orders"?"sum":"distinct",
+          group_by:"channel",deduplicate:"none",transform:"none",labels:{},required:[]})}>
+          <option value="messages">{tr("ข้อความ","Messages")}</option>
+          <option value="orders">{tr("ยอดจากคำสั่งซื้อที่อนุมัติ","Approved order postings")}</option>
+        </select>
+      </label>
+      {sales ? <>
+        {choose(tr("ยอดสุทธิ","Net measure"),salesFields,sales,field=>update({...step,field,group_by:field==="order_count"?"channel":step.group_by}))}
+        {choose(tr("จัดกลุ่มตาม","Group by"),sales==="order_count"?["channel"]:["channel","sku"],step.group_by,group_by=>update({...step,group_by}))}
+        <p className="text-xs text-fg-2">{tr("ใช้เวลาที่อนุมัติ แยกสกุลเงิน รวมรายการปรับยอด","By approval time and currency, including adjustments.")}</p>
+      </> : <>
+      {choose(tr("จัดกลุ่มตาม","Group by"),dimensions.filter(d=>d!=="sku"),step.group_by,group_by=>update({...step,group_by,labels:{}}))}
       {step.group_by === "date" && <label>{tr("เขตเวลา","Time zone")}<input className={input} value={step.timezone}
         onChange={e=>update({...step,timezone:e.target.value})}/></label>}
       {choose(tr("คำนวณ","Aggregate"),metrics,step.metric,metric=>update({...step,metric,field:["count","distinct"].includes(metric)?step.field:"characters"}))}
-      {choose(tr("ฟิลด์","Field"),fields,step.field,field=>update({...step,field}),!["count","distinct"].includes(step.metric))}
+      {choose(tr("ฟิลด์","Field"),regular,step.field,field=>update({...step,field}),!["count","distinct"].includes(step.metric))}
+      </>}
       {choose(tr("เรียงตาม","Sort"),["group","asc","desc"] as const,step.sort,sort=>update({...step,sort}))}
-      <details><summary>{tr("แปลงและตรวจข้อมูล","Transform and validate")}</summary>
+      {!sales && <details><summary>{tr("แปลงและตรวจข้อมูล","Transform and validate")}</summary>
         <div className="mt-2 grid gap-3">
           {choose(tr("ตัดรายการซ้ำในกลุ่ม","Deduplicate within group"),["none","conversation","customer"] as const,step.deduplicate,deduplicate=>update({...step,deduplicate}))}
           {choose(tr("แปลงชื่อกลุ่ม","Transform group"),["none","upper","lower"] as const,step.transform,transform=>update({...step,transform}))}
           <Labels key={step.id} step={step} tr={tr} update={update} />
           <fieldset><legend>{tr("ข้อมูลที่ต้องมี","Required fields")}</legend>
-            {fields.map(f=><label key={f} className="flex gap-2"><input type="checkbox" checked={step.required.includes(f)}
+            {regular.map(f=><label key={f} className="flex gap-2"><input type="checkbox" checked={step.required.includes(f)}
               onChange={e=>update({...step,required:e.target.checked?[...step.required,f]:step.required.filter(k=>k!==f)})}/>{tr(names[f],f)}</label>)}
           </fieldset>
           {number(tr("ลองคำนวณซ้ำเมื่อขัดข้อง","Retries on transient error"),step.retries,retries=>update({...step,retries}),3,0)}
         </div>
-      </details>
+      </details>}
     </>;
+    }
     default: return null;
   }
 }

@@ -14,7 +14,7 @@ export type ChoiceDecision = {
 export const maxMessageThreshold = 2_147_483_647;
 export const conditionScopes = ["conversation", "message", "customer", "channel", "dataset", "order"] as const;
 export type ConditionScope = typeof conditionScopes[number];
-export const compareFields = ["sender", "message_type", "status", "count", "date"] as const;
+export const compareFields = ["sender", "message_type", "status", "count", "date", "order_amount", "order_quantity", "order_status", "currency"] as const;
 export const comparators = ["eq", "lt", "le", "gt", "ge"] as const;
 export type ConditionRule = { negate?: boolean } & (
   | { kind: "compare"; field: typeof compareFields[number]; op: typeof comparators[number]; value: string }
@@ -34,8 +34,9 @@ export type SourceSelection =
   | { kind: "rooms"; rooms: { channel_id: number; room_id: number }[] };
 // A LINE message is keyed by its id; other channels by the ledger event key, e.g. "whatsapp:12" or "web:3".
 export type MessageKey = number | string;
-export const dimensions = ["channel", "sender", "status", "message_type", "date"] as const;
-export const fields = [...dimensions, "customer", "conversation", "characters"] as const;
+export const dimensions = ["channel", "sku", "sender", "status", "message_type", "date"] as const;
+export const salesFields = ["order_amount","order_quantity","order_count"] as const;
+export const fields = [...dimensions.filter(d=>d!=="sku"), "customer", "conversation", "characters", ...salesFields] as const;
 export const metrics = ["count", "distinct", "sum", "average", "min", "max"] as const;
 export const extractionTasks = ["order","customer","product","lead","complaint","intent","sentiment","feedback","service_request","follow_up","entity","summary","quality","custom"] as const;
 export type Proposal = {status:string; task?:string; model?:string; data?:Record<string,unknown> | null; evidence?:MessageKey[]};
@@ -637,7 +638,7 @@ export function parseRun(value: unknown) {
   const messages = parseMessages(value.messages);
   const logic = Array.isArray(value.logic) ? value.logic.map(parseLogic) : [];
   const progress = Array.isArray(value.node_progress) ? value.node_progress.map(parseNodeProgress) : [];
-  return { logic, progress, status: typeof value.status === "string" ? value.status : "unknown", id: value.id, revision: value.revision, count: value.matched_count,
+  return { logic, progress, orders:value.unit === "order", status: typeof value.status === "string" ? value.status : "unknown", id: value.id, revision: value.revision, count: value.matched_count,
     at: value.at, startAt: value.start_at, endAt: typeof value.end_at === "string" ? value.end_at : value.at,
     timezone: typeof value.timezone === "string" ? value.timezone : "Asia/Bangkok", channel: value.channel, messages };
 }
@@ -661,7 +662,8 @@ function parseSummary(value: unknown) {
   });
   const verifiedStatus: SummaryStatus = status;
   const rows = Array.isArray(value.rows) ? value.rows.map((row:unknown) => {
-    if (!isRow(row) || typeof row.group !== "string" || typeof row.value !== "number") throw new Error("Invalid table row");
+    if (!isRow(row) || typeof row.group !== "string" || (typeof row.value !== "number" &&
+        !(value.field === "order_amount" && typeof row.value === "string" && /^-?\d+\.\d{2}$/.test(row.value)))) throw new Error("Invalid table row");
     return { group:row.group, value:row.value };
   }) : undefined;
   return { status: verifiedStatus, points, limited: value.limited,

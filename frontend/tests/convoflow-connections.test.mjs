@@ -229,3 +229,21 @@ test("business extraction round trips typed tasks and separates model outcomes f
   extract.task = "unknown";
   assert.throws(parse);
 });
+
+test("order conditions and decimal sales reports retain approval units", () => {
+  const condition = {...model.newStep("condition"),scope:"order",conditions:{operator:"all",rules:[
+    {kind:"compare",field:"order_amount",op:"ge",value:"0.01",negate:false},
+    {kind:"compare",field:"currency",op:"eq",value:"USD",negate:false},
+  ]}};
+  const table = {...model.newStep("table"),metric:"sum",field:"order_amount",group_by:"sku"};
+  const flow = graph([condition,table],[edge("condition","table","true")]);
+  const saved = model.parseWorkflow({id:1,name:"Orders",revision:1,definition:flow});
+  assert.equal(saved.definition.nodes[0].scope,"order");
+  assert.deepEqual(saved.definition.nodes[1],table);
+  const result = model.parseRun({id:2,revision:1,at:"2026-11-26",start_at:"2026-11-25",matched_count:1,
+    channel:"Sales",unit:"order",messages:[],logic:[{node_id:"table",kind:"table",skipped:false,branches:[],
+    summary:{status:"ready",limited:false,points:[],rows:[{group:"line:1 · A · USD",value:"-0.30"}],
+    metric:"sum",field:"order_amount"}}]});
+  assert.equal(result.orders,true);
+  assert.equal(result.logic[0].summary.rows[0].value,"-0.30");
+});
