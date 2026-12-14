@@ -275,7 +275,7 @@ T06 ต้องใช้ P3.2 และ P3.4 ด้วย ให้พัฒน
 | P1 | Verified in test | P1.1–P1.6 ผ่าน T01–T04 และการตรวจซ้ำ 7 ประเด็นบนฐานทดสอบ ถัดไป P2.1 | 464808d, 111e944, baaec69, 866e7be, 170b584, e97ed76 · ดูบันทึกด้านล่าง |
 | P2 | In progress | P2.1–P2.5 ผ่านด้วย fake/fixture และ P2.6.1–6 ผ่านบนฐานทดสอบ T06 ผ่านกรณีข้อมูลจำลอง ค้าง P2.6.7 และหลักฐานตรวจรับจริง T05–T06 | 6eca308, 4d28450, 3464f7c, 1668f2f, a00afac, 17c1a53, d753e31, 2f8f8eb, 8b8d1d6, a075e7b, 85fab4a, b5c502b, 3a013c1, 8f842d4, ca7c22a, b0c5c6a, 2d4e702, 2c86d6e, 3454162, 1674df7, 1fe94a9, 951a80c, 7c355ca, a6b0142, bca1574 · ดู Checkpoint P2.6 และ P3 |
 | P3 | In progress | P3.1–6 ผ่านกรณีจำลอง Table ข้อความแบบไม่ใช้ AI รองรับ 100,000 ข้อความ เชื่อม Order scope ใน P4.3.1 แล้ว รอตรวจรับจริง [ผลและข้อจำกัด](operations/convoflow-m1-fixture.md) | 13454aa, 9371ff3, 29c3811, 592d8c2, a581925, 96f038a, f991af4 |
-| P4 | In progress | P4.1–4 มีผลจำลองรวม [คิวตรวจและรายงาน Order](operations/convoflow-order-review.md) รอ P4.5 และตรวจรับ T07–T08 เต็มรูปแบบ | 364127a, 27a060d, fcdf275, eff9efd |
+| P4 | In progress | P4.1–5 ตรวจด้วยข้อมูลจำลอง ดู [รายงานคุณภาพ](operations/convoflow-quality-report.md) และ [Code Review กับผล T07–T08](operations/convoflow-phase4-review.md) ค้าง H1 กลุ่มเกินงบวิเคราะห์ ชุดที่คนรับรอง และเกณฑ์ตรวจรับจริง | 364127a, 27a060d, fcdf275, eff9efd, 561834d, d22749d |
 | P5 | Planned | P5.1 event + T09 | — |
 | P6 | Planned | P6.1 delivery contract + T11 | — |
 | P7 | Planned | P7.1 ตัวชี้วัดและหลักฐาน M1/M2 | — |
@@ -599,3 +599,10 @@ schema, migration, config, feature flags, วิธี rollback:
 - **P4.4** เจ้าของ Workspace ตรวจข้อความอ้างอิง แก้ไขพร้อมยืนยัน ปฏิเสธ หรือบันทึกสถานะขอข้อมูลเพิ่มพร้อมเหตุผล ระบบไม่ส่งข้อความหาลูกค้าจากการตรวจครั้งนี้
 - **ก่อนใช้งาน** เพิ่มตาราง convoflow_order_policies และ convoflow_proposal_reviews ผ่าน installer และตรวจ preflight ดู [รายละเอียดและข้อจำกัด](operations/convoflow-order-review.md) ยังไม่ deploy
 - **ถัดไป** P4.5 วัด precision, recall, ความถูกต้องรายฟิลด์และอัตรารอตรวจจากชุดข้อมูลไทยและอังกฤษที่คนติดป้ายกำกับ ทบทวนผลก่อนปิด T07–T08 เก็บหลักฐาน T05–T06 จริงเมื่อได้รับอนุญาต ยังไม่เปลี่ยนสถานะ Milestone หรือ Template
+
+### Checkpoint 2026-12-14 · P4.5.1–5 · Codex
+
+- **P4.5.1–3** [เฉลยจำลอง](../server/tests/fixtures/convoflow_gold.jsonl) และ [คำตอบโมเดลจำลอง](../server/tests/fixtures/convoflow_mock.jsonl) 81 กรณี ไทย 39 อังกฤษ 41 และข้อความผสม 1 ครบ 14 งาน แก้การตรวจคำปฏิเสธ ข้อความอ้างอิง จำนวนจากข้อความเก่า และคะแนน CSAT
+- **P4.5.4** [รายงาน](operations/convoflow-quality-report.md) และ [เครื่องมือรันซ้ำ](../server/scripts/evaluate_convoflow.py) สรุป Precision, Recall, ความถูกต้องรายฟิลด์ ผลตามภาษา สัดส่วนงดให้ผลและรายการคลาดเคลื่อน ค่าที่ได้ใช้ตรวจระบบจำลองเท่านั้น
+- **P4.5.5** [ผลตรวจ T07–T08 และ Code Review](operations/convoflow-phase4-review.md) กรณีหลักผ่านบนฐานทดสอบ พบ H1 เมื่อจำลองผู้ส่ง 13 คนในรอบเดียว คิวแสดง 12 คน อีก 1 คนมีเพียงสถานะเกินงบในผลรัน
+- **ถัดไป** ปิด H1 พร้อมทดสอบการแบ่งหน้าและทวนเฉพาะกลุ่มที่ยังไม่ได้วิเคราะห์ ตรวจ M2 และ L1 ในรายงานรีวิว จัดชุดข้อมูลแยกที่คนรับรองและตกลงตัวชี้วัดกับเจ้าของผลิตภัณฑ์ก่อนวัดโมเดลจริง คงการอนุมัติโดยคน ไม่ปิด P4, T07–T08 หรือ Milestone ด้วยผลจำลอง
