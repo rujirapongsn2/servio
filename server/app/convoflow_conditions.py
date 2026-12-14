@@ -82,31 +82,34 @@ def partition(node, rooms, hits, facts, outcomes):
         units["all"] = []
     for keys in units.values():
         terms = {term for key in keys for term in hits.get(key, ())}
-        if node.conditions is None:
-            branch = "true" if len(keys) >= node.minimum else "false"
-        else:
-            def test(rule):
-                if rule.kind == "compare":
-                    result = rule.evaluate(keys, facts)
-                elif rule.kind == "keyword":
-                    result = (rule.term.casefold() in terms) == (rule.match == "contains")
-                elif rule.kind == "count":
-                    result = len(keys) >= rule.minimum
-                else:
-                    result = outcomes.get(rule.node_id) == rule.branch
-                return None if result is None else result != rule.negate
-
-            results = [test(rule) for rule in node.conditions.rules]
-            operator = node.conditions.operator
-            if operator == "switch":
-                branch = next((None if result is None else f"case_{i}"
-                               for i, result in enumerate(results, 1) if result is not False), "default")
-            elif operator == "all":
-                branch = "false" if False in results else None if None in results else "true"
-            else:
-                branch = "true" if True in results else None if None in results else "false"
+        branch = decide(node, len(keys), terms, outcomes, lambda rule: rule.evaluate(keys, facts))
         if branch is None:
             missing += len(keys)
         else:
             routed[branch].update(keys)
     return routed, missing
+
+
+def decide(node, count, terms, outcomes, compare):
+    """Shared three-valued evaluation for in-memory and paged groups."""
+    if node.conditions is None:
+        return "true" if count >= node.minimum else "false"
+
+    def test(rule):
+        if rule.kind == "compare":
+            result = OPS[rule.op](count, int(rule.value)) if rule.field == "count" else compare(rule)
+        elif rule.kind == "keyword":
+            result = (rule.term.casefold() in terms) == (rule.match == "contains")
+        elif rule.kind == "count":
+            result = count >= rule.minimum
+        else:
+            result = outcomes.get(rule.node_id) == rule.branch
+        return None if result is None else result != rule.negate
+
+    results = [test(rule) for rule in node.conditions.rules]
+    if node.conditions.operator == "switch":
+        return next((None if result is None else f"case_{i}"
+                     for i, result in enumerate(results, 1) if result is not False), "default")
+    if node.conditions.operator == "all":
+        return "false" if False in results else None if None in results else "true"
+    return "true" if True in results else None if None in results else "false"

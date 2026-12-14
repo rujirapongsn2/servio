@@ -2170,7 +2170,11 @@ def test_oversized_rule_job_uses_bounded_trace_and_resumes(client, monkeypatch):
     monkeypatch.setattr(convoflow, "BATCH_SIZE", 25)
     monkeypatch.setattr(convoflow, "BATCH_SLICE_SECONDS", 0)
     path, due = queue_fixture(client, payload)
-    assert api.post(path + "/runs", json={"revision": 1}).status_code == 413
+    # Pure conditions now page manual input too. Compare with the recovered scheduled run below.
+    manual = api.post(path + "/runs", json={"revision": 1})
+    assert manual.status_code == 201, manual.text
+    assert manual.json()["matched_count"] == 123
+    assert manual.json()["logic"][0]["branches"][0]["message_count"] == 123
     for count in [25, 50, 75, 100, 123]:
         convoflow_worker.process(convoflow_worker.claim(due))
         assert api.get(path + "/schedule").json()["last"]["processed_count"] == count

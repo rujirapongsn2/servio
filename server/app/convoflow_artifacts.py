@@ -47,6 +47,8 @@ class Report:
     at: str
     language: str
     points: tuple[tuple[str, str], ...]
+    table: list[dict] | None = None
+    columns: tuple[str, str] | None = None
 
     @property
     def references(self) -> str:
@@ -108,13 +110,19 @@ def render_xlsx(report: Report) -> bytes:
     sheet = workbook.active
     sheet.title = report.item_heading
     sheet.append([report.name, report.at])
-    sheet.append([report.item_heading, report.references])
-    for point, sources in report.points:
-        sheet.append([point, sources])
+    if report.table is not None:
+        sheet.append(report.columns)
+        for row in report.table:
+            sheet.append([row["group"], row["value"]])
+    else:
+        sheet.append([report.item_heading, report.references])
+        for point, sources in report.points:
+            sheet.append([point, sources])
     for row in sheet.iter_rows():
         for cell in row:
             # Treat text such as =HYPERLINK(...) as a literal string in Excel.
-            cell.data_type = "s"
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
             cell.alignment = Alignment(wrap_text=True, vertical="top")
             if cell.row <= 2:
                 cell.font = Font(bold=True)

@@ -1,0 +1,240 @@
+"""Phase 3 graphs, tables, scheduling and compatibility. All inputs are synthetic."""
+from datetime import datetime, timedelta
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import select
+
+from app import convoflow as cf, convoflow_worker as worker
+from app.convoflow_schedule_types import ScheduleInput, next_occurrence, Job
+from tests.test_convoflow import CLOCK, WORKFLOWS, client  # noqa: F401
+from tests.test_convoflow_sources import shop, flow, DATASET  # noqa: F401
+
+
+def test_interval_and_cron():
+    interval = ScheduleInput(frequency="interval", interval_minutes=17, revision=1)
+    assert next_occurrence(interval, CLOCK) == CLOCK + timedelta(minutes=17)
+    cron = ScheduleInput(frequency="cron", cron="*/15 8-9 * * 1,5", revision=1)
+    assert next_occurrence(cron, CLOCK) == datetime(2026, 11, 27, 1)
+    assert next_occurrence(cron, datetime(2026, 11, 27, 1)) == datetime(2026, 11, 27, 1, 15)
+    for expr in ("* * *", "0 32 * * *", "*/0 * * * *", "0 1 31 2 *", "0 ; * * *"):
+        with pytest.raises(ValidationError):
+            ScheduleInput(frequency="cron", cron=expr, revision=1)
+
+
+def graph(nodes, links):
+    return flow({"kind":"workspace", "membership":"include_new"}, words=[], extra=nodes,
+                edges=[{"source":a, "target":b, "branch":c} for a,b,c in links])
+
+
+def save(api, body):
+    result = api.post(WORKFLOWS, json=body)
+    assert result.status_code == 201, result.text
+    return f"{WORKFLOWS}/{result.json()['id']}"
+
+
+def run(api, body):
+    result = api.post(save(api, body)+"/runs", json={"revision":1})
+    assert result.status_code == 201, result.text
+    return result.json()
+
+
+def test_split_merge_control(shop):
+    api = shop[0]
+    body = graph([{"id":"fork","kind":"split"}, {"id":"batch","kind":"loop","batch_size":2},
+                  {"id":"join","kind":"merge"}], [
+        ("keyword","fork",None), ("fork","batch","customer"), ("batch","join","done"), ("fork","join","reply")])
+    result = run(api,body)
+    fork, batch, join = result["logic"]
+    assert batch["iterations"] >= 2
+    all_ids = join["branches"][0]["message_ids"]
+    assert len(set(all_ids)) == len(all_ids) == result["matched_count"]
+    assert set(all_ids) == {msg["id"] for msg in result["messages"]}
+    body["definition"]["nodes"][-2]["max_iterations"] = 1
+    assert run(api,body)["status"] == "failed"
+
+
+def test_table_no_ai_and_xlsx(shop, monkeypatch):
+    from openpyxl import load_workbook
+    from io import BytesIO
+    from app.convoflow_artifacts import ArtifactFile
+    api, _, factory = shop
+    monkeypatch.setattr(cf, "summarize", lambda *_: pytest.fail("must not use a model"))
+    body = graph([{"kind":"table","id":"report"}, {"kind":"artifacts","id":"files","formats":["xlsx"]}],
+                 [("keyword","report",None), ("report","files","artifacts")])
+    result = run(api, body)
+    assert result["status"] == "succeeded"
+    rows = result["logic"][0]["summary"]["rows"]
+    assert {r["group"]:r["value"] for r in rows} == {"line:1":2,"whatsapp:5":1,"web_chat:6":1}
+    with factory() as db:
+        content = db.get(ArtifactFile, (result["id"],"xlsx")).content
+        sheet = load_workbook(BytesIO(content)).active
+        assert sheet["B3"].value == 2 and sheet["B3"].data_type == "n"
+
+
+def test_legacy_condition_requires_revision_to_change_scope(shop):
+    api, _, factory = shop
+    path = save(api, graph([DATASET],[("keyword","both",None)]))
+    with factory() as db:
+        workflow = db.get(cf.Workflow,int(path.split("/")[-1]))
+        from copy import deepcopy
+        old = deepcopy(workflow.definition)
+        old["nodes"][-1].pop("scope", None)
+        workflow.definition = old
+    first = api.post(path + "/runs",json={"revision":1}).json()
+    assert first["logic"][0]["branches"][0]["selected"]
+    new = api.get(WORKFLOWS+"?workspace_id=11").json()[0]["definition"]
+    assert new["nodes"][-1]["scope"] == "dataset"
+    new["nodes"][-1]["scope"] = "conversation"
+    edited = api.put(path,json={"name":"Revised","definition":new,"revision":1})
+    assert edited.json()["revision"] == 2
+    assert api.post(path+"/runs",json={"revision":1}).status_code == 409
+    assert not api.post(path+"/runs",json={"revision":2}).json()["logic"][0]["branches"][0]["selected"]
+    assert api.get(path+"/runs/"+str(first["id"])).json()["logic"] == first["logic"]
+
+
+@pytest.mark.parametrize("scope", ["conversation","channel","customer","message","dataset"])
+def test_scoped_schedule_matches_full_across_pages(shop, monkeypatch, scope):
+    api, _, factory = shop
+    condition = {**DATASET, "scope":scope, "conditions":{"operator":"switch","rules":[
+        {"kind":"compare","field":"sender","value":"ai"},
+        {"kind":"count","minimum":2},
+        {"kind":"keyword","term":"ยกเลิกนัด"}]}}
+    body = graph([condition, {**DATASET, "id":"second","scope":"conversation"}],
+                 [("keyword","both",None), ("both","second","case_2")])
+    path = save(api, body)
+    assert api.put(path+"/schedule",json={"enabled":True,"revision":1,"local_time":"19:01"}).status_code == 200
+    due = CLOCK + timedelta(minutes=1)
+    monkeypatch.setattr(cf, "now_utc", lambda: due)
+    small = api.post(path+"/runs",json={"revision":1}).json()
+    monkeypatch.setattr(cf,"BATCH_SIZE",1)
+    monkeypatch.setattr(cf,"TRACE_LIMIT",2)
+    manual = api.post(path+"/runs",json={"revision":1})
+    assert manual.status_code == 201, manual.text
+    assert manual.json()["matched_count"] == small["matched_count"]
+    worker.enqueue_due(due)
+    batch = worker.claim(due)
+    worker.process(batch)
+    with factory() as db:
+        job = db.scalar(select(Job))
+        assert job.status == small["status"], job.failure_reason
+        saved = db.get(cf.Run,job.run_id)
+        for actual, expected in zip(saved.logic, small["logic"], strict=True):
+            assert actual["skipped"] == expected["skipped"]
+            for a, b in zip(actual["branches"],expected["branches"],strict=True):
+                assert a["selected"] == b["selected"]
+                assert a["message_count"] == len(b["message_ids"])
+                assert a["room_count"] == b["room_count"]
+                assert set(a["message_ids"]) == set(b["message_ids"])
+
+
+def test_m1_yesterday_matches_convosight_without_models(shop, monkeypatch):
+    from app import convosight as sight
+    from collections import Counter
+    from tests.test_convoflow_sources import reporting_flow
+    import json
+
+    api, _, factory = shop
+    due = CLOCK + timedelta(hours=13)  # 08:00 Bangkok
+    monkeypatch.setattr(cf, "now_utc", lambda: due)
+    monkeypatch.setattr(cf, "summarize", lambda *_: pytest.fail("AI disabled"))
+    monkeypatch.setattr(cf, "classify_workflow_context", lambda *_: pytest.fail("AI disabled"))
+    body = reporting_flow(api, factory, {"kind":"workspace","membership":"include_new"})
+    nodes = body["definition"]["nodes"]
+    nodes[2].update(period="yesterday")
+    nodes[3].update(words=[])
+    nodes[4].update(kind="table")
+    nodes.insert(4, {"kind":"split","id":"sender","x":0,"y":0})
+    body["definition"]["edges"][-2:] = [
+        {"source":"keyword","target":"sender"},
+        {"source":"sender","branch":"customer","target":"summary"},
+        {"source":"summary","branch":"success","target":"action"}]
+    path = save(api,body)
+    first, replay = [api.post(path+"/runs", json={"revision":1}).json() for _ in range(2)]
+    assert first["logic"] == replay["logic"]
+    rows = first["logic"][1]["summary"]["rows"]
+    assert json.loads(first["logic"][2]["action"]["arguments"]["report"]) == rows
+    with factory() as db:
+        accounts = sight.resolve(db,sight.principal(db,"owner"),11,sight.EVERY_ACCOUNT)
+        start = datetime(2026,11,25,17)
+        events = sight.report_ledger(db,sight.report_scope(accounts.accounts),start+timedelta(days=1),include_web=True)
+        counts = Counter(row.channel_id for row in sight.first_reply_delays(db,events,start))
+    assert {int(row["group"].split(":")[1]): row["value"] for row in rows} == counts == {1:2,5:1,6:1}
+
+
+def test_copy_merge_order_and_empty_policy(shop):
+    api = shop[0]
+    body = graph([{"id":"s","kind":"split","mode":"copy"}, {"id":"m","kind":"merge"}],
+                 [("keyword","s",None), ("s","m","left"), ("s","m","right")])
+    result = run(api,body)
+    assert len(result["logic"][1]["branches"][0]["message_ids"]) == result["matched_count"]
+    body["definition"]["edges"].pop()
+    assert api.post(save(api,body)+"/runs",json={"revision":1}).status_code == 422
+
+
+def test_cron_interval_persist(shop):
+    api = shop[0]
+    for config in ({"frequency":"interval","interval_minutes":20}, {"frequency":"cron","cron":"0 8 * * 1-5"}):
+        path = save(api,graph([],[]))+"/schedule"
+        assert api.put(path,json={**config,"revision":1,"enabled":True}).status_code == 200
+        saved = api.get(path).json()["config"]
+        assert all(saved[k] == v for k,v in config.items())
+
+
+def test_numeric_mapping_validation_and_deduplication():
+    from app.convoflow_table import table_report
+    data = {1:dict(sender="ai",characters=3,conversation=1), 2:dict(sender="ai",characters=5,conversation=1),
+            3:dict(sender="operator",characters=7,conversation=2)}
+    node = cf.Table(id="t",kind="table",x=0,y=0,group_by="sender",field="characters",transform="upper",
+                    labels={"AI":"team","OPERATOR":"team"})
+    for metric, expected in {"sum":15,"min":3,"max":7,"count":3,"average":5,"distinct":3}.items():
+        report, missing = table_report(node.model_copy(update={"metric":metric}),list(data),data)
+        assert not missing and report["rows"] == [{"group":"team","value":expected}]
+    report, _ = table_report(node.model_copy(update={"deduplicate":"conversation"}),list(data),data)
+    assert report["rows"][0]["value"] == 2
+    report, missing = table_report(node.model_copy(update={"required":["customer"]}),list(data),data)
+    assert missing == 3 and report["limited"]
+    with pytest.raises(ValidationError):
+        cf.Table(id="t",kind="table",x=0,y=0,field="sender",metric="average")
+
+
+def test_real_trace_limit_routes_oldest_and_newest_same_room(shop):
+    from sqlalchemy import text
+    api, _, factory = shop
+    with factory() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            pytest.skip("PostgreSQL generate_series")
+        db.execute(text("""
+            INSERT INTO convohub_registry_line_messages (id, thread_id, role, status, at, text)
+            SELECT n+100, 11+n%2, 'user', 'received', :at,
+                   CASE WHEN n=1 THEN 'first' WHEN n=12001 THEN 'last' ELSE 'middle' END
+            FROM generate_series(1,12001) n
+        """), {"at":CLOCK-timedelta(minutes=1)})
+    node = {**DATASET, "scope":"conversation", "conditions":{"operator":"all","rules":[
+        {"kind":"keyword","term":"first"}, {"kind":"keyword","term":"last"}]}}
+    body = graph([node],[("keyword","both",None)])
+    body["definition"]["nodes"][3]["words"] = ["first","last","middle"]
+    result = run(api,body)
+    yes, no = result["logic"][0]["branches"]
+    assert result["matched_count"] == 12001 and len(result["messages"]) == 50
+    assert (yes["message_count"], no["message_count"]) == (6001,6000)
+
+
+def test_bounded_retry_and_stop(shop, monkeypatch):
+    original = cf.table_report
+    calls = []
+
+    def flaky(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError
+        return original(*args)
+
+    monkeypatch.setattr(cf,"table_report",flaky)
+    body = graph([{"id":"table","kind":"table","retries":1}],[("keyword","table",None)])
+    result = run(shop[0],body)
+    assert result["status"] == "succeeded" and result["logic"][0]["attempts"] == 2
+    body = graph([{"id":"loop","kind":"loop","until":"ยกเลิกนัด","batch_size":1},
+                  {"id":"stop","kind":"stop"}],[("keyword","loop",None),("loop","stop","done")])
+    result = run(shop[0],body)
+    assert result["logic"][0]["iterations"] == 1
+    assert result["logic"][1]["branches"] == []

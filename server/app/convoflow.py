@@ -24,6 +24,8 @@ from app.convoflow_action import (
     workspace_integration, workspace_integrations,
 )
 from app.convoflow_conditions import CompareRule, event_facts, partition
+from app.convoflow_paged import paged_trace
+from app.convoflow_table import table_report
 from app.convoflow_monitor import health
 from app.convoflow_schedule_types import (
     ACTIVE, LEASE, REVIEW_STATES, AuditEvent, Delivery, Job, JobPage, Schedule, ScheduleInput, next_occurrence, record_slots, stalled,
@@ -54,7 +56,7 @@ def private_response(response: Response) -> None:
 
 router = APIRouter(prefix="/convoflow", tags=["convoflow"], dependencies=[Depends(private_response)])
 RESULT_LIMIT = 50  # Preview only
-TRACE_LIMIT = 10_000  # Above this size only scheduled Dataset rules can consume exact aggregates.
+TRACE_LIMIT = 10_000  # Larger condition trees use paged routing or compact Dataset aggregates.
 BATCH_SIZE = 500
 BATCH_SLICE_SECONDS = 90
 DECISION_CALL_LIMIT = 12
@@ -106,7 +108,7 @@ def processing_status(matched_count: int, logic: list[dict]) -> str:
         return "partial"
     if not matched_count:
         return "no_data"
-    summaries = [entry for entry in logic if entry["kind"] == "summary"]
+    summaries = [entry for entry in logic if entry["kind"] in ("summary", "table")]
     if summaries and not any(entry.get("summary", {}).get("status") == "ready" for entry in summaries):
         return "no_match"
     return "succeeded"
@@ -249,6 +251,57 @@ class Condition(Step):
     conditions: ConditionGroup | None = None
 
 
+class Split(Step):
+    kind: Literal["split"]
+    mode: Literal["sender", "copy"] = "sender"
+
+
+class Merge(Step):
+    kind: Literal["merge"]
+    empty: Literal["continue", "stop", "fail"] = "continue"
+
+
+class Loop(Step):
+    kind: Literal["loop"]
+    batch_size: int = Field(100, ge=1, le=10000)
+    max_iterations: int = Field(100, ge=1, le=10000)
+    until: str = Field("", max_length=100)
+
+
+class Stop(Step):
+    kind: Literal["stop"]
+
+
+class Wait(Step):
+    kind: Literal["wait"]
+    seconds: int = Field(1, ge=1, le=10)
+
+
+TableField = Literal["channel", "conversation", "customer", "sender", "message_type", "status", "characters", "date"]
+
+
+class Table(Step):
+    kind: Literal["table"]
+    group_by: Literal["channel", "sender", "message_type", "status", "date"] = "channel"
+    field: TableField = "conversation"
+    metric: Literal["count", "distinct", "sum", "average", "min", "max"] = "distinct"
+    sort: Literal["group", "asc", "desc"] = "group"
+    deduplicate: Literal["none", "conversation", "customer"] = "none"
+    required: list[TableField] = Field(default_factory=list, max_length=8)
+    transform: Literal["none", "upper", "lower"] = "none"
+    labels: dict[Keyword, Keyword] = Field(default_factory=dict, max_length=50)
+    timezone: str = Field("Asia/Bangkok", max_length=64)
+    retries: int = Field(0, ge=0, le=3)
+    language: Literal["th", "en"] = "th"
+
+    @model_validator(mode="after")
+    def valid_metric(self):
+        ScheduleInput.known_timezone(self.timezone)
+        if self.metric not in ("count", "distinct") and self.field != "characters":
+            raise ValueError("Numeric aggregation needs a numeric field")
+        return self
+
+
 class Summary(Step):
     kind: Literal["summary"]
     language: Literal["th", "en"] = "th"
@@ -266,14 +319,20 @@ class Artifacts(Step):
     formats: list[ArtifactFormat] = Field(default_factory=lambda: ["md"], max_length=5)
 
 
-Logic = Semantic | Choice | Condition | Summary | Action | Artifacts
+Logic = Table | Semantic | Choice | Condition | Summary | Action | Artifacts | Split | Merge | Loop | Stop | Wait
 Node = Annotated[Manual | Source | Window | Keywords | Logic, Field(discriminator="kind")]
-LOGIC_TYPES = (Semantic, Choice, Condition, Summary, Action, Artifacts)
+LOGIC_TYPES = (Table, Semantic, Choice, Condition, Summary, Action, Artifacts, Split, Merge, Loop, Stop, Wait)
 BRANCHES = {
+    "split": ("customer", "reply"),
+    "merge": ("done", "error"),
+    "loop": ("done", "error"),
+    "stop": (),
+    "wait": ("done",),
     "semantic": ("match", "no_match", "uncertain", "error"),
     "choice": (*WORKFLOW_TOPICS, "uncertain", "error"),
     "condition": ("true", "false"),
     "summary": ("success", "artifacts"),
+    "table": ("success", "artifacts"),
     "artifacts": (),
     "action": (),
 }
@@ -284,6 +343,8 @@ def branches_for(node: Logic) -> tuple[str, ...]:
         return (*(option.key for option in node.decision.options), "uncertain", "error")
     if isinstance(node, Condition) and node.conditions and node.conditions.operator == "switch":
         return (*(f"case_{i}" for i in range(1, len(node.conditions.rules) + 1)), "default")
+    if isinstance(node, Split) and node.mode == "copy":
+        return ("left", "right")
     return BRANCHES[node.kind]
 
 
@@ -296,7 +357,7 @@ class Edge(StrictModel):
 class Definition(StrictModel):
     version: Literal[1] = 1
     nodes: list[Node] = Field(max_length=MAX_WORKFLOW_NODES)
-    edges: list[Edge] = Field(max_length=MAX_WORKFLOW_NODES - 1)
+    edges: list[Edge] = Field(max_length=MAX_WORKFLOW_NODES * 2)
 
 
 class Draft(StrictModel):
@@ -391,10 +452,11 @@ def graph_steps(definition: Definition):
     chain = [by_kind[kind].id for kind in expected]
     children: dict[tuple[str, str | None], Node] = {}
     targets = set()
+    indegree = defaultdict(int)
     for edge in definition.edges:
         parent, child = by_id.get(edge.source), by_id.get(edge.target)
         key = edge.source, edge.branch
-        if parent is None or child is None or key in children or edge.target in targets:
+        if parent is None or child is None or key in children or (edge.target in targets and not isinstance(child, Merge)):
             raise HTTPException(422, "Each input and branch can have one connection.")
         if isinstance(parent, LOGIC_TYPES) and edge.branch not in branches_for(parent):
             raise HTTPException(422, "Select a valid logic branch.")
@@ -402,6 +464,7 @@ def graph_steps(definition: Definition):
             raise HTTPException(422, "Only logic nodes have branches.")
         children[key] = child
         targets.add(edge.target)
+        indegree[edge.target] += 1
 
     for parent, child in zip(chain, chain[1:]):
         if children.get((parent, None)) != by_id[child]:
@@ -410,9 +473,18 @@ def graph_steps(definition: Definition):
         raise HTTPException(422, "Connect each node to the workflow.")
 
     visited = set(chain)
+    arrivals = defaultdict(int)
     logic_root = children.get((chain[-1], None))
     def visit(node, parent=None, branch=None, upstream=None):
         upstream = {**(upstream or {}), parent.id: parent} if parent is not None else {}
+        if isinstance(node, Merge):
+            if indegree[node.id] < 2:
+                raise HTTPException(422, "Merge requires at least two inputs.")
+            arrivals[node.id] += 1
+            if arrivals[node.id] < indegree[node.id]:
+                return
+            # No branch result from only one input is valid after a join.
+            upstream = {}
         if not isinstance(node, LOGIC_TYPES) or node.id in visited:
             raise HTTPException(422, "Connect logic nodes after the time or keyword filter. Cycles are not supported.")
         if isinstance(node, Semantic) and not node.rule:
@@ -426,16 +498,16 @@ def graph_steps(definition: Definition):
                     if not isinstance(source, (Condition, Semantic, Choice)) or rule.branch not in branches_for(source):
                         raise HTTPException(422, "Select a valid output from an upstream node on the same path.")
         if isinstance(node, Action) and (
-            not isinstance(parent, Summary) or branch != "success" or node.integration_id is None or not node.integration_version
+            not isinstance(parent, (Summary, Table)) or branch != "success" or node.integration_id is None or not node.integration_version
         ):
             raise HTTPException(422, "Connect a configured Action to LLM Summary's success output.")
-        if isinstance(node, Artifacts) and (not isinstance(parent, Summary) or branch != "artifacts" or not node.formats):
+        if isinstance(node, Artifacts) and (not isinstance(parent, (Summary, Table)) or branch != "artifacts" or not node.formats):
             raise HTTPException(422, "Connect Artifacts to the LLM Summary export output and select a format.")
         visited.add(node.id)
         for branch in branches_for(node):
             child = children.get((node.id, branch))
             if child is not None:
-                if isinstance(node, Summary) and not isinstance(child, Action if branch == "success" else Artifacts):
+                if isinstance(node, (Summary, Table)) and not isinstance(child, Action if branch == "success" else Artifacts):
                     raise HTTPException(422, "Connect Summary output to its matching Action or Artifacts node.")
                 visit(child, node, branch, upstream)
 
@@ -475,7 +547,9 @@ def stored(definition: Definition) -> dict:
 
 
 def workflow_info(row: Workflow, scope: WorkspaceWorkflow | None = None) -> dict:
-    definition = stored(load_definition(row.definition, scope)) if scope else row.definition
+    definition = stored(load_definition(row.definition, scope)) if scope else {
+        **row.definition, "nodes": [({"scope": "dataset", **n} if n.get("kind") == "condition" else n)
+                                    for n in row.definition["nodes"]]}
     info = {"id": row.id, "name": row.name, "revision": row.revision, "definition": definition}
     if scope:
         info.update(workspace_id=scope.workspace_id, channel_id=scope.channel_id)
@@ -992,7 +1066,7 @@ def read_matches(db: Session, messages: Messages, start: datetime, end: datetime
 
 
 def keyword_terms(nodes):
-    return sorted({rule.term.casefold() for node in nodes if isinstance(node, Condition) and node.conditions
+    return sorted({node.until.casefold() for node in nodes if isinstance(node, Loop) and node.until} | {rule.term.casefold() for node in nodes if isinstance(node, Condition) and node.conditions
                    for rule in node.conditions.rules if isinstance(rule, KeywordRule)})
 
 
@@ -1258,7 +1332,8 @@ def matches_dataset(node, count, terms, outcomes):
 def action_preview(report: dict, workflow_name: str) -> dict:
     return {"status": "preview", "arguments": {
         "workflow_name": workflow_name, "message_count": len(report["input_ids"]),
-        "report": "\n".join(point["text"] for point in report["points"]),
+        "report": (json.dumps(report["rows"], ensure_ascii=False) if "rows" in report
+                   else "\n".join(point["text"] for point in report["points"])),
     }, "input_ids": report["input_ids"]}
 
 
@@ -1288,13 +1363,52 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
         except (DecisionUnavailable, TimeoutError):
             return "error"
 
+    joins = defaultdict(list)
+    original = rooms
+
+    def subset(source, members):
+        result = {}
+        for room, (keys, context, complete) in source.items():
+            retained = [key for key in keys if key in members]
+            if retained:
+                if len(retained) != len(keys) and context_rows:
+                    context, complete = decision_context([context_rows[key] for key in retained])
+                result[room] = retained, context, complete
+        return result
+
     async def visit(node, selected, outcomes, *, skipped=False, rooms=rooms):
+        merge_failed = False
+        if isinstance(node, Merge):
+            incoming = joins[node.id]
+            incoming.append({key for room in selected for key in rooms[room][0]})
+            if len(incoming) < sum(child.id == node.id for child in children.values()):
+                return
+            rooms = subset(original, set().union(*incoming))
+            selected, outcomes = list(rooms), {}
+            merge_failed = node.empty == "fail" and not all(incoming)
+            skipped = (not all(incoming) if node.empty == "stop" else not selected) and not merge_failed
         nonlocal summaries
         if not skipped:
             progress(node.id, "running", [])
-        if isinstance(node, Summary):
+        if isinstance(node, (Summary, Table)):
             entry = {"node_id": node.id, "kind": node.kind, "input_count": len(selected), "skipped": skipped, "branches": []}
-            if not skipped:
+            if not skipped and isinstance(node, Table):
+                selected_ids = {key for room in selected for key in rooms[room][0]}
+                ids = [key for key in hits.order if key in selected_ids]
+                for attempt in range(node.retries + 1):
+                    entry["attempts"] = attempt + 1
+                    try:
+                        entry["summary"], missing = table_report(node, ids, facts)
+                        if missing:
+                            entry["coverage"] = {"total": len(ids), "incomplete": missing,
+                                                 "reasons": {"missing_identity_or_field": missing}}
+                        break
+                    except (TimeoutError, OSError):
+                        if attempt == node.retries:
+                            entry["summary"] = {"status":"unavailable", "limited":False, "input_ids":[], "points":[]}
+                        else:
+                            await asyncio.sleep(0.1 * (attempt + 1))
+            elif not skipped:
                 selected_ids = {key for room in selected for key in rooms[room][0]}
                 inputs = [item for item in excerpts if item["id"] in selected_ids]
                 remaining = model_deadline - clock()
@@ -1353,24 +1467,53 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
         taken = None
         routed_rooms = {}
         incomplete = defaultdict(int)
+        iterations = 0
         if not skipped:
-            if isinstance(node, Condition):
-                routed, missing = partition(node, {key: rooms[key] for key in selected}, hits, facts, outcomes)
-                if missing:
-                    incomplete["missing_identity_or_field"] = missing
-                for branch, members in routed.items():
+            if isinstance(node, (Condition, Split, Merge, Loop, Wait, Stop)):
+                selected_rooms = {room: rooms[room] for room in selected}
+                keys = [key for room in selected for key in rooms[room][0]]
+                routed = defaultdict(set)
+                if isinstance(node, Condition):
+                    routed, missing = partition(node, selected_rooms, hits, facts, outcomes)
+                    if missing:
+                        incomplete["missing_identity_or_field"] = missing
                     if node.scope == "dataset":
-                        taken = branch
-                    subset = {}
-                    for room in selected:
-                        keys, context, complete = rooms[room]
-                        retained = [key for key in keys if key in members]
-                        if retained:
-                            if len(retained) != len(keys) and context_rows:
-                                context, complete = decision_context([context_rows[key] for key in retained])
-                            subset[room] = retained, context, complete
-                    routed_rooms[branch] = subset
-                    branches[branch] = list(subset)
+                        taken = next(iter(routed), None)
+                elif isinstance(node, Split):
+                    if node.mode == "copy":
+                        routed = {"left": set(keys), "right": set(keys)}
+                    else:
+                        for key in keys:
+                            sender = facts.get(key, {}).get("sender")
+                            if not sender:
+                                incomplete["missing_identity_or_field"] += 1
+                            else:
+                                routed["customer" if sender == "customer" else "reply"].add(key)
+                elif isinstance(node, Loop):
+                    # Iterate in source order, including the message that satisfies the stop predicate.
+                    members = set(keys)
+                    ordered = [key for key in hits.order if key in members]
+                    for offset in range(0, len(ordered), node.batch_size):
+                        if iterations == node.max_iterations:
+                            routed = {"error": members}
+                            break
+                        iterations += 1
+                        stop = False
+                        for key in ordered[offset:offset + node.batch_size]:
+                            routed["done"].add(key)
+                            if node.until and node.until.casefold() in hits.get(key, ()):
+                                stop = True
+                                break
+                        if stop:
+                            break
+                elif isinstance(node, (Wait, Merge)):
+                    if isinstance(node, Wait):
+                        await asyncio.sleep(node.seconds)
+                    taken = "error" if merge_failed else "done"
+                    routed[taken] = set(keys)
+                for branch, members in routed.items():
+                    routed_rooms[branch] = subset(selected_rooms, members)
+                    branches[branch] = list(routed_rooms[branch])
             else:
                 for key in selected:
                     ids, context, complete = rooms[key]
@@ -1385,6 +1528,7 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], wo
                     branches[outcome].append(key)
         trace.append({
             "node_id": node.id, "kind": node.kind, "input_count": len(selected), "skipped": skipped,
+            **({"iterations": iterations} if isinstance(node, Loop) else {}),
             **({"scope": node.scope} if isinstance(node, Condition) else {}),
             **({"condition_group": True} if isinstance(node, Condition) and node.conditions and (
                 len(node.conditions.rules) != 1 or not isinstance(node.conditions.rules[0], MessageCountRule)
@@ -1430,9 +1574,13 @@ def build_artifacts(trace: list[dict], definition: Definition, name: str, at: da
     progress(node_result["node_id"], "running", [])
     entry = node_result["artifacts"]
     summary_id = next(edge.source for edge in definition.edges if edge.target == node_result["node_id"])
-    summary = next(node for node in definition.nodes if node.id == summary_id and isinstance(node, Summary))
+    summary = next(node for node in definition.nodes if node.id == summary_id and isinstance(node, (Summary, Table)))
     points = next(node["summary"]["points"] for node in trace if node["node_id"] == summary_id)
     report = make_report(name, at, summary.language, points)
+    if isinstance(summary, Table):
+        data = next(node["summary"] for node in trace if node["node_id"] == summary_id)
+        from dataclasses import replace
+        report = replace(report, table=data["rows"], columns=(summary.group_by, f"{summary.metric}({summary.field})"))
     files = {}
     errors = []
     for fmt in dict.fromkeys(entry.pop("formats")):
@@ -1622,12 +1770,24 @@ def require_current_schedule(db: Session, workflow: Workflow, generation: str, a
         raise HTTPException(409, "Scheduled run is no longer authorized.")
 
 
+class PredicateHits(dict):
+    def __init__(self, ids):
+        super().__init__()
+        self.order = ids
+
+
 def needs_facts(node):
+    if isinstance(node, Table):
+        return True
+    if isinstance(node, Split):
+        return node.mode == "sender"
     return isinstance(node, Condition) and (node.scope in ("channel", "customer") or (
         node.conditions and any(isinstance(rule, CompareRule) and rule.field != "count" for rule in node.conditions.rules)))
 
 
 def needs_detail(node):
+    if isinstance(node, (Table, Split, Merge, Loop, Stop, Wait)):
+        return True
     return (not isinstance(node, Condition) and isinstance(node, (Semantic, Choice, Summary))) or (
         isinstance(node, Condition) and (node.scope != "dataset" or node.conditions and (
             node.conditions.operator == "switch" or any(isinstance(r, CompareRule) or r.negate for r in node.conditions.rules))))
@@ -1638,7 +1798,7 @@ def load_rooms(db: Session, messages: Messages, ids: list[Key], nodes, projectio
     if projections is None:
         projections = [result for page in pages(ids) for result in project_page(db, messages, page, terms)]
     by_room = defaultdict(list)
-    hits = {}
+    hits = PredicateHits(ids)
     for key, (room_id, matched) in zip(ids, projections, strict=True):
         by_room[room_id].append(key)
         if matched:
@@ -1654,13 +1814,17 @@ def load_rooms(db: Session, messages: Messages, ids: list[Key], nodes, projectio
     excerpts = []
     want_summary = any(isinstance(node, Summary) for node in nodes)
     want_context = any(isinstance(node, (Choice, Semantic)) for node in nodes)
-    if want_summary or want_context:
+    want_table = any(isinstance(node, Table) for node in nodes)
+    if want_summary or want_context or want_table:
         for page in pages(ids):
             records = messages.rows(db, page, ("room", "role", "text"))
             if len(records) != len(page):
                 raise SourceChanged()
             for key in page:
                 message = records[key]
+                if want_table and key in facts:
+                    facts[key].update(conversation=encode(message.channel_type, message.room),
+                                      characters=len(message.text or ""))
                 if want_context:
                     context_rows[key] = message
                 room = encode(message.channel_type, message.room)
@@ -1724,20 +1888,48 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 job.sources = record
             page_count, total = frozen_pages(db, job, messages, ranges, keyword)
         else:
-            ids = read_matches(db, messages, start, end, keyword)
-            total = len(ids)
+            trace = []
+            if logic_root and all(isinstance(n, Condition) for n in definition.nodes if isinstance(n, LOGIC_TYPES)):
+                # Switch to a disk-backed projection without re-reading the source or losing the first page.
+                cursor = db.execute(ordered_matches(messages, start, end, keyword).execution_options(yield_per=BATCH_SIZE))
+                ids = [encode(r.channel_type, r.id) for r in cursor.fetchmany(TRACE_LIMIT + 1)]
+                total = len(ids)
+                if total > TRACE_LIMIT:
+                    terms = keyword_terms(definition.nodes)
+
+                    def manual_pages():
+                        nonlocal total
+                        for page in pages(ids):
+                            yield page, project_page(db, messages, page, terms)
+                        for batch in cursor.partitions(BATCH_SIZE):
+                            page = [encode(r.channel_type, r.id) for r in batch]
+                            total += len(page)
+                            yield page, project_page(db, messages, page, terms)
+
+                    ids, trace = paged_trace(db, messages, manual_pages(), logic_root, connections,
+                                             terms, branches_for, RESULT_LIMIT)
+            else:
+                ids = read_matches(db, messages, start, end, keyword)
+                total = len(ids)
 
     compact = total > TRACE_LIMIT
     projections = None
+    paged = compact and any(needs_detail(node) for node in definition.nodes)
     if claim:
-        if compact and any(needs_detail(node) for node in definition.nodes):
+        trace = []
+        if paged and any(isinstance(node, LOGIC_TYPES) and not isinstance(node, Condition) for node in definition.nodes):
             raise InputLimit()
         terms = keyword_terms(definition.nodes)
-        process_pages(claim, workflow_id, messages, terms, page_count, compact)
+        process_pages(claim, workflow_id, messages, terms, page_count, compact and not paged)
         with get_db() as db:
             claim.lock(db, workflow_id)
-            ids, projections, matched_terms = read_projection(db, claim.job_id, compact, terms)
-    trace = []
+        with get_db() as db:
+            if paged:
+                recorded_parts(db, user, db.get(WorkspaceWorkflow, workflow_id), record)
+                ids, trace = paged_trace(db, messages, projection_pages(db, claim.job_id), logic_root,
+                                         connections, terms, branches_for, RESULT_LIMIT)
+            else:
+                ids, projections, matched_terms = read_projection(db, claim.job_id, compact, terms)
     if logic_root is not None and not compact:
         with get_db() as db:
             current = owned(db, user, workflow_id, write=True)
@@ -1767,9 +1959,10 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         trace.insert(0, entry)
     files = build_artifacts(trace, definition, name, now, progress)
     with get_db() as db:
-        if compact:
+        if compact and claim:
             room_count = count_frozen_rooms(db, messages, claim.job_id, total)
-            trace = ([entry] if entry else []) + dataset_trace(logic_root, connections, ids, total, room_count, matched_terms)
+            if not paged:
+                trace = ([entry] if entry else []) + dataset_trace(logic_root, connections, ids, total, room_count, matched_terms)
         current = owned(db, user, workflow_id, lock=True, write=True)
         scope = db.get(WorkspaceWorkflow, current.id)
         if current.revision != revision:
@@ -1896,6 +2089,8 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
         node = by_id.get(node_id)
         if node is None:
             raise HTTPException(404, "Node not found.")
+        if isinstance(node, Merge):
+            raise HTTPException(422, "Run the full workflow to join all branches from one snapshot.")
         if isinstance(node, Artifacts):
             raise HTTPException(422, "Run the whole workflow to build files.")
         reading = read_source(db, user, source, scope, lock=True)
@@ -1908,6 +2103,8 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             verify_action(db, user, definition, scope)
         parents = {child.id: (parent_id, branch) for (parent_id, branch), child in children.items()
                    if isinstance(by_id[parent_id], LOGIC_TYPES)}
+        if any(isinstance(by_id[parent], Merge) for parent in path_outcomes(parents, node.id)):
+            raise HTTPException(422, "Run the full workflow to evaluate a joined input.")
         found = step_input(db, workflow, parents, node.id)
         if isinstance(found, Missing):
             raise HTTPException(409, {"code": "upstream_required", "node_id": found.node_id})
