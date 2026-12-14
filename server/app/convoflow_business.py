@@ -137,8 +137,9 @@ async def propose(task, instruction, texts, model):
     return response.choices[0].message.content or ""
 
 
-async def extract(node, keys, facts, records, remaining):
-    model = enrichment_model()
+async def extract(node, keys, facts, records, remaining, *, provider=None):
+    model = enrichment_model() if provider is None else "fixture"
+    generate = propose if provider is None else provider
     texts = [records[key].text or "" for key in keys]
     row = {"task":node.task, "model":model, "prompt_version":PROMPT_VERSION,
            "schema_version":SCHEMA_VERSION, "input_ids":keys, "status":"uncertain",
@@ -150,7 +151,7 @@ async def extract(node, keys, facts, records, remaining):
         if remaining <= 0:
             raise TimeoutError
         async with asyncio.timeout(min(12, remaining)):
-            raw = await propose(node.task, node.instruction, texts, model)
+            raw = await generate(node.task, node.instruction, texts, model)
         if raw is None:
             return {**row, "status":"unavailable"}
         if len(raw) > 12000:
@@ -162,8 +163,7 @@ async def extract(node, keys, facts, records, remaining):
         if output.status == "uncertain":
             return row
         data = SCHEMAS.get(node.task, Finding).model_validate(output.data)
-        quotes = "\n".join(texts[i-1] for i in output.evidence)
-        if not supported(data, quotes, texts[0], 1 in output.evidence):
+        if not supported(data, keys, records, row["evidence"]):
             return row
         return {**row, "status":"valid", "data":data.model_dump()}
     except (TimeoutError, OpenAIError):
@@ -230,29 +230,79 @@ def transition(task, data, previous, record_id):
     return status, {**data, "items":items, "confirmed_total":order.total() if status == "confirmed" else "0.00"}
 
 
-def supported(data, quotes, latest, cites_latest):
-    tokens = re.findall(r"[A-Za-z0-9_.-]+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", quotes))
+# The model can cite messages in any order. Resolve chronology from the frozen input.
+_QUOTED = re.compile(r"""["“”‘’«»]|(?:^|\s)'[^']+'|พูดว่า|อ้างว่า|\b(?:said|quoted|forwarded)\b""", re.I)
+_NEGATED = re.compile(
+    r"ไม่|ยังไม่ได้|อย่า|หรือ|ไหม|เหรอ|ล้อเล่น|ประชด|[?？]|"
+    r"\b(?:no|not|never|cannot|maybe|kidding|sarcasm|[a-z]+n['’]t)\b", re.I)
+_MARKERS = {"confirm": r"ยืนยัน|\bconfirm(?:ed)?\b", "cancel": r"ยกเลิก|\bcancel(?:led|ed)?\b",
+            "complete": r"เสร็จสิ้น|\bcompleted\b"}
+
+
+def _tokens(text):
+    return re.findall(r"[A-Za-z0-9_.-]+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+
+
+def supported(data, keys, records, evidence):
+    """Apply the same evidence checks to extraction, human edits and saved proposals."""
+    if not keys or not evidence or not set(evidence).issubset(keys):
+        return False
+    cited = set(evidence)
+    latest = records[keys[0]].text or ""
+    lines = [(key, records[key].text or "") for key in keys]
+    quotes = "\n".join(text for key, text in lines if key in cited)
+    tokens = _tokens(quotes)
     if getattr(data, "reference", None) and data.reference not in tokens:
         return False
     if isinstance(data, Product) and data.sku not in tokens:
         return False
     if isinstance(data, Order):
+        if data.intent in _MARKERS:
+            intents = {intent for intent, pattern in _MARKERS.items() if re.search(pattern, latest, re.I)}
+            if (keys[0] not in cited or data.reference not in _tokens(latest)
+                    or intents != {data.intent} or _QUOTED.search(latest)
+                    or _NEGATED.search(latest)):
+                return False
         if data.items and data.currency not in quotes.upper() and not (
                 data.currency == "THB" and ("บาท" in quotes or "฿" in quotes)):
             return False
-        newest = latest.lower()
-        if data.intent in {"confirm", "cancel", "complete"}:
-            markers = {"confirm": r"ยืนยัน|\bconfirm(?:ed)?\b", "cancel": r"ยกเลิก|\bcancel(?:led|ed)?\b",
-                       "complete": r"เสร็จสิ้น|\bcompleted\b"}
-            if (not cites_latest or not re.search(markers[data.intent], newest)
-                    or re.search(r"ไม่|ยังไม่ได้|อย่า|หรือ|ไหม|[?]|\b(?:no|not|never|don't)\b", newest)):
-                return False
-        numbers = {Decimal(t) for t in tokens if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", t)}
-        if any(
-            i.sku not in tokens or i.quantity not in numbers or Decimal(i.unit_price) not in numbers
-            for i in data.items
-        ):
+        if data.items:
+            # Never borrow a quantity from a different SKU's message or an older
+            # order when the latest message mentioning this SKU supersedes it.
+            evidence_by_sku = {}
+            needed = {item.sku for item in data.items}
+            for key, text in lines:
+                words = _tokens(text)
+                for sku in needed.intersection(words):
+                    evidence_by_sku.setdefault(sku, (key, text, words))
+            for item in data.items:
+                if item.sku not in evidence_by_sku:
+                    return False
+                key, text, words = evidence_by_sku[item.sku]
+                if key not in cited or _QUOTED.search(text):
+                    return False
+                numbers = [Decimal(t) for t in words if t not in (item.sku, data.reference)
+                           and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", t)]
+                # Explicitly labelled quantities and unit prices cannot trade places.
+                if len(needed) == 1:
+                    clean = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+                    quantities = re.findall(r"(?<![\w.])(\d+)\s*(?:ชิ้น|pcs\b|units\b|[x×])", clean, re.I)
+                    prices = re.findall(r"(?:ชิ้นละ|ราคา|unit price|(?<=\d)\s*[x×])\s*(\d+(?:\.\d+)?)", clean, re.I)
+                    if quantities and Decimal(quantities[-1]) != item.quantity:
+                        return False
+                    if prices and Decimal(prices[-1]) != Decimal(item.unit_price):
+                        return False
+                for number in (Decimal(item.quantity), Decimal(item.unit_price)):
+                    if number not in numbers:
+                        return False
+                    numbers.remove(number)
+    if isinstance(data, Feedback):
+        ratings = re.findall(r"(?<![\d./])([1-5])\s*/\s*5(?!\d|[./]\d)", latest)
+        if (keys[0] not in cited or ratings != [str(data.csat)] or _QUOTED.search(latest)
+                or re.search(r"ไม่ได้ให้|ไม่ให้|ไม่ใช่|ไม่ลง|[?？]|\b(?:not|never|no|[a-z]+n['’]t)\b",
+                             latest, re.I)):
             return False
-    if isinstance(data, Feedback) and not re.search(rf"(?<!\d){data.csat}\s*/\s*5(?!\d)", quotes):
-        return False
+        if not (re.fullmatch(r"\s*[1-5]\s*/\s*5\s*", latest) or
+                re.search(r"\b(?:csat|rate|rating|score|stars?)\b|คะแนน|ให้ดาว|ความพึงพอใจ", latest, re.I)):
+            return False
     return True

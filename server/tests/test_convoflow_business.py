@@ -355,3 +355,65 @@ def test_uncertain_review_cannot_create_sales(orders):
     body = {"version":0,"reason":"await confirmation","action":"request_info"}
     assert api.post(url+"/proposals/ex/0",json=body).status_code == 200
     assert api.post(url+"/proposals/ex/0",json={**body,"action":"approve","review_revision":1}).status_code == 409
+
+
+def test_t08_image_without_caption_is_queued_without_model_call(shop, monkeypatch):
+    from app.convohub_line_attachments import LineAttachment
+    api, _, factory = shop
+    with factory() as db:
+        db.add(message(80, 12, CLOCK-timedelta(minutes=5), ""))
+        db.flush()
+        db.add(LineAttachment(message_id=80, kind="image", name="sample.png", size=10,
+                              status="ready", updated_at=CLOCK))
+    async def forbidden(*args):
+        pytest.fail("Uncaptioned images must not be sent to the model")
+    monkeypatch.setattr(biz, "propose", forbidden)
+    body = flow({"kind":"accounts","channel_ids":[1]}, words=[],
+                extra=[{"kind":"extract","id":"ex","task":"order"}],
+                edges=[{"source":"keyword","target":"ex"}])
+    path = save(api,body)
+    url, proposal = run(api,path)
+    assert proposal["status"] == "uncertain" and proposal["data"] is None
+    assert api.post(url+"/proposals/ex/0",json={"reason":"insufficient","version":0}).status_code == 409
+    assert any(row["run_id"] == int(url.split("/")[-1]) for row in api.get(QUEUE).json()["items"])
+    with factory() as db:
+        assert db.scalar(select(biz.BusinessVersion)) is None
+
+
+def test_t08_contrasting_csat_and_sentiment(shop, monkeypatch):
+    api, _, factory = shop
+    with factory() as db:
+        db.add(message(81,12,CLOCK-timedelta(minutes=1),"CSAT 4/5 แต่ไม่พอใจ delivery"))
+    calls = []
+    async def fake(task, instruction, texts, model):
+        calls.append(task)
+        data = {"csat":4} if task == "feedback" else {"sentiment":"negative"}
+        return json.dumps({"status":"valid","evidence":[1],"data":data})
+    monkeypatch.setattr(biz, "propose", fake)
+    body = flow({"kind":"accounts","channel_ids":[1]},words=["CSAT"],
+                extra=[{"kind":"split","id":"split","mode":"copy"},
+                       {"kind":"extract","task":"feedback","id":"score"},
+                       {"kind":"extract","task":"sentiment","id":"mood"}],
+                edges=[{"source":"keyword","target":"split"},
+                       {"source":"split","target":"score","branch":"left"},
+                       {"source":"split","target":"mood","branch":"right"}])
+    path = save(api,body)
+    result = api.post(path+"/runs",json={"revision":1}).json()
+    assert [node["proposals"][0]["data"] for node in result["logic"][1:]] == [
+        {"csat":4}, {"sentiment":"negative"}]
+    assert api.get(path+"/runs/"+str(result["id"])).json()["logic"] == result["logic"]
+    assert calls == ["feedback","sentiment"]
+
+
+def test_stored_unsafe_order_cannot_be_approved(orders, monkeypatch):
+    from app.convohub_registry_line import HubLineMessage
+    api, _, factory, _, path = orders
+    with factory() as db:
+        db.get(HubLineMessage,50).text = 'They said "confirm REF42 A 8 x 1000 THB"'
+    with monkeypatch.context() as legacy:
+        legacy.setattr(biz, "supported", lambda *args: True)
+        url, proposal = run(api,path)
+        assert proposal["status"] == "valid"
+    assert api.post(url+"/proposals/ex/0",json={"version":0,"reason":"old model"}).status_code == 422
+    with factory() as db:
+        assert db.scalar(select(biz.BusinessVersion)) is None

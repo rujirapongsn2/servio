@@ -2777,11 +2777,11 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
                     or data.get("intent") != original.get("intent")
                     or data.get("currency") != original.get("currency")):
                 raise HTTPException(422, "Cannot change reference, currency or intent.")
-            texts = [rows[k].text for k in item["evidence"]]
-            if not business.supported(corrected, "\n".join(texts), rows[item["input_ids"][0]].text,
-                                      item["input_ids"][0] in item["evidence"]):
-                raise HTTPException(422, "Correction lacks evidence.")
             item = {**item, "data":data}
+        if item["task"] in ("order", "feedback", "product") or body.correction is not None:
+            schema = business.SCHEMAS.get(item["task"], business.Finding)
+            if not business.supported(schema.model_validate(item["data"]), item["input_ids"], rows, item["evidence"]):
+                raise HTTPException(422, "Insufficient evidence for the reviewed data.")
         event = business.digest(sorted(item["evidence"], key=order))
         previous = versions[0] if versions else None
         duplicate = next((v for v in versions if v.event_key == event), None)
