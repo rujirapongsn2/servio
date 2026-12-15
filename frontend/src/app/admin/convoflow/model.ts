@@ -58,7 +58,7 @@ export type Step = StepBase & (
       sort: "group" | "asc" | "desc"; deduplicate: "none" | "customer" | "conversation"; transform: "none" | "upper" | "lower";
       required: (typeof fields[number])[]; labels: Record<string,string>; timezone: string; retries: number; language: "th" | "en" }
   | { kind: "summary"; language: "th" | "en"; focus: string }
-  | { kind: "action"; integration_id: number | null; integration_version: string }
+  | { kind: "action"; integration_id: number | null; integration_version: string; simulation?: {id:string;version:string}[] }
   | { kind: "artifacts"; formats: ArtifactFormat[] }
 );
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
@@ -443,7 +443,11 @@ function parseStep(value: unknown): Step {
       break;
     case "action":
       if ((value.integration_id === null || id(value.integration_id)) && typeof value.integration_version === "string") {
-        return { ...base, kind, integration_id: value.integration_id, integration_version: value.integration_version };
+        const refs = value.simulation === undefined ? [] : value.simulation;
+        if (!Array.isArray(refs) || !refs.every(r=>isRow(r) && typeof r.id==="string" && typeof r.version==="string")
+          || (refs.length && (value.integration_id || value.integration_version))) break;
+        return { ...base, kind, integration_id: value.integration_id, integration_version: value.integration_version,
+          ...(refs.length ? {simulation:refs.map(({id,version})=>({id,version}))} : {}) };
       }
       break;
     case "extract": {

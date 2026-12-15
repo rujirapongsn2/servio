@@ -8,6 +8,7 @@ for i in {1..30}; do if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/
 cd server
 export DATABASE_URL="postgresql://postgres:fixtureonly@127.0.0.1:$port/servio_test" DATABASE_AUTO_INIT=false OPENAI_API_KEY=fixture-only
 export CONVOHUB_TEST_DATABASE_URL="$DATABASE_URL"
+export CONVOFLOW_SIMULATION_WORKSPACE=11
 set -o pipefail
 ui=$(mktemp -d "${TMPDIR:-/tmp}/servio26-browser.XXXXXX")
 echo "$ui"
@@ -73,6 +74,9 @@ sales["definition"]["nodes"][2].update(period="custom",start="2026-11-26T00:00:0
 for i,n in enumerate(sales["definition"]["nodes"]):
     n["x"]=210*i
 assert api.post(WORKFLOWS,json=sales).status_code==201
+catalog=api.get("/api/admin/convoflow/simulation-destinations?workspace_id=11&channel_id=1").json()
+targets=[{"id":d["id"], "version":d["version"]} for d in catalog if d["id"] in ("line_text","wa_text","webhook")]
+assert len(targets)==3
 for width in (390,1366):
     body=flow({"kind":"accounts","channel_ids":[1,5]},extra=[{**DATASET,"scope":"conversation"}],edges=[{"source":"keyword","target":"both"}])
     for i,n in enumerate(body["definition"]["nodes"]):
@@ -83,6 +87,8 @@ for width in (390,1366):
     report = flow({"kind":"workspace","membership":"include_new"}, words=[],
                   extra=[{"kind":"split","id":"split"}, {"kind":"table","id":"table"}],
                   edges=[{"source":"keyword","target":"split"},{"source":"split","target":"table","branch":"customer"}])
+    report["definition"]["nodes"].append({"id":"out","kind":"action","simulation":targets,"y":0})
+    report["definition"]["edges"].append({"source":"table","target":"out","branch":"success"})
     report["name"]="Counts "+str(width)
     report["definition"]["nodes"][2]["period"]="yesterday"
     for i,node in enumerate(report["definition"]["nodes"]):
@@ -179,6 +185,15 @@ try {
  console.log('UI PASS',width,'scope, calendar, save');
  await page.goto(url+'/flow?workspace=11');
  await page.getByText('Counts '+width,{exact:false}).first().click();
+ await page.locator('.react-flow__node[data-id="out"]').click();
+ const email=page.getByRole('checkbox',{name:/Email · HTML/});
+ await email.check();
+ assert.equal(await page.getByRole('checkbox',{name:/LINE · Text/}).isChecked(),true);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ const saveTargets=page.waitForResponse(r=>r.url().includes('/workflows/')&&r.request().method()==='PUT');
+ await page.getByRole('button',{name:'บันทึกฉบับร่าง'}).click();
+ const targetFlow=await (await saveTargets).json();
+ assert.equal(targetFlow.definition.nodes.find(n=>n.id==="out").simulation.length,4);
  await page.locator('.react-flow__node[data-id="table"]').click();
  assert.equal(await page.getByLabel('จัดกลุ่มตาม').inputValue(),'channel');
  await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
@@ -190,6 +205,18 @@ try {
  assert.deepEqual(await counts.locator('tbody tr td:nth-child(2)').allTextContents(),['1','1']);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'yesterday table');
+ const simulate=page.getByRole('button',{name:'จำลองการส่ง',exact:true});
+ await simulate.click();
+ const results=page.locator('fieldset').filter({has:page.locator('legend').filter({hasText:'ไม่มีการส่งจริง'})}).last();
+ await results.getByText('ติดข้อจำกัด · ส่ง 0',{exact:true}).waitFor();
+ await results.getByRole('button',{name:'ลองใหม่เฉพาะที่ส่งได้'}).click();
+ await results.getByText('รับคำขอแล้ว · ส่ง 2',{exact:true}).waitFor();
+ await results.getByRole('button',{name:'ตรวจผลเดิม'}).click();
+ await results.getByRole('button',{name:'ตรวจผลเดิม'}).waitFor({state:'hidden'});
+ assert.equal(await results.getByText('รับคำขอแล้ว · ส่ง 1',{exact:true}).count(),2);
+ assert.equal(await results.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+ assert.equal(await page.getByRole('button',{name:'ยืนยันส่ง'}).count(),0);
+ console.log('UI PASS',width,'simulation, retry and reconcile');
  await page.goto(url+'/flow?workspace=11');
  await page.getByRole('button',{name:/คิวเหตุและ SLA/}).click();
  const queue = page.getByRole('dialog',{name:'คิวเหตุและ SLA'});

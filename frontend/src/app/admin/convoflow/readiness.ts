@@ -72,7 +72,7 @@ export function workflowIssues(definition: Definition): Issue[] {
         }
         break;
       }
-      case "action": if (!node.integration_id || !node.integration_version) issues.push({ ...issue, code: "integration" }); break;
+      case "action": if (!node.simulation?.length && (!node.integration_id || !node.integration_version)) issues.push({ ...issue, code: "integration" }); break;
       case "artifacts": if (!node.formats.length) issues.push({ ...issue, code: "formats" }); break;
       case "keyword": if (node.words.length > 10 || node.words.some(word => word.length > 100)) issues.push({ ...issue, code: "keywords" }); break;
     }

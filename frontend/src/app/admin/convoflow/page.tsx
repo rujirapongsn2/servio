@@ -18,6 +18,7 @@ import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
 import { IncidentQueue } from "./IncidentQueue";
+import { SimulationSettings, SimulationResults } from "./Simulation";
 import { BusinessQueue, RunProposals, ExtractionSettings } from "./BusinessReview";
 import { ProcessingSettings } from "./ProcessingSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
@@ -1221,7 +1222,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
         {saved && <ScheduleSettings windowStep={definition.nodes.find(n => n.kind === "window")} initialReviews={initialReviews} key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
-          scoped={!!scope} disabled={busy || dirty} hasAction={!!actionStep} destination={destination?.name}
+          scoped={!!scope} disabled={busy || dirty} hasAction={!!actionStep && !actionStep.simulation?.length} destination={destination?.name}
           date={date} locale={locale} tr={tr} onStatus={setScheduleStatus}
           onRun={id => {
             setError("");
@@ -1507,7 +1508,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
             {format.toUpperCase()}
           </label>)}
         </fieldset>}
-        {step?.kind === "action" && <>
+        {step?.kind === "action" && scope && <SimulationSettings key={integrationQuery} query={integrationQuery} step={step} update={update} tr={tr}/>}
+        {step?.kind === "action" && !step.simulation?.length && <>
           <label className="grid gap-1">{tr("ระบบปลายทาง", "Custom API destination")}
             <select className={control} value={integrations.find(item => item.id === step.integration_id && item.version === step.integration_version)?.id ?? ""}
               onChange={event => {
@@ -1572,7 +1574,10 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         {lastRun.logic.map(node => <div key={node.id} className="grid gap-1 rounded-lg border border-border p-2">
           <h3 className="text-sm font-semibold">{stepTitle(node, tr)} {node.skipped && <span className="text-fg-2">{tr("· ข้าม", "· Skipped")}</span>}</h3>
           <Coverage coverage={node.coverage} tr={tr} />
-          {node.action && saved && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
+          {node.action && saved && !!actionStep?.simulation?.length &&
+            <SimulationResults key={lastRun.id} path={`${base}/workflows/${saved.id}/runs/${lastRun.id}`}
+              enabled={lastRun.status==="succeeded" && !dirty && saved.revision===lastRun.revision && !!node.action.fields} tr={tr}/>}
+          {node.action && saved && !actionStep?.simulation?.length && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
             allowed={lastRun.status === "succeeded" && !dirty && !!destination && saved.revision === lastRun.revision}
             send={async () => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, { method: "POST" }))} />}
           {node.artifacts?.status === "incomplete" && <p role="status" className="text-sm text-fg-2">

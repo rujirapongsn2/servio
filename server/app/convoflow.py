@@ -18,6 +18,7 @@ from sqlalchemy import insert, ForeignKey, Index, Integer, JSON, true, String, a
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth import get_current_user
+from app import convoflow_simulation as simulator
 from app.convoflow_artifacts import ArtifactFile, ArtifactFormat, FILENAME, MAX_FILE_BYTES, MIME_TYPES, RENDERERS, make_report
 from app.convoflow_action import (
     WorkspaceDestination, WorkspaceReportGrant, action_integration, available_integrations, eligible, send_report, version,
@@ -325,8 +326,15 @@ class Summary(Step):
 
 class Action(Step):
     kind: Literal["action"]
+    simulation: list[simulator.Target] = Field(default_factory=list, max_length=16)
     integration_id: PositiveId | None = None
     integration_version: Annotated[str, StringConstraints(max_length=48)] = ""
+
+    @model_validator(mode="after")
+    def one_transport(self):
+        if self.simulation and (self.integration_id is not None or self.integration_version):
+            raise ValueError("Select either simulation or live delivery.")
+        return self
 
 
 class Artifacts(Step):
@@ -521,7 +529,7 @@ def graph_steps(definition: Definition):
                     if not isinstance(source, (Condition, Semantic, Choice)) or rule.branch not in branches_for(source):
                         raise HTTPException(422, "Select a valid output from an upstream node on the same path.")
         if isinstance(node, Action) and (
-            not isinstance(parent, (Summary, Table)) or branch != "success" or node.integration_id is None or not node.integration_version
+            not isinstance(parent, (Summary, Table)) or branch != "success" or (not node.simulation and (node.integration_id is None or not node.integration_version))
         ):
             raise HTTPException(422, "Connect a configured Action to LLM Summary's success output.")
         if isinstance(node, Artifacts) and (not isinstance(parent, (Summary, Table)) or branch != "artifacts" or not node.formats):
@@ -862,6 +870,13 @@ def source_entry(source: Source, record: dict) -> dict | None:
 
 def verify_action(db: Session, user: str, definition: Definition, scope: WorkspaceWorkflow | None, *, draft=False):
     action = next((node for node in definition.nodes if isinstance(node, Action)), None)
+    if action and action.simulation:
+        graph_steps(definition)
+        parent = next(e.source for e in definition.edges if e.target == action.id)
+        files = {e.target for e in definition.edges if e.source == parent and e.branch == "artifacts"}
+        formats = {fmt for n in definition.nodes if isinstance(n, Artifacts) and n.id in files for fmt in n.formats}
+        simulator.validate(scope, action.simulation, formats)
+        return action
     if action is None or (draft and action.integration_id is None):
         return None
     if scope:
@@ -1013,7 +1028,7 @@ def create(draft: CreateDraft, user: str = Depends(get_current_user)):
                 raise HTTPException(404, "Workspace workflow required.")
             require_editor(user)
         definition = publish_sources(db, user, definition, scope)
-        if scope:
+        if scope or any(isinstance(n, Action) and n.simulation for n in definition.nodes):
             verify_action(db, user, definition, scope, draft=True)
         row = Workflow(owner_id=owner_id, name=draft.name, definition=stored(definition))
         db.add(row)
@@ -1032,7 +1047,7 @@ def edit(workflow_id: int, draft: Edit, user: str = Depends(get_current_user)):
             raise HTTPException(409, "Workflow changed. Reload before saving.")
         scope = db.get(WorkspaceWorkflow, row.id)
         definition = publish_sources(db, user, load_definition(stored(draft.definition), scope), scope)
-        if scope:
+        if scope or any(isinstance(n, Action) and n.simulation for n in definition.nodes):
             verify_action(db, user, definition, scope, draft=True)
         row.name = draft.name
         row.definition = stored(definition)
@@ -2306,6 +2321,14 @@ def latest_run(workflow_id: int, user: str = Depends(get_current_user)):
         return run_info(db, user, row) if row else None
 
 
+@router.get("/simulation-destinations")
+def simulation_destinations(workspace_id: int, channel_id: int | None = None, user: str = Depends(get_current_user)):
+    with get_db() as db:
+        scope = WorkspaceWorkflow(workspace_id=workspace_id, channel_id=channel_id)
+        workflow_authority(db, user, scope)
+        return list(simulator.catalog(scope).values())
+
+
 @router.get("/integrations")
 def integrations(workspace_id: Annotated[int | None, Query(gt=0)] = None,
                  channel_id: Annotated[int | None, Query(gt=0)] = None, user: str = Depends(get_current_user)):
@@ -2522,7 +2545,9 @@ def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(
             publish_sources(db, user, definition, scope)
             if request.deliver and not any(isinstance(node, Action) for node in definition.nodes):
                 raise HTTPException(422, "Schedule delivery requires an Action node.")
-            verify_action(db, user, definition, scope)
+            transport = verify_action(db, user, definition, scope)
+            if request.deliver and isinstance(transport, Action):
+                raise HTTPException(422, "Simulations cannot be scheduled for live delivery.")
         elif scope:
             hold(db, user, scope)
         schedule = db.get(Schedule, workflow_id, with_for_update=True)
@@ -2561,7 +2586,24 @@ def deliver(workflow_id: int, run_id: int, user: str = Depends(get_current_user)
     return deliver_run(workflow_id, run_id, user)
 
 
-def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_id):
+@router.post("/workflows/{workflow_id}/runs/{run_id}/simulate")
+def simulate_run(workflow_id: int, run_id: int, command: simulator.Command, user: str = Depends(get_current_user)):
+    try:
+        with get_db() as db:
+            _, action, arguments = authorized_report(db, workflow_id, run_id, user, None, None, mock=True)
+            return simulator.simulate(db, db.get(Run, run_id), action, arguments,
+                                      principal(db, user).id, now_utc(), command.operation)
+    except HTTPException as exc:
+        # Record a denial separately after rolling back any partial fixture receipts.
+        with get_db() as db:
+            run = db.get(Run, run_id)
+            if run and run.workflow_id == workflow_id:
+                db.add(AuditEvent(workflow_id=workflow_id, revision=run.revision, actor_id=principal(db, user).id,
+                    stage="simulation", run_id=run_id, at=now_utc(), status="blocked", reason=f"http_{exc.status_code}"))
+        raise
+
+
+def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_id, *, mock=False):
     workflow = owned(db, user, workflow_id, lock=True, write=True)
     scope = db.get(WorkspaceWorkflow, workflow.id)
     row = db.scalar(select(Run).where(Run.id == run_id, Run.workflow_id == workflow_id).with_for_update())
@@ -2582,7 +2624,9 @@ def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_
     visible = visible_ids(db, messages, preview["input_ids"])
     if not set(preview["input_ids"]) <= visible:
         raise SourceChanged()
-    return scope is not None, tool.config, preview["arguments"]
+    if isinstance(tool, Action) != mock:
+        raise HTTPException(409, "Simulation and live delivery cannot be interchanged.")
+    return scope is not None, tool if mock else tool.config, preview["arguments"]
 
 
 def deliver_run(workflow_id: int, run_id: int, user: str, *, schedule_generation: str | None = None,

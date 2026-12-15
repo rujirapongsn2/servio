@@ -199,3 +199,20 @@ test("runs carry LINE, WhatsApp and Web Chat evidence and mark a partial Source 
   assert.throws(bad("sms:1", "/admin/convohub?line_channel_id=1&thread_id=1&message_id=1"), /Invalid message reference/);
   assert.throws(bad("whatsapp:1", "https://example.com/?whatsapp_channel_id=1"), /Invalid message reference/);
 });
+
+test("simulation preserves scoped references without a live integration", () => {
+  const flow = valid();
+  const refs = [{ id: "email", version: "a".repeat(32) }, { id: "webhook", version: "b".repeat(32) }];
+  const action = step("action", { integration_id: null, integration_version: "", simulation: refs });
+  flow.nodes.push(step("summary", { language: "th", focus: "" }), action);
+  flow.edges.push(edge("window", "summary"), edge("summary", "action", "success"));
+  const saved = { id: 1, revision: 1, name: "Fixture", definition: flow };
+  const parsed = model.parseWorkflow(saved).definition;
+  assert.deepEqual(parsed.nodes.at(-1).simulation, refs);
+  assert.deepEqual(workflowIssues(parsed), []);
+  action.integration_id = 9;
+  assert.throws(() => model.parseWorkflow(saved));
+  action.integration_id = null;
+  action.simulation = [];
+  assert.ok(workflowIssues(flow).some(issue => issue.code === "integration"));
+});

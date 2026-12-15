@@ -13,10 +13,11 @@ from app.convoflow_orders import Policy, Review, ReviewItem
 from app.convoflow_business import BusinessVersion
 from app.convoflow_action import WorkspaceDestination, WorkspaceReportGrant
 from app.convoflow_artifacts import ArtifactFile
+from app.convoflow_simulation import Receipt
 from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Schedule, WorkerPulse
 
 TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, StepRun.__table__, Schedule.__table__, Job.__table__,
-          JobPage.__table__, Delivery.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__, WorkspaceReportGrant.__table__,
+          JobPage.__table__, Delivery.__table__, Receipt.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__, WorkspaceReportGrant.__table__,
           AuditEvent.__table__, WorkerPulse.__table__, BusinessVersion.__table__, Policy.__table__, Review.__table__, ReviewItem.__table__] + INCIDENT_TABLES
 SCHEDULE_ACTOR_UPGRADE = (
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS run_as_id INTEGER REFERENCES admins(id) ON DELETE SET NULL"
