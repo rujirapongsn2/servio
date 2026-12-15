@@ -59,7 +59,7 @@ export type Step = StepBase & (
       required: (typeof fields[number])[]; labels: Record<string,string>; timezone: string; retries: number; language: "th" | "en" }
   | { kind: "summary"; language: "th" | "en"; focus: string }
   | { kind: "action"; integration_id: number | null; integration_version: string; simulation?: {id:string;version:string}[] }
-  | { kind: "artifacts"; formats: ArtifactFormat[] }
+  | { kind: "artifacts"; formats: ArtifactFormat[]; template?: ReportTemplate }
 );
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
 export type WorkflowScope = { workspaceId: number; channelId: number | null };
@@ -117,7 +117,9 @@ export function parseNodeProgress(value: unknown): RunNodeProgress {
   return { id: value.node_id, status, branches: value.branches };
 }
 
-export const artifactFormats = ["md", "docx", "pdf", "html", "xlsx"] as const;
+export type ReportTemplate = {layout:"standard"|"executive"; header:string; footer:string; logo:boolean; chart:boolean};
+export const defaultReportTemplate:ReportTemplate = {layout:"standard",header:"",footer:"",logo:false,chart:true};
+export const artifactFormats = ["md", "docx", "pdf", "html", "xlsx", "csv"] as const;
 export type ArtifactFormat = typeof artifactFormats[number];
 
 function isArtifactFormat(value: unknown): value is ArtifactFormat {
@@ -146,7 +148,9 @@ export function parseArtifactHistory(value: unknown) {
 function parseArtifacts(value: unknown) {
   if (!isRow(value) || typeof value.status !== "string" || !Array.isArray(value.failed)
     || !value.failed.every(isArtifactFormat)) throw new Error("Invalid artifacts");
-  return { status: value.status, files: parseArtifactFiles(value.files), failed: value.failed };
+  const oversized = value.oversized ?? [];
+  if (!Array.isArray(oversized) || !oversized.every(isArtifactFormat)) throw new Error("Invalid size limits");
+  return { status: value.status, files: parseArtifactFiles(value.files), failed: value.failed, oversized };
 }
 
 export function id(value: unknown): value is number {
@@ -439,7 +443,13 @@ function parseStep(value: unknown): Step {
       if (typeof value.rule === "string") return { ...base, kind, rule: value.rule };
       break;
     case "artifacts":
-      if (Array.isArray(value.formats) && value.formats.every(isArtifactFormat)) return { ...base, kind, formats: value.formats };
+      if (Array.isArray(value.formats) && value.formats.every(isArtifactFormat)) {
+        const t = value.template;
+        if (t === undefined) return { ...base, kind, formats:value.formats };
+        if (isRow(t) && (t.layout==="standard" || t.layout==="executive") &&
+            typeof t.header==="string" && typeof t.footer==="string" && typeof t.logo==="boolean" && typeof t.chart==="boolean")
+          return { ...base, kind, formats:value.formats, template:{layout:t.layout,header:t.header,footer:t.footer,logo:t.logo,chart:t.chart} };
+      }
       break;
     case "action":
       if ((value.integration_id === null || id(value.integration_id)) && typeof value.integration_version === "string") {

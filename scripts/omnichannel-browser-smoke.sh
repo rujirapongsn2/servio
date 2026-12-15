@@ -89,6 +89,8 @@ for width in (390,1366):
                   edges=[{"source":"keyword","target":"split"},{"source":"split","target":"table","branch":"customer"}])
     report["definition"]["nodes"].append({"id":"out","kind":"action","simulation":targets,"y":0})
     report["definition"]["edges"].append({"source":"table","target":"out","branch":"success"})
+    report["definition"]["nodes"].append({"id":"files","kind":"artifacts","formats":["pdf","xlsx","md","html","docx"],"y":160})
+    report["definition"]["edges"].append({"source":"table","target":"files","branch":"artifacts"})
     report["name"]="Counts "+str(width)
     report["definition"]["nodes"][2]["period"]="yesterday"
     for i,node in enumerate(report["definition"]["nodes"]):
@@ -185,6 +187,14 @@ try {
  console.log('UI PASS',width,'scope, calendar, save');
  await page.goto(url+'/flow?workspace=11');
  await page.getByText('Counts '+width,{exact:false}).first().click();
+ await page.locator('.react-flow__node[data-id="files"]').click();
+ await page.getByRole('checkbox',{name:'CSV',exact:true}).check();
+ await page.getByLabel('แม่แบบรายงาน').selectOption('executive');
+ await page.getByRole('checkbox',{name:'โลโก้ Servio'}).check();
+ await page.getByText('หัวและท้ายรายงาน',{exact:true}).click();
+ await page.getByLabel('หัวรายงาน',{exact:true}).fill('ทีมขาย · {workflow}');
+ await page.getByLabel('ท้ายรายงาน',{exact:true}).fill('v{revision}');
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  await page.locator('.react-flow__node[data-id="out"]').click();
  const email=page.getByRole('checkbox',{name:/Email · HTML/});
  await email.check();
@@ -194,6 +204,10 @@ try {
  await page.getByRole('button',{name:'บันทึกฉบับร่าง'}).click();
  const targetFlow=await (await saveTargets).json();
  assert.equal(targetFlow.definition.nodes.find(n=>n.id==="out").simulation.length,4);
+ const exported=targetFlow.definition.nodes.find(n=>n.id==="files");
+ assert.equal(exported.template.layout,"executive");
+ assert.equal(exported.template.header,"ทีมขาย · {workflow}");
+ assert.equal(exported.formats.length,6);
  await page.locator('.react-flow__node[data-id="table"]').click();
  assert.equal(await page.getByLabel('จัดกลุ่มตาม').inputValue(),'channel');
  await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
@@ -205,6 +219,13 @@ try {
  assert.deepEqual(await counts.locator('tbody tr td:nth-child(2)').allTextContents(),['1','1']);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'yesterday table');
+ assert.equal(await page.getByRole('button',{name:/ดาวน์โหลด (CSV|XLSX|DOCX|MD|HTML|PDF)$/}).count(),6);
+ const downloaded=page.waitForEvent('download');
+ await page.getByRole('button',{name:'ดาวน์โหลด CSV'}).click();
+ const csvFile=await downloaded;
+ const text=require('node:fs').readFileSync(await csvFile.path(),'utf8');
+ assert.ok(text.includes('"line:1","1"') && text.includes('"whatsapp:5","1"'));
+ console.log('UI PASS',width,'executive template and CSV download');
  const simulate=page.getByRole('button',{name:'จำลองการส่ง',exact:true});
  await simulate.click();
  const results=page.locator('fieldset').filter({has:page.locator('legend').filter({hasText:'ไม่มีการส่งจริง'})}).last();
@@ -217,6 +238,9 @@ try {
  assert.equal(await results.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
  assert.equal(await page.getByRole('button',{name:'ยืนยันส่ง'}).count(),0);
  console.log('UI PASS',width,'simulation, retry and reconcile');
+ await page.goto(url+'/flow?workspace=11&history='+targetFlow.id);
+ await page.getByRole('button',{name:'ดาวน์โหลด CSV'}).waitFor();
+ assert.equal(await page.getByRole('button',{name:'ผลรัน',exact:true}).getAttribute('aria-pressed'),'true');
  await page.goto(url+'/flow?workspace=11');
  await page.getByRole('button',{name:/คิวเหตุและ SLA/}).click();
  const queue = page.getByRole('dialog',{name:'คิวเหตุและ SLA'});

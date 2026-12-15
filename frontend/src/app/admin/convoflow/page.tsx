@@ -9,12 +9,12 @@ import "reactflow/dist/style.css";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { conditionScopes, acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { conditionScopes, acceptedInputs, arrangeSteps, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 
-import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
+import { ArtifactDownloads, ArtifactHistory, ReportSettings } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
 import { IncidentQueue } from "./IncidentQueue";
@@ -680,8 +680,8 @@ function ActivitySummary({ activity, locale, tr }: { activity: WorkflowActivity;
   </span>;
 }
 
-function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
-  initialReviews: boolean; initial: Workflow | null; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
+function Editor({ initialHistory, initialReviews, initial, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
+  initialHistory: boolean; initialReviews: boolean; initial: Workflow | null; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
   canManageDestinations: boolean;
   onBack: () => void; onSaved: (workflow: Workflow) => void; tr: Translate; locale: string;
 }) {
@@ -694,7 +694,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const [definition, setDefinition] = useState(initial?.definition ?? emptyDefinition);
   const [nodeDimensions, setNodeDimensions] = useState<Partial<Record<string, NonNullable<NodeDimensionChange["dimensions"]>>>>({});
   const [selected, setSelected] = useState<string | null>(null);
-  const [panel, setPanel] = useState<"editor" | "runs" | "files">("editor");
+  const [panel, setPanel] = useState<"editor" | "runs" | "files">(initialHistory?"runs":"editor");
   const [showMap, setShowMap] = useState(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
@@ -1499,15 +1499,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           </label>
           <p className="text-xs text-fg-2">{tr("ตอนรัน ระบบส่งข้อความในกิ่งนี้ให้ LLM ที่ตั้งค่าไว้", "Runs send this branch’s text to the configured LLM.")}</p>
         </>}
-        {step?.kind === "artifacts" && <fieldset className="grid gap-2">
-          <legend className="font-medium">{tr("รูปแบบไฟล์", "File formats")}</legend>
-          {artifactFormats.map(format => <label key={format} className="flex w-fit items-center gap-2">
-            <input type="checkbox" checked={step.formats.includes(format)} onChange={event => update({
-              ...step, formats: event.target.checked ? [...step.formats, format] : step.formats.filter(item => item !== format),
-            })} />
-            {format.toUpperCase()}
-          </label>)}
-        </fieldset>}
+        {step?.kind === "artifacts" && <ReportSettings step={step} update={update} tr={tr}
+          hasTable={definition.edges.some(edge=>edge.target===step.id && definition.nodes.some(n=>n.id===edge.source && n.kind==="table"))}/>}
         {step?.kind === "action" && scope && <SimulationSettings key={integrationQuery} query={integrationQuery} step={step} update={update} tr={tr}/>}
         {step?.kind === "action" && !step.simulation?.length && <>
           <label className="grid gap-1">{tr("ระบบปลายทาง", "Custom API destination")}
@@ -1588,8 +1581,13 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           </p>}
           {node.artifacts?.files.length && saved ? <ArtifactDownloads
             workflowId={saved.id} runId={lastRun.id} files={node.artifacts.files} tr={tr} /> : null}
-          {!!node.artifacts?.failed.length && <p role="status" className="text-sm text-red-600">
-            {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.map(format => format.toUpperCase()).join(", ")}
+          {!!node.artifacts?.failed.some(f=>!node.artifacts?.oversized.includes(f)) && <p role="status" className="text-sm text-red-600">
+            {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.filter(f=>!node.artifacts?.oversized.includes(f)).map(format => format.toUpperCase()).join(", ")}
+          </p>}
+          {!!node.artifacts?.oversized.length && <p role="alert" className="text-sm text-red-600">
+            {node.artifacts.oversized.map(format=>format.toUpperCase()).join(", ")} · {tr(
+              "เกินขีดจำกัดไฟล์ ลองลดช่วงเวลา หรือเลือก CSV เฉพาะตาราง",
+              "Export limit exceeded. Shorten the period or choose CSV for data only.")}
           </p>}
           {!!node.proposals.length && <RunProposals key={`${lastRun.id}-${node.id}`} items={node.proposals} tr={tr}
             path={scope && saved && !oldRun ? `${base}/workflows/${saved.id}/runs/${lastRun.id}/proposals/${node.id}` : null} />}
@@ -1633,6 +1631,8 @@ export default function ConvoFlowPage() {
   const [initialReviews, setInitialReviews] = useState(false);
   const [listStale, setListStale] = useState(false);
   const [active, setActive] = useState<Workflow | "new" | null>(null);
+  const [initialHistory,setInitialHistory] = useState(false);
+  const historyChecked = useRef(false);
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState<number | null>(null);
@@ -1663,8 +1663,18 @@ export default function ConvoFlowPage() {
     ]).then(([list, sources]) => {
       if (abort.signal.aborted) return;
       if (!Array.isArray(list)) throw new Error("Invalid workflow list");
-      setWorkflows(list.map(parseWorkflow));
+      const workflows = list.map(parseWorkflow);
+      setWorkflows(workflows);
       setListStale(false);
+      if (!historyChecked.current) {
+        historyChecked.current = true;
+        const params = new URLSearchParams(window.location.search);
+        const requested = workflows.find(w=>String(w.id)===params.get("history"));
+        if (requested && selectedScope===(params.get("workspace")??"personal")) {
+          setInitialHistory(true);
+          setActive(requested);
+        }
+      }
       const loaded = parseChannels(sources);
       setChannels(loaded);
       if (workspace?.canManageDestinations) setCreateChannel("workspace");
@@ -1718,10 +1728,10 @@ export default function ConvoFlowPage() {
   const delegatedChannel = createChannel === "workspace" ? null : Number(createChannel);
   const needsChannel = !!workspace && (!createChannel || !channels.length) && !loading && !failed;
 
-  if (active) return <Editor initialReviews={initialReviews} initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
+  if (active) return <Editor initialHistory={initialHistory} initialReviews={initialReviews} initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
     scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: delegatedChannel } : undefined) : active.scope}
     workspaceName={workspace?.name} canManageDestinations={!!workspace?.canManageDestinations}
-    onBack={() => { setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
+    onBack={() => { setInitialHistory(false); setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
     onSaved={workflow => setWorkflows(previous => [workflow, ...previous.filter(item => item.id !== workflow.id)])} />;
 
   return <section className="grid min-w-0 gap-4 p-4 sm:p-6 lg:p-8">

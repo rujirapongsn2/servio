@@ -19,7 +19,10 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.auth import get_current_user
 from app import convoflow_simulation as simulator
-from app.convoflow_artifacts import ArtifactFile, ArtifactFormat, FILENAME, MAX_FILE_BYTES, MIME_TYPES, RENDERERS, make_report
+from app.convoflow_artifacts import (
+    ArtifactFile, ArtifactFormat, FILENAME, MAX_FILE_BYTES, MAX_LINKS, MIME_TYPES, RENDERERS,
+    ReportTemplate, ReportTooLarge, compose_report,
+)
 from app.convoflow_action import (
     WorkspaceDestination, WorkspaceReportGrant, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
@@ -339,7 +342,8 @@ class Action(Step):
 
 class Artifacts(Step):
     kind: Literal["artifacts"]
-    formats: list[ArtifactFormat] = Field(default_factory=lambda: ["md"], max_length=5)
+    formats: list[ArtifactFormat] = Field(default_factory=lambda: ["md"], max_length=6)
+    template: ReportTemplate = Field(default_factory=ReportTemplate)
 
 
 Logic = Extract | Table | Semantic | Choice | Condition | Summary | Action | Artifacts | Split | Merge | Loop | Stop | Wait
@@ -1635,7 +1639,7 @@ def complete_inputs(trace):
                for entry in trace if entry["kind"] != "artifacts")
 
 
-def build_artifacts(trace: list[dict], definition: Definition, name: str, at: datetime, progress: NodeProgress) -> dict[str, bytes]:
+def build_artifacts(trace, definition, name, at, progress, *, workflow_id, workspace_id, revision, ranges, messages) -> dict[str, bytes]:
     node_result = next((node for node in trace if node.get("artifacts")), None)
     if node_result is None:
         return {}
@@ -1648,26 +1652,40 @@ def build_artifacts(trace: list[dict], definition: Definition, name: str, at: da
     entry = node_result["artifacts"]
     summary_id = next(edge.source for edge in definition.edges if edge.target == node_result["node_id"])
     summary = next(node for node in definition.nodes if node.id == summary_id and isinstance(node, (Summary, Table)))
-    points = next(node["summary"]["points"] for node in trace if node["node_id"] == summary_id)
-    report = make_report(name, at, summary.language, points)
-    if isinstance(summary, Table):
-        data = next(node["summary"] for node in trace if node["node_id"] == summary_id)
-        from dataclasses import replace
-        report = replace(report, table=data["rows"], columns=(summary.group_by, f"{summary.metric}({summary.field})"))
+    data = next(node["summary"] for node in trace if node["node_id"] == summary_id)
+    output = next(n for n in definition.nodes if n.id == node_result["node_id"])
+    window = next(n for n in definition.nodes if isinstance(n, Window))
+    columns = (summary.group_by, f"{summary.metric}({summary.field})") if isinstance(summary, Table) else None
+    evidence = set(data["input_ids"])
+    keys = list(dict.fromkeys(key for point in data["points"] for key in point["message_ids"]
+                              if key in evidence))[:MAX_LINKS]
+    with get_db() as db:
+        records = messages.records(db, keys)
+    report = compose_report(name, at, summary.language, data, output.template, columns=columns, ranges=ranges,
+                            zone=window.timezone, accounts=len(messages.parts), workflow_id=workflow_id,
+                            workspace_id=workspace_id, revision=revision, citations={key: records[key] for key in keys if key in records})
     files = {}
     errors = []
+    oversized = []
     for fmt in dict.fromkeys(entry.pop("formats")):
         try:
             content = RENDERERS[fmt](report)
-            if not content or len(content) > MAX_FILE_BYTES:
+            if len(content) > MAX_FILE_BYTES:
+                raise ReportTooLarge()
+            if not content:
                 errors.append(fmt)
                 continue
             files[fmt] = content
+        except ReportTooLarge:
+            errors.append(fmt)
+            oversized.append(fmt)
         except Exception as error:
             logger.warning("ConvoFlow artifact renderer %s failed: %s", fmt, type(error).__name__)
             errors.append(fmt)
     entry["files"] = [{"format": fmt, "size": len(content)} for fmt, content in files.items()]
     entry["failed"] = errors
+    if oversized:
+        entry["oversized"] = oversized
     progress(node_result["node_id"], *completed_node(node_result))
     return files
 
@@ -1684,6 +1702,7 @@ def artifact_result(row: Run, visible_ids: set[int]) -> dict | None:
         "status": "partial" if result["failed"] else "ready",
         "files": result["files"],
         "failed": result["failed"],
+        **({"oversized": result["oversized"]} if result.get("oversized") else {}),
     }
 
 
@@ -1968,6 +1987,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             progress(keyword.id, "running", [])
         authorized_id = principal(db, user).id
         workflow_key, revision, snapshot, name = workflow.id, workflow.revision, workflow.definition, workflow.name
+        report_workspace = scope.workspace_id if scope else None
         if claim:
             ranges = scheduled_ranges(db, job, window, previous)
             start, end = ranges[0][0], ranges[-1][1]
@@ -2086,7 +2106,8 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         trace.insert(0, entry)
     if sales:
         ids = list(dict.fromkeys([*ids, *sorted(proof, key=str)]))
-    files = build_artifacts(trace, definition, name, now, progress)
+    files = build_artifacts(trace, definition, name, now, progress, workflow_id=workflow_id,
+                            workspace_id=report_workspace, revision=revision, ranges=ranges, messages=messages)
     with get_db() as db:
         if compact and claim:
             room_count = count_frozen_rooms(db, messages, claim.job_id, total)

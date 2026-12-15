@@ -173,3 +173,23 @@ def test_retry_without_first_attempt_is_blocked(sandbox):
     assert api.post(run+"/simulate",json={"operation":"simulate","status":"accepted"}).status_code == 422
     with factory() as db:
         assert db.scalar(select(sim.Receipt)) is None
+
+
+def test_report_limits_and_download_revocation(sandbox, monkeypatch):
+    api, _, factory, refs = sandbox
+    monkeypatch.setitem(convoflow.RENDERERS,"pdf",lambda _: b"a"*(convoflow.MAX_FILE_BYTES+1))
+    body = draft([refs["email"]], ["pdf","csv"])
+    body["definition"]["nodes"][-1]["template"] = {"layout":"executive","header":"{workflow}"}
+    saved = api.post(WORKFLOWS,json=body)
+    path = f"{WORKFLOWS}/{saved.json()['id']}/runs"
+    run = api.post(path,json={"revision":1}).json()
+    files = next(n["artifacts"] for n in run["logic"] if n["kind"]=="artifacts")
+    assert files["oversized"] == files["failed"] == ["pdf"]
+    assert files["status"] == "partial" and run["status"] == "partial"
+    url = f"{path}/{run['id']}/artifacts/"
+    assert api.get(url+"pdf").status_code == 404
+    assert api.get(url+"csv").content.startswith(b"\xef\xbb\xbf")
+    assert api.post(f"{path}/{run['id']}/simulate",json={"operation":"simulate"}).status_code == 409
+    with factory() as db:
+        db.get(HubLineMessage,9).status = "removed"
+    assert api.get(url+"csv").status_code == 404

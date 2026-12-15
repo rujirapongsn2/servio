@@ -216,3 +216,14 @@ test("simulation preserves scoped references without a live integration", () => 
   action.simulation = [];
   assert.ok(workflowIssues(flow).some(issue => issue.code === "integration"));
 });
+
+test("report settings preserve CSV and executive options across save and reopen", () => {
+  const template = {layout:"executive",header:"{workflow}",footer:"v{revision}",logo:true,chart:false};
+  const files = step("artifacts",{formats:["csv","pdf","xlsx","md","docx","html"],template});
+  const saved = {id:3,revision:1,name:"Fixture",definition:{version:1,nodes:[files],edges:[]}};
+  assert.deepEqual(model.parseWorkflow(saved).definition.nodes[0],files);
+  files.template = {...template,layout:"unknown"};
+  assert.throws(()=>model.parseWorkflow(saved));
+  delete files.template;
+  assert.deepEqual(model.parseWorkflow(saved).definition.nodes[0],files);
+});
