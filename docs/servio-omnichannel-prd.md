@@ -278,7 +278,7 @@ T06 ต้องใช้ P3.2 และ P3.4 ด้วย ให้พัฒน
 | P3 | In progress | P3.1–6 ผ่านกรณีจำลอง Table ข้อความแบบไม่ใช้ AI รองรับ 100,000 ข้อความ เชื่อม Order scope ใน P4.3.1 แล้ว รอตรวจรับจริง [ผลและข้อจำกัด](operations/convoflow-m1-fixture.md) | 13454aa, 9371ff3, 29c3811, 592d8c2, a581925, 96f038a, f991af4 |
 | P4 | In progress | P4.1–6 ตรวจด้วยข้อมูลจำลอง ดู [รายงานคุณภาพ](operations/convoflow-quality-report.md) และ [Code Review กับผล T07–T08](operations/convoflow-phase4-review.md) แก้ H1–H2, M1–M2 และ L1 ในชุดจำลองแล้ว ค้างชุดที่คนรับรอง และเกณฑ์ตรวจรับจริง | 364127a, 27a060d, fcdf275, eff9efd, 561834d, d22749d, 4794d70 |
 | P5 | Verified in test | P5.1–4 และ P5.5.1–5 ผ่าน T09–T10 ในชุดจำลองทั้ง 3 ช่องทาง ปิด [10 ประเด็นจากรีวิว](operations/convoflow-phase5-review.md) ใช้[การแจ้งภายใน](operations/convoflow-incidents.md) รอตกลงกฎบริการจริงและเชื่อม P6 | 0abf2fb |
-| P6 | In progress | P6.1 [สัญญาส่งจำลอง](operations/convoflow-delivery-simulation.md) ผ่าน T11 และบางส่วนของ T12 บน fixture ถัดไป P6.2 รายงาน | 3ffd043 |
+| P6 | In progress | ผ่าน [P6.1 จำลองการส่ง](operations/convoflow-delivery-simulation.md) และ [P6.2 รายงานหกรูปแบบ](operations/convoflow-report-artifacts.md) บน fixture ถัดไป P6.3 การส่งหลายปลายทางและการกู้คืน | e10d3e2 |
 | P7 | Planned | P7.1 ตัวชี้วัดและหลักฐาน M1/M2 | — |
 
 **ขั้นตอนเมื่อรับช่วง**
@@ -646,3 +646,13 @@ schema, migration, config, feature flags, วิธี rollback:
 - **T12 บางส่วน** ตรวจ Preview และ Run Step ไม่มีการส่ง ทวนเปลี่ยนสิทธิ์ รุ่นปลายทาง ถอนข้อความ ไฟล์หาย และการปฏิเสธส่งจริงหรือเปิด schedule ส่งจริงจาก workflow จำลอง ตรวจ audit โดยไม่เก็บ payload ในใบรับหรือ audit ของระบบจำลอง ดู[ชุดทดสอบ](../server/tests/test_convoflow_simulation.py)
 - **ผลทดสอบ** PostgreSQL 15 ชุด backend รวมโหลด 523 ผ่าน ชุดเฉพาะ simulation, action และ preflight หลังเพิ่มกรณีตรวจรับอีก 3 กรณี 11 ผ่าน มีกรณีซ้ำกันและคำเตือนเดิม 5 รายการ ฝั่งเว็บ 363 ผ่าน TypeScript, ESLint และ Chromium 390/1366 px ผ่านการเลือก บันทึก จำลอง ลองซ้ำ และตรวจใบรับ สร้าง Docker images แยกทั้งสองฝั่งผ่าน npm รายงาน dependency เดิม 18 รายการ รวม critical 2 และ high 8 ต้องตรวจแยกก่อน release
 - **ขอบเขตถัดไป** ทำ P6.2 รายงานก่อนต่อ P6.3–4 การส่งจริงหลาย action/ผู้รับ การตรวจสถานะจาก provider การอนุมัติปลายทางและไฟล์อย่างปลอดภัย ทวน T11–T12 และสาธิต 15 Templates ก่อนปิด M2 ไม่มีการเปิดบัญชีจริงหรือ deploy ในรอบนี้
+
+### Checkpoint 2026-12-15 · P6.2.1–5 · Codex
+
+- **P6.2.1** [สัญญารายงาน](../server/app/convoflow_artifacts.py) รวบรวมผล Table หรือ Summary ช่วงเวลา เขตเวลา รุ่น และหลักฐานจากรอบเดียวกัน เก็บแม่แบบใน Artifacts ของแต่ละ Workflow และรองรับไฟล์เดิม ใช้ตารางเดิม
+- **P6.2.2** สรุปผู้บริหารและกราฟห้าอันดับตามขนาดต่อหน่วย รวมเงินด้วย Decimal แยกสกุล ไม่บวกยอด distinct หรือค่าเฉลี่ยข้ามกลุ่ม ใช้ข้อมูลจากขั้นก่อนหน้าโดยไม่เรียก AI เพิ่ม
+- **P6.2.3** เลือก PDF, DOCX, XLSX, HTML, Markdown และ CSV ได้พร้อมกัน CSV เป็นข้อมูลและรหัสหลักฐาน ป้องกันสูตรในข้อความของ CSV และ XLSX
+- **P6.2.4** [หน้าตั้งค่า](../frontend/src/app/admin/convoflow/Artifacts.tsx) รองรับภาษาไทยตามขั้นต้นทาง โลโก้ Servio ในไฟล์ที่รองรับภาพ หัวท้าย ตัวแปรห้าชนิด และลิงก์ไปยังหลักฐานกับประวัติ Workflow ตามสิทธิ์ กำหนด CONVOFLOW_REPORT_ORIGIN เมื่อต้องการลิงก์ HTTPS ในไฟล์ที่ดาวน์โหลด
+- **P6.2.5** [ตรวจยอดข้ามไฟล์](../server/tests/test_convoflow_artifacts.py) และ[กรณีไฟล์เกินขนาด](../server/tests/test_convoflow_simulation.py) จำกัด 1 MiB ต่อไฟล์ แยกผลตามรูปแบบ ระงับการส่งรอบไม่สมบูรณ์ ตรวจสิทธิ์ก่อนดาวน์โหลด ข้อจำกัด PDF และ DOCX และทางเลือกเมื่อไฟล์ใหญ่ดู[คู่มือ](operations/convoflow-report-artifacts.md)
+- **ผลทดสอบจำลอง** ชุด backend รวมโหลด 529 ผ่าน เริ่มก่อนปรับลิงก์ประวัติและการรวมจำนวนคำสั่งซื้อ ชุดรายงานล่าสุด 13 ผ่าน กรณีทดสอบซ้ำกันบางส่วน มีคำเตือนเดิม 5 รายการ เว็บ 364 ผ่าน TypeScript และ ESLint ผ่าน Chromium 390/1366 px ผ่านเลือกแม่แบบ ดาวน์โหลด CSV เปิดประวัติและทวน P6.1 สร้าง Docker images ทดสอบแยกได้ทั้งสองฝั่ง npm รายงาน dependency เดิม 18 รายการ รวม critical 2 และ high 8 ต้องตรวจแยกก่อน release
+- **ถัดไป** P6.3 ต่อจากใบรับจำลองของ P6.1 เชื่อมหลาย action และหลายผู้รับในระบบคิว แยก accepted, delivered, read ตาม capability และทดสอบ recovery ก่อน P6.4 ยังไม่ปิด M2 และไม่เปิดการส่งจริง
