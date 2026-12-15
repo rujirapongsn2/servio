@@ -278,7 +278,7 @@ T06 ต้องใช้ P3.2 และ P3.4 ด้วย ให้พัฒน
 | P3 | In progress | P3.1–6 ผ่านกรณีจำลอง Table ข้อความแบบไม่ใช้ AI รองรับ 100,000 ข้อความ เชื่อม Order scope ใน P4.3.1 แล้ว รอตรวจรับจริง [ผลและข้อจำกัด](operations/convoflow-m1-fixture.md) | 13454aa, 9371ff3, 29c3811, 592d8c2, a581925, 96f038a, f991af4 |
 | P4 | In progress | P4.1–6 ตรวจด้วยข้อมูลจำลอง ดู [รายงานคุณภาพ](operations/convoflow-quality-report.md) และ [Code Review กับผล T07–T08](operations/convoflow-phase4-review.md) แก้ H1–H2, M1–M2 และ L1 ในชุดจำลองแล้ว ค้างชุดที่คนรับรอง และเกณฑ์ตรวจรับจริง | 364127a, 27a060d, fcdf275, eff9efd, 561834d, d22749d, 4794d70 |
 | P5 | Verified in test | P5.1–4 และ P5.5.1–5 ผ่าน T09–T10 ในชุดจำลองทั้ง 3 ช่องทาง ปิด [10 ประเด็นจากรีวิว](operations/convoflow-phase5-review.md) ใช้[การแจ้งภายใน](operations/convoflow-incidents.md) รอตกลงกฎบริการจริงและเชื่อม P6 | 0abf2fb |
-| P6 | Planned | P6.1 delivery contract + T11 | — |
+| P6 | In progress | P6.1 [สัญญาส่งจำลอง](operations/convoflow-delivery-simulation.md) ผ่าน T11 และบางส่วนของ T12 บน fixture ถัดไป P6.2 รายงาน | 3ffd043 |
 | P7 | Planned | P7.1 ตัวชี้วัดและหลักฐาน M1/M2 | — |
 
 **ขั้นตอนเมื่อรับช่วง**
@@ -637,3 +637,12 @@ schema, migration, config, feature flags, วิธี rollback:
 - **P5.5.5** เพิ่ม heartbeat และอายุงานต่อบัญชีในตัวเฝ้าระวัง ตรวจเมื่อ scheduler ทำงานแต่คิวเหตุหยุดและเมื่อกู้คืน ต้องติดตั้ง schema และตรวจ preflight ก่อนเปิดใช้ตาม[คู่มือ](operations/convoflow-incidents.md)
 - **ผลตรวจ** ชุด backend รวมโหลด 515 ผ่าน เริ่มรันก่อนปรับการแยกความผิดพลาดรอบสุดท้าย ชุดเฉพาะ P5, schema และ takeover หลังปรับ 49 ผ่าน มีกรณีซ้ำกันและคำเตือนเดิม 5 รายการ ฝั่งเว็บ 362 ผ่าน TypeScript และ ESLint ผ่าน Chromium 390 และ 1366 px ผ่านทั้งกรณีสำเร็จและบันทึกขัดแย้ง Docker image ทดสอบทั้งสองฝั่งสร้างได้ พบคำเตือนเดิมจาก npm 18 รายการ รวม critical 2 และ high 8 ให้ตรวจแยกก่อนเปิดจริง
 - **ขอบเขต** ใช้ข้อมูลจำลองเท่านั้น ยังไม่ deploy ไม่มีการส่งออกภายนอก ไม่เปลี่ยนสถานะ M1 หรือ M2 งานถัดไปยังเป็น P6.1
+
+### Checkpoint 2026-12-15 · P6.1 · Codex
+
+- **สัญญาการส่ง** [ตัวจำลอง](../server/app/convoflow_simulation.py) กำหนดผู้ส่ง ผู้รับ รูปแบบ ไฟล์และ mapping ฝั่ง server ผูก version กับ Workspace และบัญชีเจ้าของ workflow ตรวจตอนบันทึกและก่อนจำลอง มี 12 ตัวเลือกใน 8 กลุ่ม ได้แก่ LINE, WhatsApp, Email, Web Chat, HTTP, Task, Notification และ Artifact
+- **การใช้งาน** [หน้าตั้งค่าและผลจำลอง](../frontend/src/app/admin/convoflow/Simulation.tsx) เลือกปลายทางได้หลายรายการใน Action เดียว ต่อจาก Table หรือ Summary ไฟล์ต้องมาจาก Artifacts ของกิ่งเดียวกัน ตั้ง CONVOFLOW_SIMULATION_WORKSPACE เฉพาะฐานจำลองและติดตั้ง schema ใหม่ตาม[คู่มือ](operations/convoflow-delivery-simulation.md) ค่าเริ่มต้นปิด
+- **T11 จำลอง** สถานะแยกปลายทาง LINE accepted, WhatsApp restricted, Email retryable และ Webhook unconfirmed ทวนการกดพร้อมกัน การเล่นซ้ำ การ retry ด้วย key เดิมและการตรวจคำขอที่ปลายทางรับแล้วโดยไม่ส่งซ้ำ เก็บใบรับใน convoflow_simulation_receipts แยกจากการส่งจริง
+- **T12 บางส่วน** ตรวจ Preview และ Run Step ไม่มีการส่ง ทวนเปลี่ยนสิทธิ์ รุ่นปลายทาง ถอนข้อความ ไฟล์หาย และการปฏิเสธส่งจริงหรือเปิด schedule ส่งจริงจาก workflow จำลอง ตรวจ audit โดยไม่เก็บ payload ในใบรับหรือ audit ของระบบจำลอง ดู[ชุดทดสอบ](../server/tests/test_convoflow_simulation.py)
+- **ผลทดสอบ** PostgreSQL 15 ชุด backend รวมโหลด 523 ผ่าน ชุดเฉพาะ simulation, action และ preflight หลังเพิ่มกรณีตรวจรับอีก 3 กรณี 11 ผ่าน มีกรณีซ้ำกันและคำเตือนเดิม 5 รายการ ฝั่งเว็บ 363 ผ่าน TypeScript, ESLint และ Chromium 390/1366 px ผ่านการเลือก บันทึก จำลอง ลองซ้ำ และตรวจใบรับ สร้าง Docker images แยกทั้งสองฝั่งผ่าน npm รายงาน dependency เดิม 18 รายการ รวม critical 2 และ high 8 ต้องตรวจแยกก่อน release
+- **ขอบเขตถัดไป** ทำ P6.2 รายงานก่อนต่อ P6.3–4 การส่งจริงหลาย action/ผู้รับ การตรวจสถานะจาก provider การอนุมัติปลายทางและไฟล์อย่างปลอดภัย ทวน T11–T12 และสาธิต 15 Templates ก่อนปิด M2 ไม่มีการเปิดบัญชีจริงหรือ deploy ในรอบนี้
