@@ -202,12 +202,35 @@ try {
  await queue.locator('summary').filter({hasText:'ร้องเรียน'}).first().click();
  await queue.getByRole('button',{name:'รับงาน',exact:true}).click();
  await queue.locator('summary').filter({hasText:'รับแล้ว'}).first().waitFor();
- await queue.locator('details[open] > div > label').filter({hasText:'เหตุผล'}).locator('input').fill('Fixture done');
+ const reason = queue.locator('details[open] > div > label').filter({hasText:'เหตุผล'}).locator('input');
+ const closeTask = queue.getByRole('button',{name:'ปิดงาน',exact:true});
+ await reason.fill('Fixture hold');
+ await page.route(/\/incidents\/1\/\d+$/,route=>route.fulfill({
+   status:409,json:{detail:'Fixture conflict'}
+ }),{times:1});
+ await queue.getByRole('button',{name:'พักเวลา',exact:true}).click();
+ await queue.getByRole('alert').first().waitFor();
+ assert.equal(await reason.inputValue(),'Fixture hold');
+ await queue.getByRole('button',{name:'พักเวลา',exact:true}).click();
+ await queue.getByRole('button',{name:'นับเวลาต่อ',exact:true}).waitFor();
+ assert.equal(await reason.inputValue(),'');
+ assert.equal(await closeTask.isDisabled(),true);
+ await reason.fill('Fixture done');
+ const confirmAI = page.waitForEvent('dialog').then(async d=>{
+   const message = d.message();
+   await d.dismiss();
+   assert.match(message,/ปิดงาน.*หยุด/);
+ });
+ await queue.getByRole('button',{name:'คืนให้ AI',exact:true}).click();
+ await confirmAI;
+ assert.equal(await reason.inputValue(),'Fixture done');
  assert.equal(await queue.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
  await queue.getByRole('button',{name:'ปิดงาน',exact:true}).click();
  await queue.locator('summary').filter({hasText:'รับแล้ว'}).first().waitFor({state:'hidden'});
+ await queue.getByRole('status').filter({hasText:'ปิดงานแล้ว'}).waitFor();
+ await page.waitForFunction(()=>document.activeElement.matches('[data-incident] > summary,button[data-refresh]'));
  await page.keyboard.press('Escape');
- console.log('UI PASS',width,'incident rule, claim and close');
+ console.log('UI PASS',width,'incident rule, claim, pause, cancel AI, close and focus');
  await page.getByText('Order review',{exact:false}).first().click();
  await page.locator('.react-flow__node[data-id="ex"]').click();
  assert.equal(await page.getByLabel('ประเภทข้อมูล').inputValue(),'order');

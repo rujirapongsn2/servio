@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
-from sqlalchemy import JSON, Index, String, UniqueConstraint, select, func
+from sqlalchemy import JSON, Index, String, UniqueConstraint, select, func, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.orm_models import Base
@@ -16,6 +16,8 @@ from app.convosight_events import REPLIED
 
 Minute = Annotated[int, Field(ge=1, le=43200)]
 Term = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+URGENT = {"complaint", "vip", "human_requested", "ai_failed", "ai_uncertain", "high_order"}
+MODE_EVENTS = ("takeover", "released")
 Target = Literal["team", "manager", "owner"]
 
 
@@ -63,9 +65,17 @@ class Policy(Base):
     updated_at: Mapped[datetime]
 
 
+class IncidentPulse(Base):
+    __tablename__ = "convoflow_incident_pulses"
+    channel_id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int]
+    seen_at: Mapped[datetime]
+
+
 class Signal(Base):
     __tablename__ = "convoflow_signals"
     __table_args__ = (UniqueConstraint("workspace_id", "channel_id", "key"),
+                      Index("ix_signal_room", "channel_id", "room", "kind", "id"),
                       Index("ix_signal_pending", "channel_id", "state", "id"))
     id: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int]
@@ -123,7 +133,7 @@ class Entry(Base):
     failed: Mapped[bool] = mapped_column(default=False)
 
 
-TABLES = [model.__table__ for model in (Policy, Signal, Incident, Entry)]
+TABLES = [model.__table__ for model in (Policy, Signal, Incident, Entry, IncidentPulse)]
 
 
 def windows(rule, start):
@@ -167,6 +177,12 @@ def schedule(case, name, due, level=1):
     case.due_at = None if case.paused_at else min((datetime.fromisoformat(t[0]) for t in timers.values()), default=None)
 
 
+def schedule_after(case, rule, name, start, minutes):
+    # Paused deadlines share a frozen business clock, including newly created timers.
+    anchor = min(start, case.paused_at) if case.paused_at else start
+    schedule(case, name, deadline(rule, anchor, timedelta(minutes=minutes)))
+
+
 def log(db, case, now, action, actor=None, detail=None):
     entry = Entry(incident_id=case.id, at=now, action=action, actor_id=actor, detail=detail)
     db.add(entry)
@@ -181,26 +197,77 @@ def staff(db, workspace, channel):
     return roles
 
 
-def notify(db, case, now, action, target, exclude=None):
+def notify(db, case, now, action, target, exclude=None, detail=None):
     roles = staff(db, case.workspace_id, case.channel_id)
     team = case.config["team"]
     recipients = [uid for uid, role in roles.items() if uid != exclude and (role == target or
                   (target == "team" and (not team or uid in team)))]
-    entry = log(db, case, now, action)
+    entry = log(db, case, now, action, detail=detail)
     entry.target, entry.recipients, entry.failed = target, recipients, not recipients
     if not recipients and target != "owner":
-        notify(db, case, now, "fallback", "owner", exclude)
+        notify(db, case, now, "fallback", "owner", exclude, detail)
 
 
 def acknowledge(db, case, now, actor):
     case.owner_id = case.assigned_to = actor
     case.acknowledged_at = case.acknowledged_at or now
-    case.status = "claimed"
+    if case.status not in ("approval", "approved"):
+        case.status = "claimed"
     schedule(case, "ack", None)
     log(db, case, now, "takeover", actor)
 
 
+def operators(db, scope):
+    roles = staff(db, scope.workspace_id, scope.channel_id)
+    if scope.channel_type != "web_chat":
+        return set(roles)
+    from app.orm_models import Admin, TeamUserMembership as Member
+    eligible = select(Member.admin_id).where(Member.team_agent_id == scope.team_id,
+                                             Member.role.in_(("owner", "admin", "operator")))
+    return set(db.scalars(select(Admin.id).where(Admin.id.in_(roles),
+        Admin.is_super_admin.is_(True) | Admin.id.in_(eligible))))
+
+
+def release(db, case, now, reason):
+    previous = case.owner_id or case.assigned_to
+    case.owner_id = case.assigned_to = case.acknowledged_at = None
+    if case.status not in ("approval", "approved"):
+        case.status = "unassigned"
+    rule = Rule.model_validate(case.config)
+    schedule_after(case, rule, "ack", now, rule.ack)
+    log(db, case, now, reason, detail=str(previous))
+    case.revision += 1
+
+
+def sync_holder(db, scope, case, now):
+    # Receipts can lag behind multiple transfers. Only the current holder is authoritative.
+    latest = db.scalar(select(Signal).where(Signal.workspace_id == scope.workspace_id,
+        Signal.channel_id == scope.channel_id, Signal.room == case.room,
+        Signal.kind.in_(MODE_EVENTS)).order_by(Signal.id.desc()).limit(1))
+    if scope.channel_type == "web_chat":
+        holder = latest.source_id if latest else None
+    else:
+        from app.convohub_registry_line import HubLineThread
+        from app.convohub_whatsapp import WhatsAppThread
+        model = HubLineThread if scope.channel_type == "line" else WhatsAppThread
+        holder = db.scalar(select(model.operator_id).where(model.id == case.room, model.channel_id == case.channel_id))
+    if holder and holder != case.owner_id and holder in operators(db, scope):
+        acknowledge(db, case, now, holder)
+        case.revision += 1
+    elif not holder and case.owner_id:
+        at = min(now, latest.at) if latest and latest.kind == "released" else now
+        release(db, case, at, "released")
+
+
 def finish(db, case, now, actor, reason):
+    # A failed receipt from this episode must never start a new one on retry.
+    failed = update(Signal).where(Signal.workspace_id == case.workspace_id,
+        Signal.channel_id == case.channel_id, Signal.room == case.room, Signal.state == "failed")
+    if actor is None:
+        # An automatic reply may precede a later, unrelated failure in this same batch.
+        cutoff = db.scalar(select(func.max(Signal.id)).where(Signal.incident_id == case.id))
+        failed = failed.where(Signal.id <= (cutoff or 0))
+    db.execute(failed.values(state="superseded", incident_id=case.id))
     case.active, case.resolved_at, case.reason = None, now, reason
     case.status, case.due_at, case.timers = "closed", None, {}
     log(db, case, now, "close", actor, reason)
@@ -251,18 +318,22 @@ def tick(db, case, now):
         schedule(case, name, later, 2)
 
 
-def source_message(db, scope, source_id, room):
+def source_batch(db, scope, ids):
     adapter = ADAPTERS[scope.channel_type]
     table = adapter.table
     body = table.content if scope.channel_type == "web_chat" else table.text
-    query = adapter.rows(scope).add_columns(body.label("body")).where(
-        table.id == source_id, getattr(table, adapter.room) == room)
-    row = db.execute(query).first()
-    if row:
-        event = adapter.mapper(scope)(row)
+    query = adapter.rows(scope).add_columns(body.label("body")).where(table.id.in_(ids))
+    mapper = adapter.mapper(scope)
+    sources = {}
+    for row in db.execute(query):
+        event = mapper(row)
         if not event.withdrawn:
-            return event, row.body or ""
-    return None
+            sources[int(event.conversation_id), event.source_id] = event, row.body or ""
+    return sources
+
+
+def source_message(db, scope, source_id, room):
+    return source_batch(db, scope, [source_id]).get((room, source_id))
 
 
 def open_case(db, scope, signal, rule, at):
@@ -272,36 +343,43 @@ def open_case(db, scope, signal, rule, at):
     db.add(case)
     db.flush()
     log(db, case, at, "opened", detail=signal.key)
-    schedule(case, "ack", deadline(rule, at, timedelta(minutes=rule.ack)))
+    schedule_after(case, rule, "ack", at, rule.ack)
     return case
 
 
-def consume(db, scope, signal, current, now):
-    case = db.scalar(select(Incident).where(Incident.workspace_id == scope.workspace_id,
-        Incident.channel_id == scope.channel_id, Incident.room == signal.room, Incident.active.is_(True))
-        .with_for_update())
+def message_tags(rule, vip, event, body):
+    tags = ["incoming"]
+    folded = body.casefold()
+    if any(t.casefold() in folded for t in rule.human):
+        tags.append("human_requested")
+    if any(t.casefold() in folded for t in rule.complaints):
+        tags.append("complaint")
+    if event.customer_ref and event.customer_ref in vip:
+        tags.append("vip")
+    return tags
+
+
+def consume(db, scope, signal, current, now, cases, sources):
+    case = cases.get(signal.room)
+    if case and not case.active:
+        case = None
     rule = Rule.model_validate(case.config) if case else current
     signal.state = "done"
+    if signal.incident_id is not None:
+        return  # Already applied, even if this receipt was requeued.
     kind = signal.kind
-    if kind in ("takeover", "released"):
+    if kind in MODE_EVENTS:
         if case:
             signal.incident_id = case.id
-            if kind == "takeover" and signal.source_id not in staff(db, case.workspace_id, case.channel_id):
-                return
-            if kind == "takeover" and case.owner_id != signal.source_id:
-                acknowledge(db, case, signal.at, signal.source_id)
-                case.revision += 1
-            elif kind == "released" and case.owner_id:
-                case.owner_id = case.assigned_to = case.acknowledged_at = None
-                case.status = "unassigned"
-                schedule(case, "ack", deadline(rule, signal.at, timedelta(minutes=rule.ack)))
-                log(db, case, signal.at, "released")
-                case.revision += 1
+            sync_holder(db, scope, case, now)
         return
-    source = source_message(db, scope, signal.source_id, signal.room)
+    source = sources.get((signal.room, signal.source_id))
     if not source:
         signal.state = "removed"
-        if case and kind == "message":
+        if case and kind == "message" and db.scalar(select(Signal.id).where(
+                Signal.incident_id == case.id, Signal.source_id == signal.source_id,
+                Signal.state == "done", Signal.kind.not_in(MODE_EVENTS)).limit(1)):
+            rebuild_evidence(db, scope, case, current, now)
             reconcile_inputs(db, scope, case, now)
         return
     event, body = source
@@ -332,29 +410,17 @@ def consume(db, scope, signal, current, now):
     if kind == "message":
         if event.delivery_status != "received":
             return
-        kinds = ["incoming"]
+        kinds = message_tags(rule, current.vip, event, body)
         if not case:
             previous = db.scalar(select(Incident.id).where(Incident.workspace_id == scope.workspace_id,
                 Incident.channel_id == scope.channel_id, Incident.room == signal.room).limit(1))
             if not previous:
                 kinds.append("conversation_started")
-        if any(t.casefold() in body.casefold() for t in rule.human):
-            kinds.append("human_requested")
-        if any(t.casefold() in body.casefold() for t in rule.complaints):
-            kinds.append("complaint")
-        if event.customer_ref and event.customer_ref in current.vip:
-            kinds.append("vip")
     if kind == "high_order":
         kinds.append("order_confirmed")
     if not case:
-        case = open_case(db, scope, signal, rule, at)
-        if scope.channel_type != "web_chat":
-            from app.convohub_registry_line import HubLineThread
-            from app.convohub_whatsapp import WhatsAppThread
-            model = HubLineThread if scope.channel_type == "line" else WhatsAppThread
-            holder = db.scalar(select(model.operator_id).where(model.id == case.room, model.channel_id == case.channel_id))
-            if holder and holder in staff(db, case.workspace_id, case.channel_id):
-                acknowledge(db, case, now, holder)
+        case = cases[signal.room] = open_case(db, scope, signal, rule, at)
+        sync_holder(db, scope, case, now)
     signal.incident_id = case.id
     fresh = [k for k in kinds if k not in case.kinds]
     case.kinds = [*case.kinds, *fresh]
@@ -365,17 +431,59 @@ def consume(db, scope, signal, current, now):
         if not case.last_reply or at > case.last_reply:
             if not case.awaiting_since or at < case.awaiting_since:
                 case.awaiting_since = at
-                schedule(case, "reply", deadline(rule, at, timedelta(minutes=rule.reply)))
+                schedule_after(case, rule, "reply", at, rule.reply)
             if rule.quiet:
-                schedule(case, "quiet", deadline(rule, case.last_inbound, timedelta(minutes=rule.quiet)))
-    for name in fresh:
-        log(db, case, at, name, detail=event.event_key)
-    urgent = {"complaint", "vip", "human_requested", "ai_failed", "ai_uncertain", "high_order"}
-    if urgent.intersection(fresh):
+                schedule_after(case, rule, "quiet", case.last_inbound, rule.quiet)
+    # Unique signal key includes order ID and version. Room tags stay compact.
+    business = kind in ("high_order", "order_confirmed")
+    detail = signal.key if business else event.event_key
+    for name in (kinds if business else fresh):
+        log(db, case, at, name, detail=detail)
+    if URGENT.intersection(fresh) or kind == "high_order":
         case.priority = "high"
-        notify(db, case, now, "attention", rule.first)
-    elif fresh and kind in ("negative", "order_confirmed"):
-        notify(db, case, now, kind, rule.first)
+        notify(db, case, now, "attention", rule.first, detail=detail)
+    elif (fresh and kind == "negative") or kind == "order_confirmed":
+        notify(db, case, now, kind, rule.first, detail=detail)
+
+
+def rebuild_evidence(db, scope, case, current, now):
+    """Reclassify surviving inputs after withdrawal, preserving the original audit trail."""
+    rule = Rule.model_validate(case.config)
+    receipts = list(db.scalars(select(Signal).where(Signal.incident_id == case.id,
+        Signal.kind.not_in(MODE_EVENTS), Signal.state == "done").order_by(Signal.id)))
+    sources = source_batch(db, scope, {s.source_id for s in receipts})
+    tags, anchors = set(), []
+    for receipt in receipts:
+        source = sources.get((case.room, receipt.source_id))
+        if not source:
+            receipt.state = "removed"
+            continue
+        event, body = source
+        if receipt.kind != "message":
+            tags.add(receipt.kind)
+            if receipt.kind == "high_order":
+                tags.add("order_confirmed")
+            anchors.append((receipt.at, receipt.source_id))
+        elif event.sender_type == "customer":
+            tags.update(message_tags(rule, current.vip, event, body))
+            tags.add("conversation_started")
+            anchors.append((event.occurred_at, receipt.source_id))
+        elif event.sender_type == "ai" and event.delivery_status == "failed":
+            tags.add("ai_failed")
+            anchors.append((event.occurred_at, receipt.source_id))
+    case.kinds = [tag for tag in case.kinds if tag in tags]
+    case.priority = "high" if URGENT.intersection(case.kinds) else "normal"
+    case.revision += 1
+    log(db, case, now, "source_removed")
+    if anchors:
+        first, _ = min(anchors)
+        case.source_id = max(anchors)[1]
+        if not case.acknowledged_at and first > case.opened_at:
+            start = min(first, case.paused_at) if case.paused_at else first
+            due = deadline(rule, start, timedelta(minutes=rule.ack))
+            previous = case.timers.get("ack")
+            if previous and due > datetime.fromisoformat(previous[0]):
+                schedule(case, "ack", due)
 
 
 def reconcile_inputs(db, scope, case, now):
@@ -386,19 +494,24 @@ def reconcile_inputs(db, scope, case, now):
     at = reader(db, scope.channel_type).at
     room = getattr(table, adapter.room) == case.room
     if not case.last_inbound:
-        if not source_message(db, scope, case.source_id, case.room):
+        if not case.owner_id and not source_message(db, scope, case.source_id, case.room):
             finish(db, case, now, None, "source_removed")
         return
-    linked = select(Signal.source_id).where(Signal.incident_id == case.id, Signal.kind == "message")
+    linked = select(Signal.source_id).where(Signal.incident_id == case.id, Signal.kind == "message", Signal.state == "done")
     live = [room, table.id.in_(linked), table.role == "user"]
     if scope.channel_type == "line":
         live.append(table.status == "received")
     first, last = db.execute(select(func.min(at), func.max(at)).where(*live)).one()
+    # A withdrawal receipt may still be behind the batch cutoff when a timer is due.
+    if scope.channel_type == "line" and db.scalar(select(table.id).where(
+            room, table.id.in_(linked), table.status == "removed").limit(1)):
+        current = Rule.model_validate(db.get(Policy, case.channel_id).config)
+        rebuild_evidence(db, scope, case, current, now)
     if first is None:
-        if not case.owner_id:
+        if not case.owner_id and not case.kinds:
             finish(db, case, now, None, "source_removed")
         else:
-            case.awaiting_since = None
+            case.last_inbound = case.awaiting_since = None
             schedule(case, "reply", None)
             schedule(case, "quiet", None)
         return
@@ -407,12 +520,19 @@ def reconcile_inputs(db, scope, case, now):
         case.last_inbound = last
         case.source_id = db.scalar(select(table.id).where(*live).order_by(at.desc(), table.id.desc()).limit(1))
         if "quiet" in case.timers:
-            schedule(case, "quiet", deadline(rule, last, timedelta(minutes=rule.quiet)))
+            schedule_after(case, rule, "quiet", last, rule.quiet)
     if not case.awaiting_since:
         return
+    if case.last_reply:
+        first = db.scalar(select(func.min(at)).where(*live, at > case.last_reply))
+        if first is None:
+            case.awaiting_since = None
+            schedule(case, "reply", None)
+            schedule(case, "quiet", None)
+            return
     if first > case.awaiting_since:
         case.awaiting_since = first
-        schedule(case, "reply", deadline(rule, first, timedelta(minutes=rule.reply)))
+        schedule_after(case, rule, "reply", first, rule.reply)
     query = adapter.rows(scope).where(room, table.role == "assistant", at >= case.awaiting_since).order_by(at, table.id)
     mapper = adapter.mapper(scope)
     for row in db.execute(query):
@@ -432,7 +552,34 @@ def reconcile_inputs(db, scope, case, now):
                     and "follow_up" not in case.timers):
                 finish(db, case, now, None, "answered")
             break
-        schedule(case, "reply", deadline(rule, case.awaiting_since, timedelta(minutes=rule.reply)))
+        schedule_after(case, rule, "reply", case.awaiting_since, rule.reply)
+
+
+def consume_batch(db, scope, signals, rule, now):
+    rooms = {signal.room for signal in signals}
+    sources = source_batch(db, scope, {s.source_id for s in signals if s.kind not in MODE_EVENTS})
+    cases = {case.room: case for case in db.scalars(select(Incident).where(
+        Incident.workspace_id == scope.workspace_id, Incident.channel_id == scope.channel_id,
+        Incident.room.in_(rooms), Incident.active.is_(True)).with_for_update())}
+    for signal in signals:
+        consume(db, scope, signal, rule, now, cases, sources)
+
+
+def consume_isolated(db, scope, signals, rule, now):
+    if not signals:
+        return
+    try:
+        with db.begin_nested():
+            consume_batch(db, scope, signals, rule, now)
+    except Exception as exc:
+        # Bisect in source order. Healthy ranges still benefit from batch reads.
+        if len(signals) == 1:
+            signals[0].state = "failed"
+            logging.warning("Incident signal %s failed (%s)", signals[0].id, type(exc).__name__)
+            return
+        middle = len(signals) // 2
+        consume_isolated(db, scope, signals[:middle], rule, now)
+        consume_isolated(db, scope, signals[middle:], rule, now)
 
 
 def process_channel(db, channel, now, limit=100):
@@ -445,23 +592,34 @@ def process_channel(db, channel, now, limit=100):
     if not scope:
         return
     rule = Rule.model_validate(policy.config)
+    eligible = operators(db, scope)
+    revoked = select(Incident).where(Incident.workspace_id == scope.workspace_id, Incident.channel_id == channel,
+        Incident.active.is_(True), Incident.assigned_to.is_not(None), Incident.assigned_to.not_in(eligible))
+    for case in db.scalars(revoked.limit(limit).with_for_update()):
+        release(db, case, now, "revoked")
     pending = select(Signal).where(Signal.workspace_id == scope.workspace_id, Signal.channel_id == channel,
                                     Signal.state == "pending").order_by(Signal.id)
-    for signal in db.scalars(pending.limit(limit)):
+    signals = list(db.scalars(pending.limit(limit)))
+    consume_isolated(db, scope, signals, rule, now)
+    db.flush()
+    due = select(Incident).where(Incident.workspace_id == scope.workspace_id, Incident.channel_id == channel,
+        Incident.active.is_(True), Incident.due_at <= now)
+    for case in db.scalars(due.order_by(Incident.due_at).limit(limit).with_for_update()):
         try:
             with db.begin_nested():
-                consume(db, scope, signal, rule, now)
-        except Exception:
-            # Quarantine bad data without dropping other rooms or sending a stale reminder.
-            signal.state = "failed"
-    db.flush()
-    blocked = select(Signal.room).where(Signal.workspace_id == scope.workspace_id,
-        Signal.channel_id == channel, Signal.state.in_(("pending","failed")))
-    due = select(Incident).where(Incident.workspace_id == scope.workspace_id, Incident.channel_id == channel,
-        Incident.active.is_(True), Incident.due_at <= now, Incident.room.not_in(blocked))
-    for case in db.scalars(due.order_by(Incident.due_at).limit(limit).with_for_update()):
-        reconcile_inputs(db, scope, case, now)
-        tick(db, case, now)
+                sync_holder(db, scope, case, now)
+                reconcile_inputs(db, scope, case, now)
+                tick(db, case, now)
+        except Exception as exc:
+            # Keep the original overdue deadline visible to the watchdog and retry next pass.
+            logging.warning("Incident timer %s failed (%s)", case.id, type(exc).__name__)
+
+    # The policy lock serializes writers. A rollback must also roll back the heartbeat.
+    beat = db.get(IncidentPulse, channel)
+    if not beat:
+        db.add(IncidentPulse(channel_id=channel, workspace_id=scope.workspace_id, seen_at=now))
+    elif beat.workspace_id != scope.workspace_id or now > beat.seen_at:
+        beat.workspace_id, beat.seen_at = scope.workspace_id, now
 
 
 def dispatch(factory, now):

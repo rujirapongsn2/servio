@@ -1,5 +1,5 @@
 """Shared incident inbox. The source channel remains the authority for sending."""
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Literal
 from uuid import uuid4
 
@@ -119,10 +119,12 @@ def inbox(workspace_id: int, channel_id: int, before: int | None = Query(None, g
 def retry(workspace_id: int, channel_id: int, signal_id: int, user: str = Depends(flow.require_editor)):
     with flow.get_db() as db:
         actor, _, roles = access(db, user, workspace_id, channel_id)
+        policy = db.get(hub.Policy, channel_id, with_for_update=True)
         signal = db.get(hub.Signal, signal_id, with_for_update=True)
         if not signal or signal.channel_id != channel_id or signal.workspace_id != workspace_id:
             raise HTTPException(404, "Signal not found")
-        if roles[actor.id] != "owner" or signal.state != "failed":
+        if (not policy or not policy.enabled or policy.workspace_id != workspace_id
+                or roles[actor.id] != "owner" or signal.state != "failed"):
             raise HTTPException(409, "Cannot retry")
         signal.state = "pending"
         return {"state":"pending"}
@@ -193,7 +195,10 @@ def change_room(db, scope, case, user, target, ai=False):
         if not conversation or (conversation.api_key_id, conversation.team_agent_id) != (scope.api_key_id, scope.team_id):
             raise HTTPException(404, "Conversation not found")
         live = web.live_chat(conversation)
-        if not live or live.reply_busy or live.pending_operator or live.operator_username not in (None, user):
+        if not live or live.reply_busy or live.pending_operator:
+            raise HTTPException(409, "Web Chat offline or busy")
+        if live.operator_username not in (None, user) and db.scalar(select(Admin.id).where(
+                Admin.username == live.operator_username)) in hub.operators(db, scope):
             raise HTTPException(409, "Web Chat offline or busy")
         key = db.get(ApiKey, scope.api_key_id)
         if not key or not key.is_active or key.team_agent_id != scope.team_id or (key.expires_at and key.expires_at <= flow.now_utc()):
@@ -205,6 +210,9 @@ def change_room(db, scope, case, user, target, ai=False):
                 raise HTTPException(403, "Web Chat operator access required")
         # Executed synchronously after commit on the session's event loop.
         name = db.get(Admin, target).username if target else None
+        db.add(hub.Signal(workspace_id=case.workspace_id, channel_id=case.channel_id, room=case.room,
+            key="web-mode-"+uuid4().hex, kind="takeover" if target else "released",
+            source_id=target or 0, at=flow.now_utc()))
         return lambda: web.session_manager.set_mode(live.session_id, "AI" if ai else "MANUAL", operator=name, record_incident=False)
     if thread.operator_id not in (None, operator_id) and thread.operator_id in hub.staff(db, scope.workspace_id, scope.channel_id):
         raise HTTPException(409, "Another operator owns this conversation")
@@ -232,8 +240,7 @@ async def act(workspace_id: int, channel_id: int, incident_id: int, body: Action
         if action in ("assign","approve") and not supervisor:
             raise HTTPException(403, "Manager required")
         if case.owner_id and case.owner_id not in roles and supervisor and action == "claim":
-            hub.log(db, case, now, "revoked", actor.id, str(case.owner_id))
-            case.owner_id = case.assigned_to = None
+            hub.release(db, case, now, "revoked")
         if case.owner_id not in (None, actor.id) and action != "approve":
             raise HTTPException(409, "Another operator owns this incident")
         if action == "claim":
@@ -247,7 +254,8 @@ async def act(workspace_id: int, channel_id: int, incident_id: int, body: Action
             if case.owner_id:
                 raise HTTPException(409, "Use transfer")
             case.assigned_to = target
-            case.status = "assigned" if target else "unassigned"
+            if case.status not in ("approval", "approved"):
+                case.status = "assigned" if target else "unassigned"
             entry = hub.log(db, case, now, "assigned", actor.id, body.reason)
             entry.recipients = [target] if target else rule.team
         elif action == "transfer":
@@ -257,6 +265,10 @@ async def act(workspace_id: int, channel_id: int, incident_id: int, body: Action
             case.owner_id = case.assigned_to = target
             hub.log(db, case, now, action, actor.id, body.reason).recipients = [target]
         elif action in ("close", "return_ai"):
+            if db.scalar(select(hub.Signal.id).where(hub.Signal.workspace_id == workspace_id,
+                    hub.Signal.channel_id == channel_id, hub.Signal.room == case.room,
+                    hub.Signal.state == "pending", hub.Signal.kind.not_in(hub.MODE_EVENTS)).limit(1)):
+                raise HTTPException(409, "Waiting for incoming events. Refresh first.")
             if not body.reason or (not case.owner_id and not supervisor):
                 raise HTTPException(422, "Claim the incident and give a reason")
             if action == "return_ai" or case.owner_id:
@@ -288,7 +300,7 @@ async def act(workspace_id: int, channel_id: int, incident_id: int, body: Action
                     raise HTTPException(409, "Another manager must approve this request")
                 case.status = "approved"
             elif action == "follow_up":
-                hub.schedule(case, "follow_up", hub.deadline(rule, now, timedelta(minutes=body.minutes)))
+                hub.schedule_after(case, rule, "follow_up", now, body.minutes)
             elif action == "pause":
                 if case.paused_at or not body.reason:
                     raise HTTPException(422, "A new pause requires a reason")

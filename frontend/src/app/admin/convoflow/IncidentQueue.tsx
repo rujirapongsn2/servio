@@ -16,15 +16,16 @@ type Rule = {
 type Incident = {
   id:number; room:number; timezone:string; priority:string; status:string; owner:number|null; assigned:number|null;
   revision:number; kinds:string[]; level:number; href:string; paused_at:string|null; due_at:string|null;
+  timers:Record<string,[string,number]>;
   first_reply_at:string|null; acknowledged_at:string|null; awaiting_since:string|null;
   history:{action:string; at:string; actor:number|null; detail:string|null; target:string|null; failed:boolean; mine:boolean}[];
 };
 type Page = {items:Incident[]; before:number|null; failed:number[]; me:number; enabled:boolean;
   staff:{id:number;name:string}[]; rule:Rule|null};
-type Submit = (path:string,body:unknown,method?:string)=>Promise<void>;
+type Submit = (path:string,body:unknown,method?:string)=>Promise<boolean>;
 const control = "block w-full min-w-0 rounded-md border border-border bg-surface p-1.5 text-sm";
 const labels:Record<string,string> = {
-  revoked:"สิทธิ์ผู้รับถูกถอน",incoming:"ข้อความเข้า",conversation_started:"เริ่มสนทนา",complaint:"ร้องเรียน",ai_failed:"AI ขัดข้อง",
+  source_removed:"ถอนหลักฐาน",revoked:"สิทธิ์ผู้รับถูกถอน",incoming:"ข้อความเข้า",conversation_started:"เริ่มสนทนา",complaint:"ร้องเรียน",ai_failed:"AI ขัดข้อง",
   ai_uncertain:"AI ไม่มั่นใจ",vip:"VIP",human_requested:"ขอคุยกับคน",negative:"ความรู้สึกลบ",
   order_confirmed:"ยืนยันคำสั่งซื้อ",high_order:"ยอดสูง",unassigned:"รอคนรับ",assigned:"มอบหมายแล้ว",
   claimed:"รับแล้ว",approval:"รออนุมัติ",approved:"อนุมัติแล้ว",closed:"ปิดแล้ว",team:"ทีม",manager:"หัวหน้า",
@@ -116,14 +117,26 @@ function Task({row,page,tr,submit,manager}:{row:Incident;page:Page;tr:Tr;submit:
   const mine = row.owner===page.me;
   const open = row.status!=="closed";
   const manage = open && (mine || (!row.owner && manager));
-  const act = (action:string)=>submit("/"+row.id,{revision:row.revision,action,reason,
-    target:["assign","transfer"].includes(action) && target ? Number(target):null,minutes:action==="follow_up"?Number(minutes):30});
-  return <details className="rounded-lg border border-border p-3 [overflow-wrap:anywhere]">
+  const timers = Object.entries(row.timers).sort((a,b)=>a[1][0].localeCompare(b[1][0]));
+  const dueLabel = timers.filter(([,value])=>value[0]===timers[0][1][0]).map(([key])=>
+    key==="ack"?tr("รับงาน","Claim"):key==="reply"?tr("ตอบ","Reply"):label(key,tr)).join(" / ");
+  async function act(action:string) {
+    if (action==="return_ai" && !window.confirm(tr("คืนให้ AI จะปิดงานและหยุดตัวจับเวลาทั้งหมด ยืนยันไหม",
+        "Return to AI, close this task and stop all timers?"))) return;
+    const saved = await submit("/"+row.id,{revision:row.revision,action,reason,
+      target:["assign","transfer"].includes(action) && target ? Number(target):null,minutes:action==="follow_up"?Number(minutes):30});
+    if (saved) {
+      setReason("");
+      setTarget("");
+      setMinutes("30");
+    }
+  }
+  return <details data-incident={row.id} className="rounded-lg border border-border p-3 [overflow-wrap:anywhere]">
     <summary className="cursor-pointer">
       <strong className={row.priority==="high"?"text-danger":""}>#{row.id} · {row.kinds.filter(k=>k!=="conversation_started").map(k=>label(k,tr)).join(" · ")}</strong>
       <span className="block text-fg-2">{label(row.status,tr)} {name(row.owner??row.assigned)}
         {row.level>0 && " · L"+row.level}
-        {row.paused_at ? " · "+label("pause",tr) : row.due_at && " · "+tr("กำหนด ","Due ")+time(row.due_at)}
+        {row.paused_at ? " · "+label("pause",tr) : row.due_at && " · "+dueLabel+" · "+time(row.due_at)}
         {row.history.some(e=>e.failed) && <b className="text-danger"> · {tr("แจ้งไม่สำเร็จ","Alert failed")}</b>}
       </span>
     </summary>
@@ -180,6 +193,15 @@ function Board({channel,tr,refresh}:{channel:Channel;tr:Tr;refresh:()=>void}) {
   const [error,setError] = useState("");
   const [busy,setBusy] = useState(false);
   const [version,setVersion] = useState(0);
+  const board = useRef<HTMLFieldSetElement>(null);
+  const pendingFocus = useRef<{id:number;index:number}|null>(null);
+  useEffect(()=>{
+    const pending = pendingFocus.current;
+    if (!page || !pending || page.items.some(row=>row.id===pending.id)) return;
+    const next = page.items[Math.min(pending.index,page.items.length-1)];
+    board.current?.querySelector<HTMLElement>(next?'[data-incident="'+next.id+'"] > summary':"button[data-refresh]")?.focus();
+    pendingFocus.current = null;
+  },[page]);
   const [notice,setNotice] = useState("");
   useEffect(()=>{
     let active = true;
@@ -198,16 +220,21 @@ function Board({channel,tr,refresh}:{channel:Channel;tr:Tr;refresh:()=>void}) {
     return ()=>{active=false; clearTimeout(timer);};
   },[path,closed,before,version]);
   async function submit(suffix:string,body:unknown,method="POST") {
+    const action = (body as {action?:string}).action;
     setBusy(true); setError(""); setNotice("");
     try {
       await workflowRequest(path+suffix,{method,body:JSON.stringify(body)});
-      setNotice(tr("บันทึกแล้ว","Saved"));
+      const index = page?.items.findIndex(item=>suffix==="/"+item.id) ?? -1;
+      const closing = action==="close" || action==="return_ai";
+      if (closing && page && index>=0) pendingFocus.current = {id:page.items[index].id,index};
+      setNotice(closing?tr("ปิดงานแล้ว","Task closed"):tr("บันทึกแล้ว","Saved"));
       setVersion(v=>v+1);
       refresh();
-    } catch(e) {setError(e instanceof Error?e.message:String(e));}
+      return true;
+    } catch(e) {setError(e instanceof Error?e.message:String(e)); return false;}
     finally {setBusy(false);}
   }
-  return <fieldset disabled={busy} className="grid min-w-0 gap-3">
+  return <fieldset ref={board} disabled={busy} className="grid min-w-0 gap-3">
     {error && <div role="alert" className="text-danger">{error}</div>}
     {notice && <div role="status">{notice}</div>}
     {page?.rule && <RuleForm key={page.rule.revision} rule={page.rule} staff={page.staff} submit={submit} tr={tr}/>}
@@ -216,7 +243,7 @@ function Board({channel,tr,refresh}:{channel:Channel;tr:Tr;refresh:()=>void}) {
       {page.rule && <Button onClick={()=>submit("/signals/"+id+"/retry",{})}>{tr("ลองใหม่","Retry")}</Button>}</div>)}
     <div className="flex flex-wrap items-center gap-2">
       <label><input type="checkbox" checked={closed} onChange={e=>{setClosed(e.target.checked);setBefore(undefined);setPage(undefined);}}/> {tr("ดูงานที่ปิดแล้ว","Closed tasks")}</label>
-      <Button variant="outline" size="sm" onClick={()=>{setBefore(undefined);setVersion(v=>v+1);setError("");refresh();}}>
+      <Button data-refresh="true" variant="outline" size="sm" onClick={()=>{setBefore(undefined);setVersion(v=>v+1);setError("");refresh();}}>
         <RefreshCw/>{tr("โหลดล่าสุด","Refresh")}</Button>
     </div>
     {page && !page.items.length && <p>{tr("ไม่มีงานในหน้านี้","No tasks on this page")}</p>}

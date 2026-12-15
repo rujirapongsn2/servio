@@ -344,7 +344,9 @@ def test_pending_reply_prevents_false_escalation(board):
         db.add(incoming(1,102,CLOCK+MINUTE,"done",True))
     with factory() as db:
         hub.process_channel(db,1,CLOCK+15*MINUTE,limit=1)
-    assert not any(a.startswith("sla_") for a in actions(one(api,path)))
+    # Live validation can already close an answered room before the receipt is dequeued.
+    assert not api.get(path).json()["items"]
+    assert not any(a.startswith("sla_") for a in actions(one(api,path+"?closed=true")))
     advance(16)
     assert not api.get(path).json()["items"]
 
@@ -466,3 +468,306 @@ def test_worker_rollback_and_competing_consumers(board):
     item = one(api,path)
     assert actions(item).count("attention") == 1
     assert len([e for e in item["history"] if e["action"].startswith("sla_") and e["target"]]) == 1
+
+
+def episode(board, channel=1, **options):
+    api, actor, factory, advance = board
+    path = enable(api, channel, **options)
+    with factory() as db:
+        db.add(incoming(channel, 101, CLOCK))
+    advance(0)
+    return api, actor, factory, advance, path
+
+
+def test_poison_signal_does_not_block_or_reopen(board, monkeypatch):
+    api, _, factory, advance = board
+    path = enable(api, 1)
+    with factory() as db:
+        db.add(incoming(1, 101, CLOCK))
+    with monkeypatch.context() as broken:
+        broken.setattr(hub, "consume", lambda *args, **kwargs: 1/0)
+        advance(0)
+    sid = api.get(path).json()["failed"][0]
+    with factory() as db:
+        db.add(incoming(1, 102, CLOCK+MINUTE))
+    advance(16)
+    row = one(api, path)
+    assert {"sla_reply_2", "sla_ack_2"} <= set(actions(row))
+    assert act(api, path, row, "close", reason="done").status_code == 200
+    assert api.post(f"{path}/signals/{sid}/retry").status_code == 409
+    advance(17)
+    assert not api.get(path).json()["items"]
+
+
+def test_close_rechecks_unconsumed_input(board):
+    api, _, factory, advance, path = episode(board)
+    row = one(api, path)
+    with factory() as db:
+        db.add(incoming(1, 102, CLOCK+MINUTE))
+    assert act(api, path, row, "close", reason="done").status_code == 409
+    advance(2)
+    assert one(api, path)["id"] == row["id"]
+
+
+def test_batch_queries_and_sla_under_continuous_input(board):
+    from sqlalchemy import event
+    api, _, factory, advance = board
+    path = enable(api, 1)
+    with factory() as db:
+        engine = db.get_bind()
+        db.add_all(incoming(1, 101+i, CLOCK, "hello") for i in range(200))
+    queries = []
+    def count(*args):
+        queries.append(args[2])
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        advance(10)
+        first = len(queries)
+        queries.clear()
+        advance(11)
+        print("Incident SQL", first, len(queries))
+        assert max(first, len(queries)) < 80
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    row = one(api, path)
+    assert actions(row).count("sla_ack_1") == 1
+    assert next(e["at"] for e in row["history"] if e["action"] == "sla_reply_1") == (CLOCK+10*MINUTE).isoformat()
+
+
+@pytest.mark.parametrize("channel", [1,5])
+def test_transfer_before_worker_preserves_approval(board, channel):
+    api, actor, _, advance, path = episode(board, channel)
+    assert act(api, path, one(api,path), "claim").status_code == 200
+    assert act(api, path, one(api,path), "transfer", target=3).status_code == 200
+    actor[0] = "manager"
+    assert act(api, path, one(api,path), "approval", reason="check").status_code == 200
+    advance(1)
+    row = one(api,path)
+    assert row["status"] == "approval" and row["owner"] == 3 and actions(row).count("takeover") == 1
+    actor[0] = "owner"
+    assert act(api,path,row,"approve").status_code == 200
+    assert act(api,path,row,"approve").status_code == 409
+
+
+def test_web_claim_before_first_message_and_release(board):
+    from types import SimpleNamespace
+    api, _, factory, advance = board
+    path = enable(api, 6)
+    session = SimpleNamespace(api_key_id=20, team_agent_id=7, session_id="web-1")
+    hub.web_mode(session, "owner")
+    advance(0)
+    with factory() as db:
+        db.add(incoming(6,101,CLOCK))
+    advance(5)
+    row = one(api,path)
+    assert row["owner"] == 1 and "sla_ack_1" not in actions(row)
+    hub.web_mode(session, None)
+    advance(6)
+    assert not one(api,path)["owner"]
+    advance(10)
+    assert "sla_ack_1" in actions(one(api,path))
+
+
+def test_revoked_owner_restarts_ack(board):
+    from app.convohub_registry import WorkspaceAccess
+    api, actor, factory, advance, path = episode(board)
+    actor[0] = "manager"
+    assert act(api,path,one(api,path),"claim").status_code == 200
+    advance(1)
+    with factory() as db:
+        db.delete(db.get(WorkspaceAccess,(1,3)))
+    actor[0] = "owner"
+    advance(2)
+    row = one(api,path)
+    assert not row["owner"] and not row["acknowledged_at"] and "revoked" in actions(row)
+    advance(7)
+    assert "sla_ack_1" in actions(one(api,path))
+
+
+def test_two_high_orders_one_room_and_replay(board):
+    from app.convoflow_business import BusinessVersion
+    api, _, factory, advance = board
+    path = enable(api,1,high={"THB":"100"})
+    with factory() as db:
+        for i, src in [(1,9),(2,3)]:
+            db.add(BusinessVersion(record_id=str(i),version=1,workspace_id=11,workflow_id=1,run_id=1,
+                actor_id=1,at=CLOCK,task="order",status="confirmed",source_at=CLOCK,event_key=str(i),
+                evidence={"account":["line",1],"room":12,"evidence":[src]},
+                data={"currency":"THB","confirmed_total":"500"},reason="fixture"))
+    advance(0)
+    with factory() as db:
+        for receipt in db.scalars(select(hub.Signal).where(hub.Signal.kind == "high_order")):
+            receipt.state = "pending"
+    advance(1)
+    row = one(api,path)
+    assert actions(row).count("attention") == actions(row).count("high_order") == 2
+    assert len({e["detail"] for e in row["history"] if e["action"]=="attention"}) == 2
+
+
+def test_withdraw_oldest_recomputes_urgency_and_both_clocks(board):
+    from app.convohub_registry_line import HubLineMessage
+    api, _, factory, advance, path = episode(board)
+    with factory() as db:
+        db.add(incoming(1,102,CLOCK+MINUTE,"hello"))
+    advance(1)
+    with factory() as db:
+        db.get(HubLineMessage,101).status = "removed"
+    advance(5)
+    row = one(api,path)
+    assert "complaint" not in row["kinds"] and row["priority"] == "normal"
+    assert not any(k.startswith("sla_") for k in actions(row))
+    advance(6)
+    assert {"sla_ack_1","sla_reply_1"} <= set(actions(one(api,path)))
+
+
+def test_followup_created_during_pause(board):
+    api, _, _, advance, path = episode(board)
+    advance(1)
+    assert act(api,path,one(api,path),"pause",reason="hold").status_code == 200
+    advance(31)
+    assert act(api,path,one(api,path),"follow_up",minutes=5).status_code == 200
+    advance(41)
+    assert act(api,path,one(api,path),"resume").status_code == 200
+    assert one(api,path)["timers"]["follow_up"][0] == (CLOCK+46*MINUTE).isoformat()
+    advance(46)
+    assert any(e["action"]=="follow_up" and e["target"] for e in one(api,path)["history"])
+
+
+def test_new_input_while_paused(board):
+    api, _, factory, advance, path = episode(board)
+    assert act(api,path,one(api,path),"claim").status_code == 200
+    with factory() as db:
+        db.add(incoming(1,102,CLOCK+MINUTE,"ok",True))
+    advance(1)
+    assert act(api,path,one(api,path),"pause",reason="hold").status_code == 200
+    with factory() as db:
+        db.add(incoming(1,103,CLOCK+31*MINUTE))
+    advance(41)
+    assert act(api,path,one(api,path),"resume").status_code == 200
+    assert one(api,path)["timers"]["reply"][0] == (CLOCK+46*MINUTE).isoformat()
+
+
+def test_disconnect_releases_web_claim(board, monkeypatch):
+    import asyncio
+    from app.session_manager import SessionInfo, session_manager
+    api, _, _, advance, path = episode(board, 6)
+    live = SessionInfo(session_id="web-1", start_time=0, last_message_time=0, team_agent_id=7,
+                       api_key_id=20,channel_type="web_widget")
+    monkeypatch.setitem(session_manager.sessions,"web-1",live)
+    monkeypatch.setitem(session_manager.active_helpers,"web-1",object())
+    assert act(api,path,one(api,path),"claim").status_code == 200
+
+    async def disconnect():
+        session_manager.disconnect("web-1")
+
+    asyncio.run(disconnect())
+    advance(1)
+    row = one(api,path)
+    assert row["owner"] is None and "ack" in row["timers"] and "released" in actions(row)
+
+
+def test_incident_watchdog_independent_of_scheduler(board):
+    from app import convoflow_monitor as monitor
+    api, _, factory, advance = board
+    enable(api, 1)
+    with factory() as db:
+        monitor.pulse(db, CLOCK)
+        assert monitor.check(db, CLOCK, None) == "incident_missing"
+    advance(0)
+    later = CLOCK + timedelta(seconds=91)
+    with factory() as db:
+        monitor.pulse(db, later)
+        assert monitor.check(db, later, "healthy") == "incident_stale"
+        assert "incidents" not in monitor.health(db, later, workflows=[])
+    advance(2)
+    with factory() as db:
+        assert monitor.check(db, CLOCK+2*MINUTE, "incident_stale") == "healthy"
+        db.add(incoming(1,101,CLOCK))
+        db.flush()
+        receipt = db.scalar(select(hub.Signal))
+        receipt.at = CLOCK
+        db.flush()
+        info = monitor.health(db, CLOCK+2*MINUTE)
+        assert info["status"] == "incident_overdue" and info["incidents"][0]["pending_age"] == 120
+        receipt.state = "failed"
+        db.flush()
+        assert monitor.check(db, CLOCK+2*MINUTE, None) == "incident_failed"
+        receipt.state = "pending"
+    advance(3)
+    with factory() as db:
+        now = CLOCK + 7*MINUTE
+        monitor.pulse(db, now)
+        db.get(hub.IncidentPulse,1).seen_at = now
+        db.flush()
+        info = monitor.health(db, now)
+        assert info["status"] == "incident_overdue" and info["incidents"][0]["timer_age"] == 120
+    advance(7)
+    with factory() as db:
+        assert monitor.check(db, now, "incident_overdue") == "healthy"
+
+
+def test_batch_fallback_isolates_one_failure_across_accounts(board, monkeypatch):
+    from time import monotonic
+    api, _, factory, advance = board
+    paths = [enable(api, channel) for channel in (1,5,6)]
+    with factory() as db:
+        for channel in (1,5,6):
+            db.add_all(incoming(channel,101+i,CLOCK,"hello") for i in range(200))
+    original = hub.consume
+
+    def fail_one(db, scope, signal, *args):
+        if scope.channel_id == 1 and signal.source_id == 103:
+            raise ValueError("fixture")
+        original(db, scope, signal, *args)
+
+    monkeypatch.setattr(hub, "consume", fail_one)
+    start = monotonic()
+    advance(10)
+    print("Three accounts first dispatch ms", round(1000*(monotonic()-start)))
+    for path in paths:
+        row = one(api,path)
+        assert actions(row).count("sla_ack_1") == actions(row).count("sla_reply_1") == 1
+    assert len(api.get(paths[0]).json()["failed"]) == 1
+    advance(11)
+    for path in paths:
+        assert actions(one(api,path)).count("sla_ack_1") == 1
+
+
+def test_withdrawal_behind_batch_cutoff(board):
+    from app.convohub_registry_line import HubLineMessage
+    api, _, factory, advance, path = episode(board)
+    with factory() as db:
+        db.add(incoming(1,102,CLOCK+MINUTE,"hello"))
+        db.flush()
+        db.get(HubLineMessage,101).status = "removed"
+    with factory() as db:
+        hub.process_channel(db,1,CLOCK+5*MINUTE,limit=1)
+    row = one(api,path)
+    assert row["priority"] == "normal" and "sla_ack_1" not in actions(row)
+    advance(6)
+    assert actions(one(api,path)).count("source_removed") == 1
+
+
+def test_unreadable_timer_retries_without_rolling_back_other_rooms(board, monkeypatch):
+    from app import convoflow_monitor as monitor
+    api, _, factory, advance = board
+    path = enable(api,1)
+    with factory() as db:
+        db.add_all(message(100+room,room,CLOCK,"complaint") for room in (11,12))
+    original = hub.reconcile_inputs
+
+    def unreadable(db, scope, case, now):
+        if case.room == 11:
+            raise ValueError("fixture")
+        original(db, scope, case, now)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(hub, "reconcile_inputs", unreadable)
+        advance(7)
+    rooms = {row["room"]:row for row in api.get(path).json()["items"]}
+    assert "sla_ack_1" not in actions(rooms[11]) and "sla_ack_1" in actions(rooms[12])
+    with factory() as db:
+        assert monitor.incident_health(db,CLOCK+7*MINUTE)[0]["timer_age"] == 120
+    advance(8)
+    for row in api.get(path).json()["items"]:
+        assert actions(row).count("sla_ack_1") == 1

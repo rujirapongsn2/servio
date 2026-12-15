@@ -88,6 +88,9 @@ class SessionManager:
         if session_id in self.active_helpers:
             del self.active_helpers[session_id]
         if session_id in self.sessions:
+            session = self.sessions[session_id]
+            if session.operator_username and session.channel_type == "web_widget" and session.api_key_id:
+                self.set_mode(session_id, "AI")
             del self.sessions[session_id]
         # Notify admins of session removal
         asyncio.create_task(self.broadcast_sessions_list())
