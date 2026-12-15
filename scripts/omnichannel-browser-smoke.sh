@@ -89,6 +89,12 @@ for width in (390,1366):
         node["x"]=210*i
     response = api.post(WORKFLOWS,json=report)
     assert response.status_code==201,response.text
+from app import convoflow_incidents
+incident_path = "/api/admin/convoflow/workspaces/11/incidents/1"
+assert api.put(incident_path+"/rule",json={"enabled":True}).status_code == 200
+for room, source in [(11, 5), (12, 9)]:
+    assert api.post(incident_path+"/signals",json={"room":room,"message":source,"kind":"complaint"}).status_code == 200
+convoflow_incidents.dispatch(factory, CLOCK)
 app = uvicorn.Server(uvicorn.Config(api.app,host="127.0.0.1", port=38126, log_level="warning"))
 thread=threading.Thread(target=app.run,daemon=True)
 thread.start()
@@ -185,6 +191,23 @@ try {
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'yesterday table');
  await page.goto(url+'/flow?workspace=11');
+ await page.getByRole('button',{name:/คิวเหตุและ SLA/}).click();
+ const queue = page.getByRole('dialog',{name:'คิวเหตุและ SLA'});
+ await queue.getByText('กฎเหตุการณ์และ SLA').click();
+ await queue.getByText('ปฏิทินทำการ',{exact:true}).click();
+ await queue.getByText(/คำตรวจจับ/).click();
+ assert.equal(await queue.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+ await queue.getByRole('button',{name:'บันทึกกฎ',exact:true}).click();
+ await queue.getByText('บันทึกแล้ว',{exact:true}).waitFor();
+ await queue.locator('summary').filter({hasText:'ร้องเรียน'}).first().click();
+ await queue.getByRole('button',{name:'รับงาน',exact:true}).click();
+ await queue.locator('summary').filter({hasText:'รับแล้ว'}).first().waitFor();
+ await queue.locator('details[open] > div > label').filter({hasText:'เหตุผล'}).locator('input').fill('Fixture done');
+ assert.equal(await queue.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+ await queue.getByRole('button',{name:'ปิดงาน',exact:true}).click();
+ await queue.locator('summary').filter({hasText:'รับแล้ว'}).first().waitFor({state:'hidden'});
+ await page.keyboard.press('Escape');
+ console.log('UI PASS',width,'incident rule, claim and close');
  await page.getByText('Order review',{exact:false}).first().click();
  await page.locator('.react-flow__node[data-id="ex"]').click();
  assert.equal(await page.getByLabel('ประเภทข้อมูล').inputValue(),'order');
@@ -231,5 +254,5 @@ try {
 }finally{if(browser)await browser.close();server.kill('SIGTERM')}
 })().catch(e=>{console.error(e);process.exitCode=1})
 JS
-PYTHONPATH="$PWD" uv run --offline --frozen --with pytest python "$ui/harness.py" >"$ui/log" 2>&1 || { tail -38 "$ui/log"|cut -c1-155; exit 1; }
+PYTHONPATH="$PWD" uv run --offline --frozen --with pytest python "$ui/harness.py" >"$ui/log" 2>&1 || { tail -94 "$ui/log"|cut -c1-155; exit 1; }
 grep "UI PASS" "$ui/log"

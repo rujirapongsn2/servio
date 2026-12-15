@@ -37,6 +37,13 @@ def missing_schema(connection):
             checks = inspector.get_check_constraints(name)
             if not any("kind" in c["sqltext"] and "'whatsapp'" in c["sqltext"] for c in checks):
                 missing.append(f"{name}.kind (must allow whatsapp)")
+    if "convoflow_signals" in tables and connection.dialect.name == "postgresql":
+        from scripts.convoflow_event_schema import SOURCES
+        installed = set(connection.exec_driver_sql("""
+            SELECT relname FROM pg_trigger JOIN pg_class ON tgrelid = pg_class.oid
+            WHERE tgname = 'convoflow_event' AND tgenabled IN ('O','A') AND pg_table_is_visible(tgrelid)
+        """).scalars())
+        missing.extend(f"{name}.convoflow_event" for name in SOURCES if name not in installed)
     return missing
 
 

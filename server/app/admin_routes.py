@@ -15,6 +15,7 @@ from pathlib import Path
 
 from app import database, model_settings, widget_theme, default_chat_models
 from app.auth import get_current_user, verify_password, create_access_token
+from app.convoflow_incident_routes import router as incident_router
 from app.convoflow import can_view_workspace_flows, router as convoflow_router
 from app.convohub_inbox import router as convohub_inbox_router
 from app.convohub_line import pilot_enabled, receive_webhook, router as convohub_line_router
@@ -107,6 +108,7 @@ from app.convohub_registry import workspace_account
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 router.include_router(convohub_inbox_router)
 router.include_router(convoflow_router)
+router.include_router(incident_router)
 router.include_router(convohub_line_router)
 router.include_router(convohub_line_setup_router)
 router.include_router(convohub_registry_router)

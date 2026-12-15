@@ -18,6 +18,7 @@ import { InboxAssistant } from "./InboxAssistant";
 import { InboxNotes } from "./InboxNotes";
 import { responder, ResponderBadge, ResponderSummary, useCurrentUser, type Responder } from "./ResponderBadge";
 import { LineChatAvatar, LineMessageSender } from "./LineChatAvatar";
+import { IncidentQueue } from "../convoflow/IncidentQueue";
 import { UnifiedInbox, type Room } from "./UnifiedInbox";
 import { draftKey, mediaKind, sendProblem, sendWhatsApp, settled, WhatsAppTemplateForm, WhatsAppWindow, windowOpen, type WhatsAppMessageDraft } from "./WhatsAppSend";
 import { useLiveInbox } from "./live-inbox";
@@ -893,6 +894,7 @@ export default function ConvoHubPage() {
   return <main className={`flex min-w-0 flex-col gap-2 ${fullHeight ? "h-[calc(100dvh-4.25rem)] sm:h-[calc(100dvh-4.75rem)] lg:h-[calc(100dvh-2rem)]" : ""}`}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h1 className="text-xl font-semibold">ConvoHub</h1>
+      <IncidentQueue tr={(thai,english)=>th?thai:english}/>
       <div className="flex flex-wrap items-center gap-2">
         <nav aria-label={th ? "มุมมอง ConvoHub" : "ConvoHub views"} className="inline-flex rounded-lg border border-hairline bg-surface p-0.5">
           {([["inbox", th ? "กล่องข้อความรวม" : "Unified inbox"], ["registry", th ? "ช่องทาง" : "Channels"],

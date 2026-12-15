@@ -48,6 +48,9 @@ def client(monkeypatch):
     try:
         for model in (convoflow.business.BusinessVersion, convoflow.orders.Policy, convoflow.orders.Review, Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.orders.ReviewItem, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination, convoflow_action.WorkspaceReportGrant):
             model.__table__.create(engine)
+        from app.convoflow_incidents import TABLES
+        for table in TABLES:
+            table.create(engine)
         RegistryBase.metadata.create_all(engine)
 
         @contextmanager

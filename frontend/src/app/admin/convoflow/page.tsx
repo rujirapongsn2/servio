@@ -17,6 +17,7 @@ import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
+import { IncidentQueue } from "./IncidentQueue";
 import { BusinessQueue, RunProposals, ExtractionSettings } from "./BusinessReview";
 import { ProcessingSettings } from "./ProcessingSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
@@ -1753,6 +1754,7 @@ export default function ConvoFlowPage() {
         <WorkspaceDestinations key={`${workspace.id}:${createChannel}`} workspaceId={workspace.id}
           channelId={delegatedChannel} tr={tr} />}
     </div>}
+    {workspace && <IncidentQueue key={"incidents-"+workspace.id} workspace={workspace.id} tr={tr}/> }
     {workspace?.canManageDestinations && <BusinessQueue key={workspace.id} workspace={workspace.id} tr={tr} />}
     {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
     {listStale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตรายการไม่สำเร็จ ข้อมูลอาจล้าสมัย", "Refresh failed. Status may be outdated.")}</p>}

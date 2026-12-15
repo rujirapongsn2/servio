@@ -6,6 +6,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
+from scripts import convoflow_event_schema
+from app.convoflow_incidents import TABLES as INCIDENT_TABLES
 from app.convoflow import Run, StepRun, Workflow, WorkspaceWorkflow
 from app.convoflow_orders import Policy, Review, ReviewItem
 from app.convoflow_business import BusinessVersion
@@ -15,7 +17,7 @@ from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Sch
 
 TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, StepRun.__table__, Schedule.__table__, Job.__table__,
           JobPage.__table__, Delivery.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__, WorkspaceReportGrant.__table__,
-          AuditEvent.__table__, WorkerPulse.__table__, BusinessVersion.__table__, Policy.__table__, Review.__table__, ReviewItem.__table__]
+          AuditEvent.__table__, WorkerPulse.__table__, BusinessVersion.__table__, Policy.__table__, Review.__table__, ReviewItem.__table__] + INCIDENT_TABLES
 SCHEDULE_ACTOR_UPGRADE = (
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS run_as_id INTEGER REFERENCES admins(id) ON DELETE SET NULL"
 )
@@ -71,7 +73,7 @@ def main():
         print("ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS logic JSON NOT NULL DEFAULT '[]';")
         print(schedule_status_upgrade + ";")
         print(SCHEDULE_ACTOR_UPGRADE + ";")
-        for statement in QUEUE_UPGRADES:
+        for statement in [*QUEUE_UPGRADES, *convoflow_event_schema.statements()]:
             print(statement + ";")
         return
 
@@ -95,6 +97,7 @@ def main():
             connection.execute(text(SCHEDULE_ACTOR_UPGRADE))
             for statement in QUEUE_UPGRADES:
                 connection.execute(text(statement))
+            convoflow_event_schema.install(connection)
     finally:
         engine.dispose()
     print("ConvoFlow schema is ready.")

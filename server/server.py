@@ -237,7 +237,7 @@ class Workflow(VoiceWorkflowBase):
                 "ขออภัย ระบบตัวแทนของทีมนี้ขัดข้องชั่วคราว "
                 "กรุณาลองใหม่อีกครั้ง หรือให้ผู้ดูแลตรวจสอบการตั้งค่า agent และ tools"
             )
-            await self.connection.send_assistant_message(error_message)
+            await self.connection.send_assistant_message(error_message, agent_name="servio:ai_failed")
             await session_manager.update_session(self.session_id, {"content": error_message}, is_user=False)
             return
         finally:

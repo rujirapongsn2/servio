@@ -245,7 +245,7 @@ def work_once():
     return batch is not None
 
 
-async def worker_loop():
+async def schedule_loop():
     while True:
         try:
             worked = await asyncio.to_thread(work_once)
@@ -253,6 +253,20 @@ async def worker_loop():
             logger.warning("ConvoFlow scheduler tick failed: %s", type(error).__name__)
             worked = False
         await asyncio.sleep(1 if worked else 5)
+
+
+async def incident_loop():
+    from app.convoflow_incidents import dispatch
+    while True:
+        try:
+            await asyncio.to_thread(dispatch, get_db, now_utc())
+        except Exception as error:
+            logger.warning("Incident worker tick failed: %s", type(error).__name__)
+        await asyncio.sleep(2)
+
+
+async def worker_loop():
+    await asyncio.gather(schedule_loop(), incident_loop())
 
 
 if __name__ == "__main__":
