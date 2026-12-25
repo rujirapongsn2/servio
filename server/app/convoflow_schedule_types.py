@@ -114,6 +114,8 @@ class Schedule(Base):
     deliver: Mapped[bool]
     missed_policy: Mapped[str] = mapped_column(String(16), server_default="skip")
     next_at: Mapped[datetime | None] = mapped_column(index=True)
+    # The review code of each Action a person accepted. A send whose destination or recipient differs is refused.
+    reviewed: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
 
 
 LEASE = timedelta(minutes=5)

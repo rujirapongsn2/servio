@@ -13,6 +13,7 @@ from app.auth import get_current_user
 from app.convohub_registry import HubChannel, Workspace, WorkspaceChannel, WorkspaceWebSource, principal
 from app.convohub_registry_line import HubLineThread, WorkspaceLineReplyTeam
 from app.convohub_whatsapp import WhatsAppMessage, WhatsAppThread
+from app.convoflow_artifacts import spreadsheet_text
 from app.convosight_events import COUNT_KEYS, report_ledger, utc_now
 from app.orm_models import Admin, TeamAgent
 from app.source_selection import (
@@ -254,10 +255,6 @@ def insight(workspace_id: int, response: Response, period: Period = "7d", channe
         return make_report(db, user, workspace_id, period, channel_id, target_minutes)
 
 
-def safe_csv_text(value: str):
-    return f"'{value}" if value.startswith(("\t", "\n", "\r")) or value.lstrip().startswith(("=", "+", "-", "@")) else value
-
-
 @router.get("/{workspace_id}/convosight/export")
 def export(workspace_id: int, period: Period = "7d", channel_id: ChannelFilter = None,
            target_minutes: TargetFilter = None, user: str = Depends(get_current_user)):
@@ -269,15 +266,15 @@ def export(workspace_id: int, period: Period = "7d", channel_id: ChannelFilter =
                      "human_replies", "ai_replies", "awaiting_reply_now", "average_first_reply_seconds", "first_reply_samples",
                      "overdue_now", "target_seconds", "p50_first_reply_seconds", "p90_first_reply_seconds",
                      "report_complete", "excluded_reason"])
-    meta = [safe_csv_text(report["workspace"]["name"]), report["first_day"], report["last_day"], report["timezone"], report["as_of"]]
+    meta = [spreadsheet_text(report["workspace"]["name"]), report["first_day"], report["last_day"], report["timezone"], report["as_of"]]
     complete = str(report["complete"]).lower()
     for row in report["breakdown"]:
-        writer.writerow([*meta, safe_csv_text(row["name"]), row["kind"], row["conversations"], row["incoming"], row["human"],
+        writer.writerow([*meta, spreadsheet_text(row["name"]), row["kind"], row["conversations"], row["incoming"], row["human"],
                          row["ai"], row["awaiting"], row["first_reply_seconds"], row["reply_samples"], row["overdue"],
                          report["target_seconds"], row["first_reply_p50_seconds"], row["first_reply_p90_seconds"], complete, ""])
     # An excluded account is listed with its reason so a partial export cannot pass for a complete one.
     for item in report["excluded"]:
-        name = safe_csv_text(item["name"]) if item["name"] is not None else f"#{item['channel_id']}" if item["channel_id"] else ""
+        name = spreadsheet_text(item["name"]) if item["name"] is not None else f"#{item['channel_id']}" if item["channel_id"] else ""
         writer.writerow([*meta, name, item["channel_type"] or "", *[""] * 11, complete, item["reason"]])
     return Response("\ufeff" + output.getvalue(), media_type="text/csv", headers={
         "Cache-Control": "private, no-store", "Content-Disposition": 'attachment; filename="convosight.csv"',

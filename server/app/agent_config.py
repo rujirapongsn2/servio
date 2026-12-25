@@ -13,6 +13,7 @@ from agents import Agent, WebSearchTool, function_tool, handoff, OpenAIChatCompl
 from agents.tool import UserLocation
 from app.softnix_api import query_softnix_genai, SoftnixAPIError
 from app import model_settings
+from app.tool_secrets import resolve
 
 # MCP SDK imports
 try:
@@ -164,7 +165,6 @@ def create_custom_api_tool(tool_name: str, config: Dict[str, Any]):
     from app.custom_api import validate_api_extensions, api_result
     validate_api_extensions(config)
     api_endpoint = config.get("endpoint", "")
-    auth_token = config.get("auth_token", "")
     method = config.get("method", "POST")
     description = config.get("description", f"Call {tool_name} API")
     # Per-tool timeout with env fallback
@@ -196,13 +196,15 @@ def create_custom_api_tool(tool_name: str, config: Dict[str, Any]):
         """Dynamic API tool"""
         try:
             log_tool_call(tool_name, {"query": query})
+            live = resolve(config)
             if "request" in config:
                 from app.custom_api import execute_custom_api_request
-                response = execute_custom_api_request(config, query, arguments)
+                response = execute_custom_api_request(live, query, arguments)
             else:
                 headers = {
                     "Content-Type": "application/json",
                 }
+                auth_token = live.get("auth_token", "")
                 if auth_token:
                     if auth_token.lower().startswith("bearer "):
                         headers["Authorization"] = auth_token
@@ -210,7 +212,7 @@ def create_custom_api_tool(tool_name: str, config: Dict[str, Any]):
                         headers["Authorization"] = f"Bearer {auth_token}"
 
                 # Clone the payload template and substitute query
-                payload = json.loads(json.dumps(config.get("payload_template", {"query": query})))
+                payload = json.loads(json.dumps(live.get("payload_template", {"query": query})))
                 if isinstance(payload, dict):
                     if "query" in payload:
                         payload["query"] = query
@@ -538,7 +540,6 @@ def create_mcp_tool(tool_name: str, config: Dict[str, Any]):
         raise RuntimeError("MCP SDK not installed. Run: uv add mcp httpx")
 
     mcp_endpoint = config.get("endpoint", "")
-    auth_token = config.get("auth_token", "")
     # Remote MCP auth support (bearer|query|header)
     auth_mode = config.get("auth_mode", "bearer")
     auth_param_name = config.get("auth_param_name", "apikey")
@@ -553,7 +554,7 @@ def create_mcp_tool(tool_name: str, config: Dict[str, Any]):
             log_tool_call(tool_name, {"query": query})
             return await _call_mcp_server(
                 endpoint=mcp_endpoint,
-                auth_token=auth_token,
+                auth_token=resolve(config).get("auth_token", ""),
                 auth_mode=auth_mode,
                 auth_param_name=auth_param_name,
                 auth_header_name=auth_header_name,

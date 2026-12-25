@@ -28,7 +28,7 @@ from fpdf.fonts import FontFace
 from fpdf.enums import XPos, YPos
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
-from sqlalchemy import ForeignKey, LargeBinary, String
+from sqlalchemy import JSON, ForeignKey, LargeBinary, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.orm_models import Base
@@ -80,6 +80,19 @@ class ReportTemplate(BaseModel):
         if "{" in remaining or "}" in remaining or INVALID_TEXT.search(value):
             raise ValueError("Allowed report variables: " + ", ".join(VARIABLES))
         return " ".join(value.splitlines())
+
+
+class WorkspaceTemplate(Base):
+    """A named report template of one Workspace. Workflows copy it, so later edits never change a saved revision."""
+    __tablename__ = "convoflow_report_templates"
+    __table_args__ = (UniqueConstraint("workspace_id", "name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(index=True)
+    name: Mapped[str] = mapped_column(String(60))
+    template: Mapped[dict] = mapped_column(JSON)
+    updated_by: Mapped[int]
+    updated_at: Mapped[datetime]
 
 
 @dataclass(frozen=True)
@@ -229,11 +242,14 @@ def tabular(report):
         yield from report.points
 
 
+# A spreadsheet may skip whitespace, control and invisible characters before it looks for a formula.
+INVISIBLE = r"[\s\x00-\x1f\x7f\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
+FORMULA = re.compile(rf"^(?:[\t\r\n]|{INVISIBLE}*[=+@\-＝＋＠－])")
+
+
 def spreadsheet_text(value):
-    # Defend against formulas even after whitespace or invisible prefixes.
-    if isinstance(value, str) and re.match(r"^[\s\ufeff\u200b]*[=+@\-＝＋＠－]", value):
-        return "'" + value
-    return value
+    """Text for a CSV cell that must never be read as a formula."""
+    return "'" + value if isinstance(value, str) and FORMULA.match(value) else value
 
 
 def render_csv(report):
@@ -377,6 +393,8 @@ def render_xlsx(report):
             for cell in row:
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
+                    # Keeps it text when someone edits the cell or saves the sheet in another format.
+                    cell.quotePrefix = bool(FORMULA.match(cell.value))
                 cell.alignment = Alignment(wrap_text=True, vertical="top")
                 if cell.row == 1 or (tab == sheet and cell.row == 2):
                     cell.font = Font(bold=True, color="FFFFFF")

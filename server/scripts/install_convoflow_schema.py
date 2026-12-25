@@ -12,13 +12,15 @@ from app.convoflow import Run, StepRun, Workflow, WorkspaceWorkflow
 from app.convoflow_orders import Policy, Review, ReviewItem
 from app.convoflow_business import BusinessVersion
 from app.convoflow_action import WorkspaceDestination, WorkspaceReportGrant
-from app.convoflow_artifacts import ArtifactFile
+from app.convoflow_artifacts import ArtifactFile, WorkspaceTemplate
+from app.orm_models import ToolSecret
 from app.convoflow_simulation import Receipt
 from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Schedule, WorkerPulse
 
 TABLES = [Workflow.__table__, WorkspaceWorkflow.__table__, Run.__table__, StepRun.__table__, Schedule.__table__, Job.__table__,
           JobPage.__table__, Delivery.__table__, Receipt.__table__, ArtifactFile.__table__, WorkspaceDestination.__table__, WorkspaceReportGrant.__table__,
-          AuditEvent.__table__, WorkerPulse.__table__, BusinessVersion.__table__, Policy.__table__, Review.__table__, ReviewItem.__table__] + INCIDENT_TABLES
+          AuditEvent.__table__, WorkerPulse.__table__, BusinessVersion.__table__, Policy.__table__, Review.__table__, ReviewItem.__table__,
+          WorkspaceTemplate.__table__, ToolSecret.__table__] + INCIDENT_TABLES
 SCHEDULE_ACTOR_UPGRADE = (
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS run_as_id INTEGER REFERENCES admins(id) ON DELETE SET NULL"
 )
@@ -59,6 +61,12 @@ QUEUE_UPGRADES = [
     "ALTER TABLE convoflow_step_runs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
     "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS actor_id INTEGER",
     "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS missed_policy VARCHAR(16) NOT NULL DEFAULT 'skip'",
+    # P6.4: an approval names its recipient. Older approvals name nobody and must be given again.
+    *(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column}"
+      for table in ("convoflow_workspace_destinations", "convoflow_workspace_report_grants")
+      for column in ("recipient VARCHAR(80) NOT NULL DEFAULT ''", "approved_by INTEGER", "approved_at TIMESTAMP")),
+    # Schedules enabled before reviews existed must be reviewed once before they send again.
+    "ALTER TABLE convoflow_schedules ADD COLUMN IF NOT EXISTS reviewed JSON NOT NULL DEFAULT '{}'",
     # P2.5.3: the Source accounts a run or a frozen slot read, and the ones it could not.
     "ALTER TABLE convoflow_runs ADD COLUMN IF NOT EXISTS sources JSON",
     "ALTER TABLE convoflow_jobs ADD COLUMN IF NOT EXISTS sources JSON",

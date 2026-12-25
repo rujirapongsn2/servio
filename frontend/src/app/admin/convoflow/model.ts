@@ -709,6 +709,47 @@ export function parseDelivery(value: unknown): string {
   return value.status;
 }
 
+export type DeliveryCard = {
+  destination: string; sender: string | null; credential: "token" | "header" | "none"; recipient: string;
+  approvedBy: string | null; method: string; address: string; payload: unknown;
+};
+
+export function parseDeliveryCard(value: unknown): DeliveryCard {
+  if (!isRow(value) || typeof value.destination !== "string" || typeof value.recipient !== "string"
+    || typeof value.method !== "string" || typeof value.address !== "string" || !("payload" in value)
+    || (value.credential !== "token" && value.credential !== "header" && value.credential !== "none")) throw new Error("Invalid delivery review");
+  const name = (item: unknown) => typeof item === "string" ? item : null;
+  return { destination: value.destination, sender: name(value.sender), credential: value.credential, recipient: value.recipient,
+    approvedBy: name(value.approved_by), method: value.method, address: value.address, payload: value.payload };
+}
+
+function reviewCode(value: unknown): string {
+  if (!isRow(value) || typeof value.review !== "string" || !value.review) throw new Error("Invalid delivery review");
+  return value.review;
+}
+
+/** The code proves which recipient and content were on screen. The server refuses a send without it. */
+export function parseDeliveryReview(value: unknown) {
+  return { card: parseDeliveryCard(value), review: reviewCode(value) };
+}
+
+export function parseScheduleReview(value: unknown) {
+  if (!isRow(value) || !Array.isArray(value.actions)) throw new Error("Invalid delivery review");
+  return { cards: value.actions.map(parseDeliveryCard), review: reviewCode(value) };
+}
+
+export function parseWorkspaceTemplates(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid report templates");
+  return value.map((row: unknown) => {
+    if (!isRow(row) || !id(row.id) || typeof row.name !== "string" || !isRow(row.template)) throw new Error("Invalid report template");
+    const { layout, header, footer, logo, chart } = row.template;
+    if ((layout !== "standard" && layout !== "executive") || typeof header !== "string" || typeof footer !== "string"
+      || typeof logo !== "boolean" || typeof chart !== "boolean") throw new Error("Invalid report template");
+    const template: ReportTemplate = { layout, header, footer, logo, chart };
+    return { id: row.id, name: row.name, template };
+  });
+}
+
 export function parseSimulation(value: unknown) {
   if (!Array.isArray(value)) throw new Error("Invalid simulation results");
   return value.map(item => {

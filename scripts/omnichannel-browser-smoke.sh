@@ -101,12 +101,12 @@ from app.convoflow_action import WorkspaceDestination, version
 from app.orm_models import Tool
 from tests.test_convoflow_action import integration
 with factory() as db:
-    for key, name in ((31, "Sales desk"), (32, "Support desk")):
+    for key, name in ((31, "Sales desk"), (32, "Support desk"), (33, "Back office")):
         db.add(Tool(id=key, name=name, type="custom_api", visibility="global", created_by_admin_id=1,
                     config={**integration(), "endpoint": f"https://integration.invalid/{key}"}))
     db.flush()
     desks = {key: version(db.get(Tool, key)) for key in (31, 32)}
-    db.add_all([WorkspaceDestination(workspace_id=11, channel_id=1, tool_id=key, tool_version=v) for key, v in desks.items()])
+    db.add_all([WorkspaceDestination(workspace_id=11, channel_id=1, tool_id=key, tool_version=v, recipient="ทีมขาย") for key, v in desks.items()])
 sent = {}
 async def fake_send(config, arguments, key):
     sent[key] = sent.get(key, 0) + 1
@@ -136,7 +136,7 @@ try:
         if app.started:break
         time.sleep(.1)
     assert app.started
-    subprocess.run(["node","ui.cjs"],cwd=os.environ["UITMP"],check=True,timeout=90)
+    subprocess.run(["node","ui.cjs"],cwd=os.environ["UITMP"],check=True,timeout=150)
 finally:
     app.should_exit=True
     thread.join(5)
@@ -220,6 +220,14 @@ try {
  await page.getByText('หัวและท้ายรายงาน',{exact:true}).click();
  await page.getByLabel('หัวรายงาน',{exact:true}).fill('ทีมขาย · {workflow}');
  await page.getByLabel('ท้ายรายงาน',{exact:true}).fill('v{revision}');
+ await page.locator('summary').filter({hasText:'แม่แบบของ Workspace'}).click();
+ await page.getByLabel('ชื่อแม่แบบ').fill('ผู้บริหาร '+width);
+ await page.getByRole('button',{name:'บันทึกเป็นแม่แบบ'}).click();
+ await page.getByText('บันทึกแม่แบบแล้ว').waitFor();
+ await page.getByLabel('หัวรายงาน',{exact:true}).fill('ลบทิ้ง');
+ await page.getByRole('button',{name:'ใช้แม่แบบ ผู้บริหาร '+width}).click();
+ assert.equal(await page.getByLabel('หัวรายงาน',{exact:true}).inputValue(),'ทีมขาย · {workflow}');
+ console.log('UI PASS',width,'Workspace template');
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  await page.locator('.react-flow__node[data-id="out"]').click();
  const email=page.getByRole('checkbox',{name:/Email · HTML/});
@@ -290,6 +298,14 @@ try {
  await page.getByRole('button',{name:'ผลรัน',exact:true}).click();
  for(let i=0;i<2;i++){
   await page.getByRole('button',{name:'ส่งรายงาน…'}).first().click();
+  await page.getByRole('button',{name:'ยืนยันส่ง'}).waitFor();
+  await page.getByText('ทีมขาย',{exact:true}).waitFor();
+  await page.getByText(/POST https:\/\/integration\.invalid\/3[12]/).waitFor();
+  await page.locator('summary').filter({hasText:'คำขอที่ปกปิดข้อมูล'}).click();
+  await page.locator('pre').filter({hasText:/"report": "(ลูกค้ารอคำตอบ|แจ้งทีม)/}).waitFor();
+  assert.equal(await page.getByText('fixture-only').count(),0);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+  if(process.env.SMOKE_SHOTS&&!i)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/review-${width}.png`});
   await page.getByRole('button',{name:'ยืนยันส่ง'}).click();
   await page.getByRole('button',{name:'ยืนยันส่ง'}).waitFor({state:'hidden'});
  }
@@ -297,9 +313,40 @@ try {
  if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/delivery-${width}.png`,fullPage:true});
  await page.getByRole('button',{name:'ไม่ได้รับ',exact:true}).click();
  await page.getByRole('button',{name:'ลองส่งปลายทางนี้อีกครั้ง'}).click();
+ await page.getByRole('button',{name:'ยืนยันส่ง'}).click();
  await page.getByText(/^Sales desk · ปลายทางรับคำขอแล้ว/).waitFor();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'alert to two destinations, check and retry one');
+ await page.locator('summary').filter({has:page.locator('svg.lucide-calendar-clock')}).click();
+ await page.getByRole('checkbox',{name:'เปิดตารางเวลา'}).check();
+ await page.getByRole('checkbox',{name:/^ส่งรายงาน/}).check();
+ await page.getByRole('button',{name:'ตรวจผู้รับและบันทึก…'}).click();
+ const review=page.getByRole('region',{name:'ตรวจก่อนส่งจริง'});
+ await review.waitFor();
+ assert.equal(await review.getByText('ทีมขาย',{exact:true}).count(),2);
+ assert.equal(await review.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+ if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/schedule-${width}.png`});
+ const scheduled=page.waitForResponse(r=>r.url().endsWith('/schedule')&&r.request().method()==='PUT');
+ await review.getByRole('button',{name:'ยืนยันและบันทึกตาราง'}).click();
+ assert.equal((await scheduled).status(),200);
+ await review.waitFor({state:'hidden'});
+ console.log('UI PASS',width,'schedule review');
+ await page.goto(url+'/flow?workspace=11');
+ await page.locator('summary').filter({hasText:'ปลายทางรายงาน'}).click();
+ const office=page.getByRole('listitem').filter({hasText:'Back office'});
+ await office.getByRole('button',{name:'ตรวจและอนุมัติ'}).click();
+ const approve=office.getByRole('button',{name:'อนุมัติปลายทาง'});
+ assert.equal(await approve.isDisabled(),true);
+ await office.getByLabel('ใครได้รับรายงานที่ปลายทางนี้').fill('บัญชี');
+ assert.equal(await approve.isDisabled(),true);
+ await office.getByRole('checkbox').check();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/approve-${width}.png`,fullPage:true});
+ await approve.click();
+ await office.getByText(/ผู้รับ บัญชี/).waitFor();
+ await office.getByRole('button').first().click();
+ await office.getByRole('button',{name:'ตรวจและอนุมัติ'}).waitFor();
+ console.log('UI PASS',width,'approve and revoke a named recipient');
  await page.goto(url+'/flow?workspace=11');
  await page.getByRole('button',{name:/คิวเหตุและ SLA/}).click();
  const queue = page.getByRole('dialog',{name:'คิวเหตุและ SLA'});
