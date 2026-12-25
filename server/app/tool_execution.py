@@ -8,6 +8,8 @@ from urllib.parse import quote, quote_plus, urlsplit, parse_qsl
 
 from agents import RunHooks
 
+from app.tool_secrets import SecretError, resolve
+
 activity: ContextVar[list | None] = ContextVar('private_tool_activity', default=None)
 execution_lock: ContextVar[asyncio.Lock | None] = ContextVar('private_tool_lock', default=None)
 log_secrets: ContextVar[set[str] | None] = ContextVar('private_log_secrets', default=None)
@@ -41,7 +43,7 @@ def credential_values(agents):
     def collect(value, key=''):
         sensitive = re.search(r'token|password|secret|authorization|api[_-]?key|cookie|credential', key, re.I)
         if isinstance(value, dict):
-            if isinstance(value.get('name'), str) and re.search(r'token|auth|key|cookie|secret', value['name'], re.I):
+            if isinstance(value.get('name'), str) and re.search(r'token|auth|key|cookie|secret|password', value['name'], re.I):
                 collect(value.get('value'), 'secret')
             for name, child in value.items():
                 collect(child, 'secret' if sensitive else name)
@@ -61,7 +63,12 @@ def credential_values(agents):
     for agent in agents:
         collect(agent.get('llm_provider') or {})
         for tool in agent.get('tools', []):
-            collect(json.loads(tool.get('config') or '{}'))
+            config = json.loads(tool.get('config') or '{}')
+            try:
+                config = resolve(config)
+            except SecretError:
+                pass  # The call itself fails without its credential, so nothing can be echoed.
+            collect(config)
     return {variant for value in values for variant in (value, quote(value, safe=''), quote_plus(value))}
 
 

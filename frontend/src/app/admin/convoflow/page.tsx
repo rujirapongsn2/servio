@@ -9,8 +9,9 @@ import "reactflow/dist/style.css";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { actionOutputs, artifactFormats, isAlert, isReport, reportFormats, conditionScopes, acceptedInputs, arrangeSteps, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { actionOutputs, artifactFormats, isAlert, isReport, reportFormats, conditionScopes, acceptedInputs, arrangeSteps, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseDeliveryReview, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
+import { DeliveryReview } from "./DeliveryReview";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 
@@ -466,12 +467,13 @@ function SummaryOutput({ result, messages, tr, hasCoverage }: {
   </>;
 }
 
-function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
+function ActionOutput({ result, destination, allowed, scoped, tr, review, send }: {
   result: NonNullable<RunOutput["logic"][number]["action"]>;
   destination: string; allowed: boolean; scoped: boolean; tr: Translate;
-  send: (operation: "send" | "retry" | "received" | "not_received") => Promise<string>;
+  review: () => Promise<ReturnType<typeof parseDeliveryReview>>;
+  send: (operation: "send" | "retry" | "received" | "not_received", review?: string) => Promise<string>;
 }) {
-  const [confirmation, setConfirmation] = useState(false);
+  const [confirmation, setConfirmation] = useState<{ operation: "send" | "retry" } & ReturnType<typeof parseDeliveryReview> | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState(result.status);
@@ -491,10 +493,22 @@ function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
     setBusy(true);
     setError("");
     try {
-      setStatus(await send(operation));
-      setConfirmation(false);
+      setStatus(await send(operation, confirmation?.review));
+      setConfirmation(null);
     } catch (error) {
+      setConfirmation(null);
       setError(error instanceof Error ? error.message : tr("ตรวจผลการส่งไม่ได้", "Unable to verify delivery."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function openReview(operation: "send" | "retry") {
+    setBusy(true);
+    setError("");
+    try {
+      setConfirmation({ operation, ...await review() });
+    } catch (error) {
+      setError(error instanceof Error ? error.message : tr("เปิดข้อมูลผู้รับไม่ได้", "The recipient could not be loaded."));
     } finally {
       setBusy(false);
     }
@@ -507,17 +521,18 @@ function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
       <p className="mt-2 text-xs text-fg-2">{result.fields.name} · {tr(`${result.fields.count} ข้อความ`, `${result.fields.count} messages`)}</p>
       <pre className="mt-1 whitespace-pre-wrap break-words text-sm">{result.fields.report}</pre>
     </details>}
-    {shown === "preview" && allowed && !confirmation && <Button size="sm" className="w-fit" variant="outline" data-viewer-action-bypass={scoped}
-      onClick={() => setConfirmation(true)}>{tr("ส่งรายงาน…", "Send report…")}</Button>}
-    {shown === "preview" && allowed && confirmation && <div className="grid gap-2">
-      <p className="text-sm">{tr(`ส่งรายงานไปยัง ${destination}?`, `Send this report to ${destination}?`)}</p>
+    {shown === "preview" && allowed && !confirmation && <Button size="sm" className="w-fit" variant="outline" disabled={busy} data-viewer-action-bypass={scoped}
+      onClick={() => void openReview("send")}>{tr("ส่งรายงาน…", "Send report…")}</Button>}
+    {allowed && confirmation && <div className="grid gap-2">
+      <p className="text-sm">{tr("ตรวจผู้รับและข้อมูลก่อนส่งจริง", "Check the recipient and content before sending.")}</p>
+      <DeliveryReview card={confirmation.card} tr={tr} />
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" disabled={busy} data-viewer-action-bypass={scoped} onClick={() => void deliver("send")}>{tr("ยืนยันส่ง", "Confirm send")}</Button>
-        <Button size="sm" disabled={busy} variant="outline" onClick={() => setConfirmation(false)}>{tr("ยกเลิก", "Cancel")}</Button>
+        <Button size="sm" disabled={busy} data-viewer-action-bypass={scoped} onClick={() => void deliver(confirmation.operation)}>{tr("ยืนยันส่ง", "Confirm send")}</Button>
+        <Button size="sm" disabled={busy} variant="outline" onClick={() => setConfirmation(null)}>{tr("ยกเลิก", "Cancel")}</Button>
       </div>
     </div>}
-    {["retryable", "blocked", "rejected"].includes(shown) && allowed && <Button size="sm" className="w-fit" variant="outline" disabled={busy}
-      data-viewer-action-bypass={scoped} onClick={() => void deliver("retry")}>{tr("ลองส่งปลายทางนี้อีกครั้ง", "Retry this destination")}</Button>}
+    {["retryable", "blocked", "rejected"].includes(shown) && allowed && !confirmation && <Button size="sm" className="w-fit" variant="outline" disabled={busy}
+      data-viewer-action-bypass={scoped} onClick={() => void openReview("retry")}>{tr("ลองส่งปลายทางนี้อีกครั้ง", "Retry this destination")}</Button>}
     {shown === "unconfirmed" && <div className="flex flex-wrap items-center gap-2">
       <span className="text-sm">{tr("ตรวจที่ปลายทางแล้วพบว่า", "At the destination, the report was")}</span>
       <Button size="sm" variant="outline" disabled={busy} data-viewer-action-bypass={scoped} onClick={() => void deliver("received")}>{tr("ได้รับแล้ว", "Received")}</Button>
@@ -1548,7 +1563,7 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
           </label>
           <p className="text-xs text-fg-2">{tr("ตอนรัน ระบบส่งข้อความในกิ่งนี้ให้ LLM ที่ตั้งค่าไว้", "Runs send this branch’s text to the configured LLM.")}</p>
         </>}
-        {step?.kind === "artifacts" && <ReportSettings step={step} update={update} tr={tr}
+        {step?.kind === "artifacts" && <ReportSettings key={step.id} step={step} update={update} tr={tr} scope={scope ?? null} canManage={canManageDestinations}
           hasTable={definition.edges.some(edge=>edge.target===step.id && definition.nodes.some(n=>n.id===edge.source && n.kind==="table"))}/>}
         {step?.kind === "action" && scope && <SimulationSettings key={integrationQuery} query={integrationQuery} step={step} update={update} tr={tr}/>}
         {step?.kind === "action" && isAlert(definition, step.id) && <label className="grid gap-1">{tr("ข้อความแจ้งเตือน", "Alert message")}
@@ -1639,8 +1654,9 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
               enabled={lastRun.status==="succeeded" && !dirty && saved.revision===lastRun.revision && !!node.action.fields} tr={tr}/>}
           {node.action && saved && !node.action.simulation && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destinationOf(node.id)?.name ?? ""}
             allowed={lastRun.status === "succeeded" && !dirty && !!destinationOf(node.id) && saved.revision === lastRun.revision}
-            send={async operation => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, {
-              method: "POST", body: JSON.stringify({ action_id: node.id, operation }) }))} />}
+            review={async () => parseDeliveryReview(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/review?action_id=${encodeURIComponent(node.id)}`))}
+            send={async (operation, review) => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, {
+              method: "POST", body: JSON.stringify({ action_id: node.id, operation, review }) }))} />}
           {node.artifacts?.status === "incomplete" && <p role="status" className="text-sm text-fg-2">
             {tr("ผลไม่ครบ ระงับการดาวน์โหลด", "Incomplete report. Download blocked.")}
           </p>}

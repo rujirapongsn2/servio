@@ -380,6 +380,9 @@ export default function EditToolForm({ toolId, teamId, onSaved, onCancel, onBusy
                 }
                 className="mt-3 w-full px-3 py-2 border border-gray-300 dark:border-gray-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-gray-900 dark:text-white"
               />
+              {/^secret:[0-9a-f]{32}$/.test(formData.auth_token) && <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                A token is stored. Type over it to replace it. Changing the host needs a new token.
+              </p>}
               <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
                 Leave empty if the MCP server doesn't require authentication
               </p>

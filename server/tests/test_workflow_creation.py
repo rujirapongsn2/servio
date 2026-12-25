@@ -1,6 +1,7 @@
 """Team authoring HTTP regressions with persisted isolated SQLite state."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import json
 from uuid import uuid4
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 with patch("app.db_config.init_database"):
     from app import admin_routes as routes, database
 from app.auth import create_access_token
+from app.tool_secrets import reveal
 from app.orm_models import (Admin, Agent, AgentHandoff, AgentTool, Base, LLMProvider,
                             TeamAgent, TeamAgentMember, TeamToolAssignment,
                             TeamUserMembership, Tool, WorkflowCreationReceipt)
@@ -20,6 +22,7 @@ from app.orm_models import (Admin, Agent, AgentHandoff, AgentTool, Base, LLMProv
 
 @pytest.fixture
 def workspace(monkeypatch, tmp_path):
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-only-key-" * 4)
     engine = create_engine(f"sqlite:///{tmp_path / 'workflow.sqlite'}", connect_args={"check_same_thread": False, "timeout": 15})
 
     @event.listens_for(engine, "connect")
@@ -181,7 +184,8 @@ def test_tool_creation_is_team_owned_unbound_and_receipt_contains_no_secret(work
     with get_db() as db:
         tool = db.get(Tool, tool_id)
         assert (tool.owner_team_agent_id, tool.visibility, tool.created_by_admin_id, tool.type) == (1, "team", 1, "custom_api")
-        assert tool.config == body["config"]
+        assert "private-secret" not in json.dumps(tool.config)
+        assert reveal(db, tool.config) == body["config"]
         assert db.get(TeamToolAssignment, (1, tool_id)).relationship == "owned"
         assert not db.query(AgentTool).filter_by(tool_id=tool_id).first()
         receipt = db.query(WorkflowCreationReceipt).one()

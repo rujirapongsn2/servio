@@ -80,7 +80,7 @@ export default function CustomApiRequestEditor({ value, onChange }: { value: Req
     <details className="rounded-md border border-gray-200 p-3 dark:border-gray-700">
       <summary className="cursor-pointer text-sm font-medium">Authentication & timeout</summary>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
-        <div><label htmlFor={`${id}-token`} className="block text-sm mb-1">Bearer token (optional)</label><input id={`${id}-token`} className={inputClass} type="password" autoComplete="new-password" value={value.auth_token} onChange={e => update({ auth_token: e.target.value })} /></div>
+        <div><label htmlFor={`${id}-token`} className="block text-sm mb-1">Bearer token (optional)</label><input id={`${id}-token`} className={inputClass} type="password" autoComplete="new-password" value={value.auth_token} onChange={e => update({ auth_token: e.target.value })} />{/^secret:[0-9a-f]{32}$/.test(value.auth_token) && <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">A token is stored. Type over it to replace it. Changing the host needs a new token.</p>}</div>
         <div><label htmlFor={`${id}-timeout`} className="block text-sm mb-1">Timeout (seconds)</label><input id={`${id}-timeout`} className={inputClass} type="number" required min={0} step="any" value={value.timeout_seconds} onChange={e => update({ timeout_seconds: e.target.value })} /></div>
       </div>
     </details>

@@ -1398,6 +1398,7 @@ async def create_tool(
     """Create a custom API tool, optionally owned by a team"""
     require_team_access(current_user, team_agent_id, "admin")
     from app.custom_api import validate_custom_api_config
+    from app.tool_secrets import SecretError
     try:
         validate_custom_api_config(request.config)
     except ValueError as exc:
@@ -1427,6 +1428,8 @@ async def create_tool(
                     detail="Failed to auto-assign tool to target agent",
                 )
         return CreatedToolResponse(message=f"Tool created successfully with ID {tool_id}", tool_id=tool_id)
+    except SecretError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1449,11 +1452,15 @@ async def update_tool(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
-    success = database.update_custom_tool(
-        tool_id, request.name, request.config, request.icon,
-        team_agent_id=team_agent_id,
-        visibility=request.visibility,
-    )
+    from app.tool_secrets import SecretError
+    try:
+        success = database.update_custom_tool(
+            tool_id, request.name, request.config, request.icon,
+            team_agent_id=team_agent_id,
+            visibility=request.visibility,
+        )
+    except SecretError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
     if not success:
         raise HTTPException(

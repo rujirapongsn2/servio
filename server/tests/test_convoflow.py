@@ -6,7 +6,6 @@ import os
 from uuid import uuid4
 
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
@@ -14,13 +13,14 @@ from sqlalchemy.pool import StaticPool
 
 from app import admin_routes, convoflow, convoflow_action, convoflow_worker
 from app.convoflow_action import WorkspaceDestination
-from app.convoflow_artifacts import ArtifactFile, MIME_TYPES
+from app.convoflow_artifacts import ArtifactFile, MIME_TYPES, WorkspaceTemplate
 from app.convoflow_schedule_types import AuditEvent, Delivery, Job, JobPage, Schedule, ScheduleInput, WorkerPulse, next_occurrence
 from app.auth import create_access_token
 from server import enforce_admin_scope
 from app.convohub_registry import Workspace, WorkspaceAccess, WorkspaceChannel, HubChannel, HubGrant, HubLineAccount, RegistryBase
 from app.convohub_registry_line import HubLineMessage, HubLineThread
-from app.orm_models import Admin, ApiKey, TeamAgent, TeamToolAssignment, Tool
+from app.orm_models import Admin, ApiKey, TeamAgent, TeamToolAssignment, Tool, ToolSecret
+from tests.reviewing import ReviewingClient
 
 URL = "/api/admin/convoflow"
 WORKFLOWS = f"{URL}/workflows"
@@ -46,7 +46,7 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (convoflow.business.BusinessVersion, convoflow.orders.Policy, convoflow.orders.Review, Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.orders.ReviewItem, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, convoflow.simulator.Receipt, Tool, TeamToolAssignment, WorkspaceDestination, convoflow_action.WorkspaceReportGrant):
+        for model in (convoflow.business.BusinessVersion, convoflow.orders.Policy, convoflow.orders.Review, Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.orders.ReviewItem, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, convoflow.simulator.Receipt, Tool, TeamToolAssignment, WorkspaceDestination, convoflow_action.WorkspaceReportGrant, WorkspaceTemplate, ToolSecret):
             model.__table__.create(engine)
         from app.convoflow_incidents import TABLES
         for table in TABLES:
@@ -96,7 +96,7 @@ def client(monkeypatch):
         app.include_router(admin_routes.router)
         actor = ["owner"]
         app.dependency_overrides[convoflow.get_current_user] = lambda: actor[0]
-        with TestClient(app) as api:
+        with ReviewingClient(app) as api:
             yield api, actor, get_db
     finally:
         engine.dispose()

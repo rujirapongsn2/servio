@@ -1,5 +1,6 @@
 """Run a saved report against an administrator-configured Custom API."""
 import asyncio
+from datetime import datetime
 import json
 from urllib.parse import urlsplit
 
@@ -10,7 +11,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.custom_api import _bind, api_result, validate_custom_api_config
 from app.database import get_accessible_team_ids
-from app.orm_models import Base, TeamToolAssignment, Tool
+from app.orm_models import Admin, Base, TeamToolAssignment, Tool
+from app.tool_secrets import map_credentials, mask_address, mask_request
 
 ARGUMENTS = frozenset({"report", "message_count", "workflow_name"})
 ATTACHMENT_ARGUMENTS = frozenset({"attachment_name", "attachment_type", "attachment_base64"})
@@ -23,7 +25,14 @@ class DestinationChanged(HTTPException):
     """One destination lost its approval. Other destinations of the same run are unaffected."""
 
 
-class WorkspaceDestination(Base):
+class Approval:
+    """Who receives reports at a destination, and who said so. A destination without a named recipient is not approved."""
+    recipient: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    approved_by: Mapped[int | None]
+    approved_at: Mapped[datetime | None]
+
+
+class WorkspaceDestination(Approval, Base):
     __tablename__ = "convoflow_workspace_destinations"
 
     workspace_id: Mapped[int] = mapped_column(primary_key=True)
@@ -32,7 +41,7 @@ class WorkspaceDestination(Base):
     tool_version: Mapped[str] = mapped_column(String(32))
 
 
-class WorkspaceReportGrant(Base):
+class WorkspaceReportGrant(Approval, Base):
     """Workspace owner approval is independent of grants delegated to a channel."""
     __tablename__ = "convoflow_workspace_report_grants"
 
@@ -43,20 +52,24 @@ class WorkspaceReportGrant(Base):
 
 def workspace_integrations(workspace_id: int, channel_id: int | None):
     if channel_id is None:
-        return select(Tool, WorkspaceReportGrant.tool_version).join(
+        return select(Tool, WorkspaceReportGrant).join(
             WorkspaceReportGrant, WorkspaceReportGrant.tool_id == Tool.id,
         ).where(WorkspaceReportGrant.workspace_id == workspace_id)
-    return select(Tool, WorkspaceDestination.tool_version).join(
+    return select(Tool, WorkspaceDestination).join(
         WorkspaceDestination, WorkspaceDestination.tool_id == Tool.id,
     ).where(WorkspaceDestination.workspace_id == workspace_id, WorkspaceDestination.channel_id == channel_id)
+
+
+def approved(tool: Tool, grant) -> bool:
+    return bool(grant.recipient) and grant.tool_version == version(tool) and eligible(tool)
 
 
 def workspace_integration(db, workspace_id: int, channel_id: int | None, tool_id: int, expected: str) -> Tool:
     row = db.execute(workspace_integrations(workspace_id, channel_id)
                      .where(Tool.id == tool_id).with_for_update(of=Tool)).one_or_none()
-    if row is None or row.tool_version != expected or version(row.Tool) != expected or not eligible(row.Tool):
+    if row is None or version(row[0]) != expected or not approved(*row):
         raise DestinationChanged(409, "Workspace report destination is unavailable or changed.")
-    return row.Tool
+    return row[0]
 
 
 def version(tool: Tool) -> str:
@@ -89,6 +102,34 @@ def eligible(tool: Tool) -> bool:
         return sample != request["body"]["value"]
     except (KeyError, ValueError, TypeError):
         return False
+
+
+SAMPLE = {"workflow_name": "Workflow", "message_count": 1, "report": "…",
+          "attachment_name": "convoflow-report.pdf", "attachment_type": "application/pdf"}
+
+
+def credential_kind(config: dict) -> str:
+    if config.get("auth_token"):
+        return "token"
+    found = []
+    map_credentials(config, lambda value: found.append(value) or value)
+    return "header" if found else "none"
+
+
+def destination_card(db, tool: Tool, grant=None, arguments: dict | None = None) -> dict:
+    """What a person checks before real sends: sender, recipient and the masked request. Holds no credential."""
+    values = {**SAMPLE, **(arguments or {})}
+    size = len(values.get("attachment_base64", "")) * 3 // 4
+    values["attachment_base64"] = f"[{size} bytes]" if size else "[file]"
+    people = [tool.created_by_admin_id, grant.approved_by if grant else None]
+    names = dict(db.execute(select(Admin.id, Admin.username).where(Admin.id.in_([key for key in people if key]))).all())
+    return {
+        "destination": tool.name, "sender": names.get(people[0]), "credential": credential_kind(tool.config),
+        "recipient": grant.recipient if grant else "", "approved_by": names.get(people[1]),
+        "approved_at": grant.approved_at.isoformat() + "Z" if grant and grant.approved_at else None,
+        "method": tool.config["method"], "address": mask_address(tool.config["endpoint"]),
+        "payload": mask_request(tool.config["request"]["body"]["value"], lambda value: _bind(value, "", values)),
+    }
 
 
 def available_integrations(db, username: str):

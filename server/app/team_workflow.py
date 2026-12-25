@@ -14,6 +14,7 @@ from app import database
 from app.builtin_tools import aliases, available_tools, normalize_agent_tool_ids
 from app.model_settings import default_agent_model
 from app.models import CreateWorkflowAgentRequest, CreateWorkflowToolRequest, UpdateWorkflowAgentRequest, UpdateWorkflowMembersRequest, DeleteWorkflowAgentRequest
+from app.tool_secrets import protect
 from app.orm_models import Admin, TeamToolAssignment, WorkflowCreationReceipt, Agent, AgentHandoff, AgentTool, LLMProvider, OKFBundle, TeamAgent, TeamAgentMember, TeamUserMembership, Tool
 
 
@@ -223,13 +224,14 @@ def create_workflow_tool(team_id: int, request: CreateWorkflowToolRequest, curre
         if db.query(Tool).filter_by(name=name).first():
             raise WorkflowConflict("A tool with this name already exists")
         creator = db.query(Admin).filter_by(username=current_user).first()
-        tool = Tool(name=name, type=kind, config=request.config, owner_team_agent_id=team_id,
+        tool = Tool(name=name, type=kind, config={}, owner_team_agent_id=team_id,
                     visibility="team", created_by_admin_id=creator.id if creator else None)
         db.add(tool)
         try:
             db.flush()
         except IntegrityError:
             raise WorkflowConflict("Unable to create tool. Choose a unique tool name and retry.") from None
+        tool.config = protect(db, tool, request.config)
         db.add(TeamToolAssignment(team_agent_id=team_id, tool_id=tool.id, relationship="owned"))
         _record_creation(db, team_id, request.request_id, "tool", tool.id, fingerprint)
         return tool.id

@@ -22,10 +22,10 @@ from app.auth import get_current_user
 from app import convoflow_simulation as simulator
 from app.convoflow_artifacts import (
     ArtifactFile, ArtifactFormat, FILENAME, MAX_FILE_BYTES, MAX_LINKS, MIME_TYPES, RENDERERS,
-    ReportTemplate, ReportTooLarge, compose_report,
+    ReportTemplate, ReportTooLarge, WorkspaceTemplate, compose_report,
 )
 from app.convoflow_action import (
-    DestinationChanged, WorkspaceDestination, WorkspaceReportGrant, accepts_attachment, action_integration, available_integrations, eligible, send_report, version,
+    DestinationChanged, WorkspaceDestination, WorkspaceReportGrant, accepts_attachment, approved, destination_card, action_integration, available_integrations, eligible, send_report, version,
     workspace_integration, workspace_integrations,
 )
 from app import convoflow_business as business, convoflow_orders as orders
@@ -50,6 +50,7 @@ from app.intent_contract import DECISION_MAX_CONTEXT_BYTES, WORKFLOW_TOPICS, Wor
 from app.intent_decision import DecisionUnavailable, classify_workflow_context
 from app.omnichannel_ledger import scoped_channels
 from app.orm_models import Admin, Base, Tool
+from app.tool_secrets import SecretError, reveal
 from app.source_selection import (
     MAX_ITEMS, AccountSelection, Exclusion, Resolution, RoomRef, RoomSelection, RuleSelection, Selection, resolve, room_names,
 )
@@ -940,6 +941,29 @@ def verify_actions(db: Session, user: str, definition: Definition, scope: Worksp
             if not tolerate or len(refused) == len(actions):
                 raise
     return refused
+
+
+def delivery_card(db: Session, scope: WorkspaceWorkflow | None, action: Action, tool: Tool, arguments: dict | None = None) -> dict:
+    """One Action as a person reviews it, with a code for exactly this destination, recipient and content."""
+    row = db.execute(workspace_integrations(scope.workspace_id, scope.channel_id).where(Tool.id == tool.id)).first() if scope else None
+    grant = row[1] if row else None
+    seen = arguments if arguments is not None else {"message": action.message, "attachment": action.attachment}
+    return {"action_id": action.id, **destination_card(db, tool, grant, arguments or ({"report": action.message} if action.message else None)),
+            "review": business.digest([action.id, tool.id, version(tool), grant.recipient if grant else "", seen])}
+
+
+def require_review(given: str | None, expected: str):
+    if given is None:
+        raise HTTPException(422, "Review the recipient and content before sending.")
+    if given != expected:
+        raise HTTPException(409, "The recipient or content changed. Review it again before sending.")
+
+
+def schedule_review(db: Session, user: str, definition: Definition, scope: WorkspaceWorkflow | None) -> dict:
+    """Call verify_actions first: it locks every destination in the shared order."""
+    cards = [delivery_card(db, scope, action, tool) for action in workflow_actions(definition)
+             if (tool := verify_action(db, user, definition, scope, action)) is not None]
+    return {"actions": cards, "review": business.digest([card["review"] for card in cards])}
 
 
 @router.get("/scopes")
@@ -2492,8 +2516,8 @@ def integrations(workspace_id: Annotated[int | None, Query(gt=0)] = None,
     with get_db() as db:
         if workspace_id is not None:
             workflow_authority(db, user, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=channel_id))
-            tools = [tool for tool, approved_version in db.execute(workspace_integrations(workspace_id, channel_id)
-                     .order_by(Tool.name, Tool.id)) if version(tool) == approved_version and eligible(tool)]
+            tools = [tool for tool, grant in db.execute(workspace_integrations(workspace_id, channel_id)
+                     .order_by(Tool.name, Tool.id)) if approved(tool, grant)]
         elif channel_id is not None:
             raise HTTPException(422, "Select a Workspace.")
         elif workspace_only_request.get():
@@ -2525,6 +2549,17 @@ def destination_admin(db: Session, user: str, workspace_id: int, channel_id: int
     return actor
 
 
+def version_review(tool: Tool) -> str:
+    return business.digest([tool.id, version(tool)])
+
+
+class ApproveDestination(StrictModel):
+    """Reports go to people or systems inside the organization. Customer replies belong to Inbox."""
+    recipient: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    audience: Literal["internal"]
+    review: str = Field(max_length=64)
+
+
 @router.get(WORKSPACE_DESTINATIONS)
 def workspace_report_destinations(workspace_id: int, user: str = Depends(get_current_user)):
     return report_destinations(workspace_id, None, user)
@@ -2535,27 +2570,30 @@ def report_destinations(workspace_id: int, channel_id: int | None, user: str = D
     with get_db() as db:
         actor = destination_admin(db, user, workspace_id, channel_id)
         result = {tool.id: {"id": tool.id, "name": tool.name, "granted": True,
-                            "current": version(tool) == approved_version and eligible(tool), "can_grant": False}
-                  for tool, approved_version in db.execute(workspace_integrations(workspace_id, channel_id))}
+                            "current": approved(tool, grant), "can_grant": False,
+                            "card": destination_card(db, tool, grant) if eligible(tool) else None, "review": version_review(tool)}
+                  for tool, grant in db.execute(workspace_integrations(workspace_id, channel_id))}
         for tool in db.scalars(select(Tool).where(Tool.type == "custom_api", Tool.created_by_admin_id == actor.id)):
             if eligible(tool):
-                result.setdefault(tool.id, {"id": tool.id, "name": tool.name, "granted": False, "current": False})
+                result.setdefault(tool.id, {"id": tool.id, "name": tool.name, "granted": False, "current": False,
+                                            "card": destination_card(db, tool), "review": version_review(tool)})
                 result[tool.id]["can_grant"] = True
         return sorted(result.values(), key=lambda item: (item["name"].casefold(), item["id"]))
 
 
 @router.put(WORKSPACE_DESTINATIONS + "/{tool_id}", status_code=204)
-def workspace_allow_report_destination(workspace_id: int, tool_id: int, user: str = Depends(get_current_user)):
-    return allow_report_destination(workspace_id, None, tool_id, user)
+def workspace_allow_report_destination(workspace_id: int, tool_id: int, request: ApproveDestination, user: str = Depends(get_current_user)):
+    return allow_report_destination(workspace_id, None, tool_id, request, user)
 
 
 @router.put(DESTINATIONS + "/{tool_id}", status_code=204)
-def allow_report_destination(workspace_id: int, channel_id: int | None, tool_id: int, user: str = Depends(get_current_user)):
+def allow_report_destination(workspace_id: int, channel_id: int | None, tool_id: int, request: ApproveDestination, user: str = Depends(get_current_user)):
     with get_db() as db:
         actor = destination_admin(db, user, workspace_id, channel_id, lock=True)
         tool = db.scalar(select(Tool).where(Tool.id == tool_id, Tool.created_by_admin_id == actor.id).with_for_update())
         if tool is None or not eligible(tool):
             raise HTTPException(404, "Report destination not found.")
+        require_review(request.review, version_review(tool))
         model = WorkspaceReportGrant if channel_id is None else WorkspaceDestination
         key = {"workspace_id": workspace_id, "tool_id": tool_id}
         if channel_id is not None:
@@ -2564,7 +2602,8 @@ def allow_report_destination(workspace_id: int, channel_id: int | None, tool_id:
         if grant is None:
             grant = model(**key)
             db.add(grant)
-        grant.tool_version = version(tool)
+        grant.tool_version, grant.recipient = version(tool), request.recipient
+        grant.approved_by, grant.approved_at = actor.id, now_utc()
 
 
 @router.delete(WORKSPACE_DESTINATIONS + "/{tool_id}", status_code=204)
@@ -2580,6 +2619,52 @@ def revoke_report_destination(workspace_id: int, channel_id: int | None, tool_id
                  else db.get(WorkspaceDestination, (workspace_id, channel_id, tool_id)))
         if grant is not None:
             db.delete(grant)
+
+
+WORKSPACE_TEMPLATES = "/workspaces/{workspace_id}/report-templates"
+MAX_TEMPLATES = 50
+
+
+class TemplateInput(StrictModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+    template: ReportTemplate
+
+
+def template_info(row: WorkspaceTemplate):
+    return {"id": row.id, "name": row.name, "template": row.template}
+
+
+@router.get(WORKSPACE_TEMPLATES)
+def report_templates(workspace_id: int, channel_id: Annotated[int | None, Query(gt=0)] = None, user: str = Depends(get_current_user)):
+    with get_db() as db:
+        workflow_authority(db, user, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=channel_id))
+        return [template_info(row) for row in db.scalars(select(WorkspaceTemplate).where(
+            WorkspaceTemplate.workspace_id == workspace_id).order_by(WorkspaceTemplate.name, WorkspaceTemplate.id))]
+
+
+@router.post(WORKSPACE_TEMPLATES)
+def save_report_template(workspace_id: int, request: TemplateInput, user: str = Depends(get_current_user)):
+    """Create a template or replace the one with this name. Only the Workspace owner shares templates."""
+    with get_db() as db:
+        workflow_authority(db, user, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=None), lock=True)
+        mine = select(WorkspaceTemplate).where(WorkspaceTemplate.workspace_id == workspace_id)
+        actor = principal(db, user)
+        row = db.scalar(mine.where(WorkspaceTemplate.name == request.name))
+        if row is None:
+            if db.scalar(select(func.count()).select_from(mine.subquery())) >= MAX_TEMPLATES:
+                raise HTTPException(422, f"A Workspace can keep {MAX_TEMPLATES} templates.")
+            row = WorkspaceTemplate(workspace_id=workspace_id, name=request.name)
+            db.add(row)
+        row.template, row.updated_by, row.updated_at = request.template.model_dump(), actor.id, now_utc()
+        db.flush()
+        return template_info(row)
+
+
+@router.delete(WORKSPACE_TEMPLATES + "/{template_id}", status_code=204)
+def delete_report_template(workspace_id: int, template_id: int, user: str = Depends(get_current_user)):
+    with get_db() as db:
+        workflow_authority(db, user, WorkspaceWorkflow(workspace_id=workspace_id, channel_id=None), lock=True)
+        db.execute(delete(WorkspaceTemplate).where(WorkspaceTemplate.id == template_id, WorkspaceTemplate.workspace_id == workspace_id))
 
 
 def schedule_reason(db: Session, job: Job) -> str | None:
@@ -2689,13 +2774,31 @@ def read_schedule(workflow_id: int, user: str = Depends(get_current_user),
         return schedule_info(db, db.get(Schedule, workflow_id), last, review_before, slots_before)
 
 
+@router.get("/workflows/{workflow_id}/delivery-review")
+def review_schedule(workflow_id: int, user: str = Depends(get_current_user)):
+    """Everything a schedule of the saved revision would send to, before real sends are enabled."""
+    with get_db() as db:
+        workflow = owned(db, user, workflow_id, write=True)
+        scope = db.get(WorkspaceWorkflow, workflow.id)
+        definition = load_definition(workflow.definition, scope)
+        graph_steps(definition)
+        verify_actions(db, user, definition, scope)
+        return schedule_review(db, user, definition, scope)
+
+
+class ScheduleSave(ScheduleInput):
+    # Proves that the person saw the current recipients and content before enabling real sends.
+    review: str | None = Field(None, max_length=64)
+
+
 @router.put("/workflows/{workflow_id}/schedule")
-def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(get_current_user)):
+def save_schedule(workflow_id: int, request: ScheduleSave, user: str = Depends(get_current_user)):
     with get_db() as db:
         workflow = owned(db, user, workflow_id, lock=True, write=True)
         scope = db.get(WorkspaceWorkflow, workflow.id)
         if workflow.revision != request.revision:
             raise HTTPException(409, "Workflow changed. Reload before scheduling.")
+        reviewed = {}
         if request.enabled:
             definition = load_definition(workflow.definition, scope)
             graph_steps(definition)
@@ -2705,6 +2808,10 @@ def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(
             verify_actions(db, user, definition, scope)
             if request.deliver and any(action.simulation for action in workflow_actions(definition)):
                 raise HTTPException(422, "Simulations cannot be scheduled for live delivery.")
+            if request.deliver:
+                current = schedule_review(db, user, definition, scope)
+                require_review(request.review, current["review"])
+                reviewed = {card["action_id"]: card["review"] for card in current["actions"]}
         elif scope:
             hold(db, user, scope)
         schedule = db.get(Schedule, workflow_id, with_for_update=True)
@@ -2719,9 +2826,10 @@ def save_schedule(workflow_id: int, request: ScheduleInput, user: str = Depends(
         elif "missed_policy" not in request.model_fields_set:
             # Older editors must not enable historical deliveries on existing schedules.
             request.missed_policy = schedule.missed_policy
-        for key, value in request.model_dump(exclude={"generation"}).items():
+        for key, value in request.model_dump(exclude={"generation", "review"}).items():
             setattr(schedule, key, value)
         schedule.paused_by_edit = False
+        schedule.reviewed = reviewed
         schedule.generation = uuid4().hex
         schedule.run_as_id = principal(db, user).id if scope and request.enabled else None
         schedule.next_at = next_occurrence(request, saved_at) if request.enabled else None
@@ -2755,6 +2863,7 @@ class DeliverRequest(StrictModel):
     # Omitting the Action is allowed only while the run has one.
     action_id: NodeId | None = None
     operation: Literal["send", "retry", "received", "not_received"] = "send"
+    review: str | None = Field(None, max_length=64)
 
 
 @router.post("/workflows/{workflow_id}/runs/{run_id}/deliver")
@@ -2762,7 +2871,15 @@ def deliver(workflow_id: int, run_id: int, request: DeliverRequest | None = None
     request = request or DeliverRequest()
     if request.operation in ("received", "not_received"):
         return resolve_delivery(workflow_id, run_id, user, request.action_id, request.operation == "received")
-    return deliver_run(workflow_id, run_id, user, action_id=request.action_id, operation=request.operation)
+    return deliver_run(workflow_id, run_id, user, action_id=request.action_id, operation=request.operation, review=request.review)
+
+
+@router.get("/workflows/{workflow_id}/runs/{run_id}/review")
+def review_delivery(workflow_id: int, run_id: int, action_id: NodeId | None = None, user: str = Depends(get_current_user)):
+    """The sender, recipient and masked request of one Action. Sending needs the returned code."""
+    with get_db() as db:
+        action, _, arguments = authorized_report(db, workflow_id, run_id, user, None, None, action_id)
+        return delivery_card(db, db.get(WorkspaceWorkflow, workflow_id), action, db.get(Tool, action.integration_id), arguments)
 
 
 def resolve_delivery(workflow_id: int, run_id: int, user: str, action_id: str | None, received: bool):
@@ -2852,12 +2969,19 @@ def authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_
         raise SourceChanged()
     if mock:
         return action, None, preview["arguments"]
-    return action, tool.config, {**preview["arguments"], **attachment_arguments(db, run_id, action)}
+    if schedule_generation is not None and (
+            db.get(Schedule, workflow_id).reviewed.get(action.id) != delivery_card(db, scope, action, tool)["review"]):
+        raise DestinationChanged(409, "The recipient changed after this schedule was reviewed. Review and save the schedule again.")
+    try:
+        config = reveal(db, tool.config)
+    except SecretError as error:
+        raise DestinationChanged(409, str(error)) from None
+    return action, config, {**preview["arguments"], **attachment_arguments(db, run_id, action)}
 
 
 def deliver_run(workflow_id: int, run_id: int, user: str, *, action_id: str | None = None,
                 operation: Literal["send", "retry"] = "send", schedule_generation: str | None = None,
-                actor_id: int | None = None, claim: BatchClaim | None = None):
+                actor_id: int | None = None, claim: BatchClaim | None = None, review: str | None = None):
     """Send one Action's report. Its receipt keeps one idempotency key across every attempt."""
     with get_db() as db:
         action, _, arguments = authorized_report(db, workflow_id, run_id, user, schedule_generation, actor_id, action_id)
@@ -2874,6 +2998,10 @@ def deliver_run(workflow_id: int, run_id: int, user: str, *, action_id: str | No
         payload_hash = business.digest(arguments)
         if receipt is not None and receipt.payload_hash not in (None, payload_hash):
             raise HTTPException(409, "The report changed. Run the workflow again.")
+        if claim is None:
+            # authorized_report compares a scheduled send with the review saved on its schedule.
+            require_review(review, delivery_card(db, db.get(WorkspaceWorkflow, workflow_id), action,
+                                                 db.get(Tool, action.integration_id), arguments)["review"])
         run = db.get(Run, run_id)
         sender_id = principal(db, user).id
         if claim and run.actor_id is not None and run.actor_id != sender_id:

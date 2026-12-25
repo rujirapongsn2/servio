@@ -24,7 +24,7 @@
 
 ## สัญญาและการกู้คืน
 
-- POST `/workflows/{workflow_id}/runs/{run_id}/deliver` รับ action_id และ operation ค่า send, retry, received หรือ not_received ต้องระบุ action_id เมื่อ run มีหลาย Action
+- POST `/workflows/{workflow_id}/runs/{run_id}/deliver` รับ action_id, review และ operation ค่า send, retry, received หรือ not_received การส่งและลองใหม่ต้องมี [review](convoflow-delivery-safety.md) ต้องระบุ action_id เมื่อ run มีหลาย Action
 - เก็บหนึ่งใบรับต่อ run และ Action พร้อมจำนวนครั้งและลายนิ้วมือข้อมูลที่ส่ง ทุกครั้งใช้ idempotency key เดิม ถ้าข้อมูลไม่ตรงกับครั้งแรกจะไม่ส่ง
 - Worker ที่หยุดกลางคันทำต่อเฉพาะปลายทางที่ยังไม่ส่งหรือลองใหม่ได้
 - ปลายทางหนึ่งเสียสิทธิ์ไม่หยุดปลายทางอื่นในตารางเวลา รอบนั้นแสดง blocked พร้อมเหตุผลตรวจสิทธิ์ ตารางของ Workspace จะพักเมื่อรอบนั้นไม่มีปลายทางใดได้รับ ส่วนการรันด้วยตนเองหยุดก่อนอ่านข้อมูล

@@ -5,7 +5,7 @@ import { Download } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { getApiBaseUrl } from "@/lib/api";
 import { workflowRequest } from "@/lib/team-workflow";
-import { artifactFormats, defaultReportTemplate, parseArtifactHistory, type ReportTemplate, type Step } from "./model";
+import { artifactFormats, defaultReportTemplate, parseArtifactHistory, parseWorkspaceTemplates, type ReportTemplate, type Step } from "./model";
 
 type Translate = (thai: string, english: string) => string;
 type Files = ReturnType<typeof parseArtifactHistory>["items"][number]["files"];
@@ -102,8 +102,70 @@ export function ArtifactHistory({ workflowId, latestRunId, date, tr }: {
   </section>;
 }
 
-export function ReportSettings({step,update,tr,hasTable}:{
-  step:Extract<Step,{kind:"artifacts"}>; update:(node:Step)=>void; tr:Translate; hasTable:boolean;
+type TemplateScope = { workspaceId: number; channelId: number | null };
+
+/** Templates shared in one Workspace. Choosing one copies it, so a saved workflow never changes behind its owner. */
+function WorkspaceTemplates({ scope, canManage, template, onChoose, tr }: {
+  scope: TemplateScope; canManage: boolean; template: ReportTemplate; onChoose: (template: ReportTemplate) => void; tr: Translate;
+}) {
+  const path = `/convoflow/workspaces/${scope.workspaceId}/report-templates`;
+  const listing = path + (scope.channelId === null ? "" : `?channel_id=${scope.channelId}`);
+  const [items, setItems] = useState<ReturnType<typeof parseWorkspaceTemplates>>([]);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const chosen = items.find(item => item.name === name.trim());
+
+  useEffect(() => {
+    const abort = new AbortController();
+    workflowRequest(listing, { signal: abort.signal }).then(parseWorkspaceTemplates)
+      .then(data => { if (!abort.signal.aborted) setItems(data); })
+      .catch(() => { if (!abort.signal.aborted) setMessage(tr("โหลดแม่แบบของ Workspace ไม่สำเร็จ", "Workspace templates could not be loaded.")); });
+    return () => abort.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listing]);
+
+  async function change(target: string, options: RequestInit, done: string) {
+    setBusy(true);
+    setMessage("");
+    try {
+      await workflowRequest(target, options);
+      setItems(parseWorkspaceTemplates(await workflowRequest(listing)));
+      setMessage(done);
+    } catch {
+      setMessage(tr("แก้แม่แบบไม่สำเร็จ เฉพาะเจ้าของ Workspace แก้ได้", "Could not change the template. Only the Workspace owner can."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <details className="min-w-0">
+    <summary className="cursor-pointer">{tr("แม่แบบของ Workspace", "Workspace templates")} ({items.length})</summary>
+    <div className="mt-2 grid gap-2">
+      {items.map(item => <div key={item.id} className="flex items-center justify-between gap-2 rounded-lg bg-muted px-2.5 py-1.5 text-sm">
+        <span className="min-w-0 wrap-anywhere">{item.name}</span>
+        <span className="flex shrink-0 gap-1">
+          <Button size="sm" variant="outline" aria-label={tr(`ใช้แม่แบบ ${item.name}`, `Use template ${item.name}`)}
+            onClick={() => { onChoose(item.template); setName(item.name); }}>{tr("ใช้", "Use")}</Button>
+          {canManage && <Button size="sm" variant="ghost" disabled={busy} aria-label={tr(`ลบแม่แบบ ${item.name}`, `Delete template ${item.name}`)}
+            onClick={() => void change(`${path}/${item.id}`, { method: "DELETE" }, tr("ลบแม่แบบแล้ว", "Template deleted"))}>{tr("ลบ", "Delete")}</Button>}
+        </span>
+      </div>)}
+      {canManage && <div className="grid gap-2">
+        <label className="grid gap-1 text-sm">{tr("ชื่อแม่แบบ", "Template name")}
+          <input className="w-full min-w-0 rounded-md border border-border bg-surface p-2 text-sm" maxLength={60} value={name} onChange={event => setName(event.target.value)} />
+        </label>
+        <Button size="sm" variant="outline" className="w-fit" disabled={busy || !name.trim()}
+          onClick={() => void change(path, { method: "POST", body: JSON.stringify({ name: name.trim(), template }) }, tr("บันทึกแม่แบบแล้ว", "Template saved"))}>
+          {chosen ? tr("บันทึกทับแม่แบบ", "Replace template") : tr("บันทึกเป็นแม่แบบ", "Save as template")}</Button>
+      </div>}
+      {message && <p role="status" className="text-xs text-fg-2">{message}</p>}
+    </div>
+  </details>;
+}
+
+export function ReportSettings({step,update,tr,hasTable,scope,canManage}:{
+  step:Extract<Step,{kind:"artifacts"}>; update:(node:Step)=>void; tr:Translate; hasTable:boolean; scope:TemplateScope|null; canManage:boolean;
 }) {
   const template = step.template ?? defaultReportTemplate;
   const change = (patch:Partial<ReportTemplate>)=>update({...step,template:{...template,...patch}});
@@ -138,6 +200,7 @@ export function ReportSettings({step,update,tr,hasTable}:{
         </label>)}
         <code className="mt-2 block text-xs text-fg-2 [overflow-wrap:anywhere]">{"{workflow} {period} {revision} {generated} {inputs}"}</code>
       </details>
+      {scope && <WorkspaceTemplates scope={scope} canManage={canManage} template={template} onChoose={value=>update({...step,template:value})} tr={tr}/>}
     </>}
   </div>;
 }

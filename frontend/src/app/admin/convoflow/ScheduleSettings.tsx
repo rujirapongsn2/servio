@@ -4,7 +4,8 @@ import { useEffect, useState } from "react";
 
 import { CalendarClock, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { id, jobStatus, missedPolicy, type MissedPolicy, runLabel, runTone, scheduleRows } from "./model";
+import { DeliveryReview } from "./DeliveryReview";
+import { id, jobStatus, missedPolicy, type MissedPolicy, parseScheduleReview, runLabel, runTone, scheduleRows } from "./model";
 import { isRow } from "@/lib/convohub-inbox";
 import { WindowPreview, type WindowStep } from "./WindowSettings";
 import { workflowRequest } from "@/lib/team-workflow";
@@ -131,6 +132,7 @@ export function ScheduleSettings({ windowStep, initialReviews, workflowId, revis
   const path = `/convoflow/workflows/${workflowId}/schedule`;
   const [schedule, setSchedule] = useState<Schedule>(initial);
   const [result, setResult] = useState<ReturnType<typeof parseSchedule> | null>(null);
+  const [review, setReview] = useState<ReturnType<typeof parseScheduleReview> | null>(null);
   const [pages, setPages] = useState<number[]>([]);
   const [slotPages, setSlotPages] = useState<number[]>([]);
   const params = new URLSearchParams();
@@ -203,13 +205,28 @@ export function ScheduleSettings({ windowStep, initialReviews, workflowId, revis
     }
   }
 
+  const sends = hasAction && schedule.enabled && schedule.deliver;
+
+  async function openReview() {
+    setBusy(true);
+    setMessage("");
+    setError("");
+    try {
+      setReview(parseScheduleReview(await workflowRequest(`/convoflow/workflows/${workflowId}/delivery-review`)));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : tr("เปิดข้อมูลผู้รับไม่ได้", "The recipients could not be loaded."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function save() {
     setBusy(true);
     setMessage("");
     setError("");
     try {
       const data = parseSchedule(await workflowRequest(path, {
-        method: "PUT", body: JSON.stringify({ ...schedule, revision, deliver: hasAction && schedule.deliver }),
+        method: "PUT", body: JSON.stringify({ ...schedule, revision, deliver: hasAction && schedule.deliver, ...(sends ? { review: review?.review } : {}) }),
       }));
       setResult(data);
       setSchedule(data.schedule);
@@ -225,6 +242,7 @@ export function ScheduleSettings({ windowStep, initialReviews, workflowId, revis
         ? tr("ตรวจสิทธิ์ปลายทาง แล้วเลือกปลายทางในขั้นตอนส่งรายงานอีกครั้ง", "Check destination access and select it again in Action.")
         : error instanceof Error ? error.message : tr("บันทึกไม่สำเร็จ", "Save failed."));
     } finally {
+      setReview(null);
       setBusy(false);
     }
   }
@@ -345,8 +363,15 @@ export function ScheduleSettings({ windowStep, initialReviews, workflowId, revis
       </label>}
       {windowStep && schedule.enabled && <WindowPreview step={windowStep} workflowId={workflowId}
         schedule={{ ...schedule, revision }} locale={locale} tr={tr} />}
-      <Button data-viewer-action-bypass={scoped} className="w-fit" disabled={!schedule.local_time || !schedule.timezone.trim()}
-        onClick={() => void save()}>{tr("บันทึกตารางเวลา", "Save schedule")}</Button>
+      {sends && review ? <section aria-label={tr("ตรวจก่อนส่งจริง", "Review before real sends")} className="grid gap-2">
+        <p className="font-medium">{tr("ตารางนี้จะส่งจริงทุกครั้งโดยไม่ถามซ้ำ ตรวจผู้รับก่อนเปิด", "This schedule sends for real every time without asking again. Check the recipients first.")}</p>
+        {review.cards.map((card, index) => <DeliveryReview key={index} card={card} tr={tr} />)}
+        <div className="flex flex-wrap gap-2">
+          <Button data-viewer-action-bypass={scoped} onClick={() => void save()}>{tr("ยืนยันและบันทึกตาราง", "Confirm and save schedule")}</Button>
+          <Button variant="outline" onClick={() => setReview(null)}>{tr("ยกเลิก", "Cancel")}</Button>
+        </div>
+      </section> : <Button data-viewer-action-bypass={scoped} className="w-fit" disabled={!schedule.local_time || !schedule.timezone.trim()}
+        onClick={() => void (sends ? openReview() : save())}>{sends ? tr("ตรวจผู้รับและบันทึก…", "Review recipients and save…") : tr("บันทึกตารางเวลา", "Save schedule")}</Button>}
     </fieldset>
     {disabled && <p className="mt-2 text-xs text-fg-2">{tr("บันทึกฉบับร่างก่อนแก้ตารางเวลา การแก้ Workflow จะพักตารางเดิม", "Save the draft first. Editing the workflow pauses its schedule.")}</p>}
     {result?.last && <p className="mt-2 text-sm text-fg-2">

@@ -15,6 +15,7 @@ from sqlalchemy import select, update as sql_update, delete as sql_delete, func,
 from sqlalchemy.orm import selectinload
 
 from app.db_config import get_db
+from app.tool_secrets import protect
 from app.orm_models import (
     Admin, Agent, Tool, AgentTool, AgentHandoff,
     FileStore, FileStoreFile, VoIPProvider, ChannelConfig, ApiKey,
@@ -807,13 +808,14 @@ def create_custom_tool(
         tool = Tool(
             name=name,
             type=tool_type,
-            config=config,
+            config={},
             owner_team_agent_id=team_agent_id,
             visibility=effective_visibility,
             created_by_admin_id=creator.id if creator else None,
         )
         db.add(tool)
         db.flush()
+        tool.config = protect(db, tool, config)
 
         # Create team_tool_assignments row for ownership tracking
         if team_agent_id:
@@ -843,7 +845,8 @@ def update_custom_tool(
             Tool.id == tool_id,
             Tool.type.in_(["custom_api", "mcp_streamable_http", "gemini_file_search", "okf_knowledge_graph"])
         )
-        tool = query.first()
+        # Two edits at once must not each remove the credential the other one keeps.
+        tool = query.with_for_update(of=Tool).first()
 
         if not tool:
             return False
@@ -860,7 +863,7 @@ def update_custom_tool(
 
         tool.name = name
         tool.type = tool_type
-        tool.config = config
+        tool.config = protect(db, tool, config)
         if visibility is not None:
             tool.visibility = visibility
         tool.updated_at = datetime.utcnow()

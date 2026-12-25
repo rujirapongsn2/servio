@@ -503,7 +503,8 @@ def workspace(shop, outbox):
     """Workspace 11 approves destinations 21 and 22 for LINE channel 1."""
     api, get_db, calls, outcomes, action = outbox
     with get_db() as db:
-        db.add_all([WorkspaceDestination(workspace_id=11, channel_id=1, tool_id=key, tool_version=version(db.get(Tool, key)))
+        db.add_all([WorkspaceDestination(workspace_id=11, channel_id=1, tool_id=key, recipient="Sales team",
+                                         tool_version=version(db.get(Tool, key)))
                     for key in (21, 22)])
 
     def body(*tools):

@@ -153,6 +153,15 @@ class Tool(Base):
     )
 
 
+class ToolSecret(Base):
+    """Sealed credential of one tool. Tool settings hold only its reference."""
+    __tablename__ = "tool_secrets"
+
+    ref: Mapped[str] = mapped_column(String(48), primary_key=True)
+    tool_id: Mapped[int] = mapped_column(ForeignKey("tools.id", ondelete="CASCADE"), index=True)
+    sealed: Mapped[str] = mapped_column(Text)
+
+
 class AgentTool(Base):
     """Many-to-many junction table between agents and tools"""
     __tablename__ = "agent_tools"
