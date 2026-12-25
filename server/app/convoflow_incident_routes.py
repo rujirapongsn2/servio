@@ -96,6 +96,7 @@ def inbox(workspace_id: int, channel_id: int, before: int | None = Query(None, g
                 if len(events) < 30:
                     events.append(dict(action=row.action, at=row.at, actor=row.actor_id, detail=row.detail,
                                        target=row.target, failed=row.failed, mine=actor.id in (row.recipients or [])))
+        eligible = hub.operators(db, scope)
         items = []
         for item in page[:20]:
             link = reader(db, scope.channel_type).href(Part.of(scope, None), item.room, item.source_id)
@@ -110,7 +111,7 @@ def inbox(workspace_id: int, channel_id: int, before: int | None = Query(None, g
             hub.Signal.workspace_id == workspace_id, hub.Signal.state == "failed").limit(50)))
         return dict(items=items, before=page[19].id if len(page)>20 else None, failed=failed,
                     me=actor.id, enabled=bool(policy and policy.enabled),
-                    staff=[dict(id=a.id, name=a.username) for a in db.scalars(select(Admin).where(Admin.id.in_(roles)))],
+                    staff=[dict(id=a.id, name=a.username, assignable=a.id in eligible) for a in db.scalars(select(Admin).where(Admin.id.in_(roles)))],
                     rule=(policy.config if policy else hub.Rule().model_dump(mode="json"))
                          if roles[actor.id] == "owner" else None)
 
@@ -235,7 +236,7 @@ async def act(workspace_id: int, channel_id: int, incident_id: int, body: Action
         action, target, now = body.action, body.target, flow.now_utc()
         rule = hub.Rule.model_validate(case.config)
         supervisor = roles[actor.id] in ("owner", "manager")
-        if target and target not in roles:
+        if target and target not in hub.operators(db, scope):
             raise HTTPException(422, "Recipient cannot operate this channel")
         if action in ("assign","approve") and not supervisor:
             raise HTTPException(403, "Manager required")

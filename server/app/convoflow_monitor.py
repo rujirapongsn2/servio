@@ -26,6 +26,7 @@ def pulse(db, now):
 def incident_health(db, now):
     """Unscoped watchdog only. Workflow visibility does not imply channel access."""
     from app.convoflow_incidents import Incident, IncidentPulse, Policy, Signal
+    from app.omnichannel_ledger import scoped_channels
 
     def oldest(model, column, condition):
         return select(func.min(column)).where(model.workspace_id == Policy.workspace_id,
@@ -41,8 +42,12 @@ def incident_health(db, now):
     def age(at):
         return max(0, int((now - at).total_seconds())) if at else None
 
+    # The worker skips deleted and disabled channels, so their pulse stops on purpose.
+    tracked = {(scope.workspace_id, scope.channel_id) for scope in scoped_channels(db)}
     rows = []
     for workspace, channel, seen, pending, failed, due in db.execute(query):
+        if (workspace, channel) not in tracked:
+            continue
         if not seen:
             status = "missing"
         elif seen <= now - STALE_AFTER:

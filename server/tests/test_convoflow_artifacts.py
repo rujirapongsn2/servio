@@ -141,3 +141,18 @@ def test_period_unique_and_lossless_export_labels():
     labels = {r["group"] for r in groups.table}
     assert labels == {"AB", r"A\u0001B", r"A\\u0001B"}
     assert all(label in RENDERERS["csv"](groups).decode() for label in labels)
+
+
+def test_xlsx_keeps_repeating_averages_numeric():
+    from app.convoflow import Table
+    from app.convoflow_artifacts import ReportTemplate, compose_report
+    from app.convoflow_table import table_report
+
+    node = Table(id="t", kind="table", x=0, y=0, group_by="sender", field="characters", metric="average")
+    facts = {i: dict(sender="A", characters=size) for i, size in enumerate((3, 3, 4), 1)}
+    data, _ = table_report(node, list(facts), facts)
+    report = compose_report("Average", datetime(2026, 1, 4), "en", data, ReportTemplate(),
+                            columns=("sender", "average(characters)"), zone="UTC", accounts=1, workflow_id=1,
+                            ranges=[(datetime(2026, 1, 1), datetime(2026, 1, 4))], revision=1, citations={})
+    cell = load_workbook(BytesIO(RENDERERS["xlsx"](report))).active["B3"]
+    assert cell.data_type == "n" and cell.value == 3.33333333333333

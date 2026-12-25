@@ -336,6 +336,8 @@ def render_xlsx(report):
         money = i and report.table and report.money
         if i and report.table and len(str(row[1]).replace(".", "").lstrip("-")) <= 15 and money:
             row[1] = Decimal(row[1])
+        elif i and report.table and isinstance(row[1], float):
+            row[1] = float(f"{row[1]:.15g}")
         elif i and report.table and len(str(row[1]).replace(".", "").lstrip("-")) > 15:
             row[1] = str(row[1])
         if any(isinstance(value, str) and len(value) > 32767 for value in row):

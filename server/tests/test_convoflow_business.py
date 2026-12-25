@@ -607,7 +607,7 @@ def test_business_history_load(shop, monkeypatch):
     def report():
         with factory() as db:
             entries = ledger(db, 11, [Part("line",1,None)], [(CLOCK,end)])
-            assert set(entries) == {4} and entries[4]["order_amount"] == 10
+            assert set(entries) == {"order-4"} and entries["order-4"]["order_amount"] == 10
             facts = {4:{}, 5:{}, 8:{}}
             attach(db, 11, facts, end)
             assert facts[4]["order"] == "order-4" and facts[8]["order"] == "order-8" and not facts[5]
@@ -675,3 +675,99 @@ def test_legacy_ledger_uses_original_account(orders):
         row.data = {k:v for k,v in row.data.items() if k != "adjustment"}
     _, report = sales_flow(api, CLOCK-timedelta(hours=1), CLOCK+timedelta(hours=1))
     assert report["logic"][0]["summary"]["rows"] == [{"group":"line:1 · A · THB","value":"8000.00"}]
+
+
+def approved_pair(orders):
+    """REF42 for 8000 THB from message 50 and REF42USD for 0.30 USD from message 51."""
+    api, _, factory, data, path = orders
+    for key, body, change in ((None, None, {}), (51, "confirm REF42USD A 3 x 0.10 USD", dict(
+            reference="REF42USD", currency="USD", items=[{"sku":"A","quantity":3,"unit_price":"0.10"}]))):
+        if key:
+            with factory() as db:
+                db.add(message(key, 12, CLOCK-timedelta(minutes=1), body))
+        data["data"].update(change)
+        url, _ = run(api, path)
+        assert api.post(url+"/proposals/ex/0", json={"version":0,"reason":"reviewed"}).status_code == 200
+
+
+def share_evidence(factory):
+    with factory() as db:
+        for version in db.scalars(select(biz.BusinessVersion)):
+            rest = [key for key in version.evidence["evidence"] if key != 50]
+            version.evidence = {**version.evidence, "evidence":[50, *rest]}
+
+
+def test_orders_sharing_a_message_keep_separate_totals_and_routes(orders):
+    api, _, factory, _, _ = orders
+    approved_pair(orders)
+    share_evidence(factory)
+    start, end = CLOCK-timedelta(hours=1), CLOCK+timedelta(hours=1)
+    both = [{"group":"line:1 · A · THB","value":"8000.00"}, {"group":"line:1 · A · USD","value":"0.30"}]
+    _, report = sales_flow(api, start, end)
+    assert report["matched_count"] == 2 and report["logic"][0]["summary"]["rows"] == both
+    assert all(p["message_ids"] == [50] for p in report["logic"][0]["summary"]["points"])
+    _, report = sales_flow(api, start, end, condition={"kind":"compare","field":"order_amount","op":"ge","value":"500"})
+    yes, no = report["logic"][0]["branches"]
+    assert (yes["message_count"], yes["message_ids"]) == (no["message_count"], no["message_ids"]) == (1, [50])
+    assert report["logic"][1]["summary"]["rows"] == both[:1]
+
+
+def test_order_condition_ignores_unlinked_messages_but_reports_ambiguous_ones(orders, monkeypatch):
+    from app import convoflow as cf
+    api, _, factory, _, _ = orders
+    approved_pair(orders)
+    monkeypatch.setattr(cf, "now_utc", lambda: CLOCK+timedelta(minutes=1))
+    check = {"kind":"condition","scope":"order","id":"check","conditions":{"operator":"all","rules":[
+        {"kind":"compare","field":"order_amount","op":"ge","value":"500"}]}}
+    body = flow({"kind":"accounts","channel_ids":[1]}, words=[], extra=[check],
+                edges=[{"source":"keyword","target":"check"}])
+    path = save(api, body)
+    result = api.post(path+"/runs", json={"revision":1}).json()
+    assert result["matched_count"] > 2 and result["status"] == "succeeded"
+    assert [b["message_ids"] for b in result["logic"][0]["branches"]] == [[50], [51]]
+    share_evidence(factory)
+    result = api.post(path+"/runs", json={"revision":1}).json()
+    assert result["status"] == "partial" and result["logic"][0]["coverage"]["incomplete"] == 1
+
+
+@pytest.mark.parametrize("text,ok", [
+    ("S1 2 pcs 100 THB. Please confirm order A-1.", True),
+    ("ยืนยัน A-1 S1 2 ชิ้น ราคา 100.- THB", True),
+    ("Confirm A-1. S1. 2 pcs, 100. THB", True),
+    ("S1 3 pcs 100 THB. Please confirm order A-1.", False),
+    ("S1 2 pcs 100.5. THB. Please confirm order A-1.", False),
+    ("S1 2 pcs 100 THB. Please confirm order A-10.", False),
+])
+def test_sentence_punctuation_does_not_hide_order_evidence(text, ok):
+    from types import SimpleNamespace
+    data = biz.Order(reference="A-1", intent="confirm", currency="THB",
+                     items=[biz.Item(sku="S1", quantity=2, unit_price="100")])
+    assert biz.supported(data, [1], {1:SimpleNamespace(text=text)}, [1]) is ok
+
+
+def test_confirmation_ignores_item_order_and_price_spelling():
+    from types import SimpleNamespace
+    one, two = {"sku":"S1","quantity":2,"unit_price":"100"}, {"sku":"S2","quantity":1,"unit_price":"5"}
+    order = {"reference":"A-1","currency":"THB","intent":"proposal","items":[one, two]}
+    status, saved = biz.transition("order", order, None, "r")
+    previous = SimpleNamespace(status=status, data=saved)
+
+    def confirm(*items):
+        return biz.transition("order", {**order,"intent":"confirm","items":list(items)}, previous, "r")
+
+    status, data = confirm(two, {**one,"unit_price":"100.00"})
+    assert status == "confirmed" and data["confirmed_total"] == "205.00"
+    for changed in ([one], [one, {**two,"unit_price":"5.01"}], [{**one,"quantity":3}, two]):
+        with pytest.raises(ValueError, match="changed order"):
+            confirm(*changed)
+
+
+def test_replayed_approval_accepts_equivalent_price(orders):
+    api, _, _, data, path = orders
+    body = {"version":0,"reason":"reviewed"}
+    url, _ = run(api, path)
+    assert api.post(url+"/proposals/ex/0", json=body).status_code == 200
+    data["data"]["items"][0]["unit_price"] = "1000"
+    url, _ = run(api, path)
+    replay = api.post(url+"/proposals/ex/0", json=body)
+    assert replay.status_code == 200 and replay.json()["duplicate"]

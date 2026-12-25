@@ -1163,17 +1163,25 @@ class BatchClaim:
         return job
 
 
+# An empty period was still read in full, so the next window can start after it.
+READ_IN_FULL = ("succeeded", "no_data", "no_match")
+
+
 def previous_success(db, workflow, window, now, *, scheduled=False):
+    """Where the next window starts: the last complete read, else the first period never read in full."""
     if window.period != "since_success" or workflow is None:
         return None
-    query = select(Run.at, Run.matched_count, Run.logic).outerjoin(Job, Job.run_id == Run.id).where(
+    query = select(Run.at, Run.start_at, Run.matched_count, Run.logic, Job.status).outerjoin(Job, Job.run_id == Run.id).where(
         Run.workflow_id == workflow.id, Run.revision == workflow.revision, Run.at < now,
-        Job.status == "succeeded" if scheduled else Job.id.is_(None),
+        Job.id.is_not(None) if scheduled else Job.id.is_(None),
     ).order_by(Run.at.desc()).execution_options(yield_per=20)
-    for at, count, logic in db.execute(query):
-        if processing_status(count, logic) == "succeeded":
+    unread = None
+    for at, start, count, logic, job_status in db.execute(query):
+        # A scheduled report that was read but never sent stays in the next window.
+        if processing_status(count, logic) in READ_IN_FULL and (not scheduled or job_status in READ_IN_FULL):
             return at
-    return None
+        unread = min(unread or start, start)
+    return unread
 
 
 @router.post("/windows/preview")
@@ -2013,8 +2021,8 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             ranges = [(start, end)]
         if sales:
             sales_rows = orders.ledger(db, scope.workspace_id, parts, ranges)
-            ids = list(sales_rows)
-            total = len(ids)
+            ids = list(dict.fromkeys(item["anchor"] for item in sales_rows.values()))
+            total = len(sales_rows)
             proof = {k for item in sales_rows.values() for k in item["proof"]}
             if len(proof) > REPORT_LIMIT:
                 if claim:
@@ -2093,8 +2101,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                     raise SourceChanged()
             rooms, excerpts, hits, facts, context_rows = load_rooms(db, messages, ids, definition.nodes, projections)
             if sales:
-                for key, item in sales_rows.items():
-                    facts[key].update(item, order_status=item["status"])
+                rooms, hits, facts = orders.expand(sales_rows, rooms, hits, facts)
             elif scope and any(isinstance(n, Condition) and n.scope == "order" for n in definition.nodes):
                 orders.attach(db, db.get(WorkspaceWorkflow, workflow_id).workspace_id, facts, end)
             if claim and ids and any(isinstance(node, (Extract, Semantic, Choice, Summary)) for node in definition.nodes):
@@ -2111,11 +2118,13 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             progress(node, status, branches)
 
         trace = asyncio.run(execute_logic(logic_root, connections, rooms, excerpts, name, track, hits=hits, facts=facts, context_rows=context_rows))
+    if sales:
+        orders.cite(trace, sales_rows)
     if batch_report and total > TRACE_LIMIT:
         # Keep complete input_ids on reports for every subsequent access check.
         for item in trace:
             for branch in item["branches"]:
-                branch["message_count"] = len(branch["message_ids"])
+                branch.setdefault("message_count", len(branch["message_ids"]))
                 branch["message_ids"] = branch["message_ids"][:RESULT_LIMIT]
     if entry:
         trace.insert(0, entry)
@@ -2927,7 +2936,7 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
         previous = versions[0] if versions else None
         duplicate = next((v for v in versions if v.event_key == event), None)
         if duplicate:
-            if duplicate.evidence["proposal"] != item["data"]:
+            if not business.same_data(item["task"], duplicate.evidence["proposal"], item["data"]):
                 raise HTTPException(409, "Evidence already used with different data.")
             if not terminal:
                 db.add(decision)

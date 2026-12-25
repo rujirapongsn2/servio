@@ -739,11 +739,11 @@ def test_switch_matches_first_and_does_not_leak_sibling_messages(shop):
     assert len(second["message_ids"]) == 4 and not other["selected"]
 
 
-def test_unknown_order_identity_is_partial_never_false(shop):
+def test_messages_without_an_order_are_out_of_scope_never_false(shop):
     run = scoped_run(shop[0], {**DATASET, "scope": "order"})
-    assert run["status"] == "partial"
+    assert run["status"] == "succeeded"
     entry, = run["logic"]
-    assert entry["coverage"]["incomplete"] == 5
+    assert "coverage" not in entry
     assert all(not branch["selected"] for branch in entry["branches"])
 
 

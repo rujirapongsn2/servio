@@ -313,3 +313,77 @@ def test_report_limit_boundary(shop):
         from tests.test_convoflow import message
         db.add(message(100101,12,CLOCK-timedelta(minutes=1),"boundary"))
     assert api.post(path+"/runs",json={"revision":1}).status_code == 413
+
+
+@pytest.mark.parametrize("cron,after,expected", [
+    ("*/30 * * * *", "2026-11-01T05:10", "2026-11-01T05:30"),
+    ("*/30 * * * *", "2026-11-01T05:30", "2026-11-01T06:00"),
+    ("*/30 * * * *", "2026-11-01T06:10", "2026-11-01T06:30"),
+    ("*/30 * * * *", "2026-11-01T06:30", "2026-11-01T07:00"),
+    ("30 1 * * *", "2026-11-01T05:10", "2026-11-01T05:30"),
+    ("30 1 * * *", "2026-11-01T06:10", "2026-11-02T06:30"),
+    ("*/30 * * * *", "2026-03-08T06:30", "2026-03-08T07:00"),
+    ("30 2 * * *", "2026-03-08T06:00", "2026-03-09T06:30"),
+])
+def test_cron_moves_forward_through_daylight_saving(cron, after, expected):
+    schedule = ScheduleInput(frequency="cron", cron=cron, timezone="America/New_York", revision=1)
+    assert next_occurrence(schedule, datetime.fromisoformat(after)) == datetime.fromisoformat(expected)
+
+
+def since_success(api):
+    body = flow({"kind":"workspace","membership":"include_new"}, words=["not-in-any-message"])
+    body["definition"]["nodes"][2].update(period="since_success")
+    return save(api, body)
+
+
+def test_since_success_never_skips_an_unread_period(shop, monkeypatch):
+    api, _, factory = shop
+    path = since_success(api)
+
+    def at(days):
+        monkeypatch.setattr(cf, "now_utc", lambda: CLOCK+timedelta(days=days))
+        result = api.post(path+"/runs", json={"revision":1})
+        assert result.status_code == 201, result.text
+        return result.json()
+
+    def make_partial(run_id):
+        with factory() as db:
+            row = db.get(cf.Run, run_id)
+            row.matched_count = 1
+            row.logic = [{"node_id":"s","kind":"summary","skipped":False,"branches":[],
+                          "summary":{"status":"ready","limited":True,"points":[],"input_ids":[]}}]
+
+    first = at(0)
+    assert first["status"] == "no_data"
+    second = at(7)
+    assert second["start_at"] == first["at"]
+    make_partial(second["id"])
+    assert at(14)["start_at"] == first["at"]
+    with factory() as db:
+        for row in db.scalars(select(cf.Run).where(cf.Run.id > second["id"])):
+            db.delete(row)
+    make_partial(first["id"])
+    assert at(14)["start_at"] == first["start_at"]
+
+
+def test_scheduled_since_success_advances_after_an_empty_run(shop, monkeypatch):
+    api, _, factory = shop
+    path = since_success(api)
+    assert api.put(path+"/schedule", json={"enabled":True,"revision":1,"frequency":"interval",
+                                           "interval_minutes":10080}).status_code == 200
+    for week in (1, 2):
+        due = CLOCK+timedelta(weeks=week)
+        monkeypatch.setattr(cf, "now_utc", lambda: due)
+        monkeypatch.setattr(worker, "now_utc", lambda: due)
+        worker.enqueue_due(due)
+        worker.process(worker.claim(due))
+    with factory() as db:
+        assert [job.status for job in db.scalars(select(Job))] == ["no_data","no_data"]
+        first, second = db.scalars(select(cf.Run).order_by(cf.Run.at))
+        assert second.start_at == first.at
+        for job in db.scalars(select(Job)):
+            job.status = "delivery_failed"
+        db.flush()
+        workflow = db.get(cf.Workflow, first.workflow_id)
+        window = next(n for n in cf.load_definition(workflow.definition, None).nodes if n.kind == "window")
+        assert cf.previous_success(db, workflow, window, CLOCK+timedelta(weeks=3), scheduled=True) == first.start_at

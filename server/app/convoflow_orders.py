@@ -153,14 +153,30 @@ def ledger(db, workspace, parts, ranges):
             values = entry["lines"][line["sku"]]
             values[0] += line["quantity"]
             values[1] += Decimal(line["amount"])
-    indexed = {}
     for entry in results.values():
         entry["order_amount"] = sum(v[1] for v in entry["lines"].values())
         entry["order_quantity"] = sum(v[0] for v in entry["lines"].values())
-        if entry["anchor"] in indexed:
-            raise HTTPException(409, "Ambiguous order evidence.")
-        indexed[entry["anchor"]] = entry
-    return indexed
+    return results
+
+
+def expand(sales, rooms, hits, facts):
+    """Route orders instead of messages. One message can be the evidence of several orders."""
+    members = defaultdict(list)
+    for record, entry in sales.items():
+        members[entry["anchor"]].append(record)
+    rooms = {room: ([record for key in keys for record in members[key]], *rest)
+             for room, (keys, *rest) in rooms.items()}
+    terms = type(hits)(list(sales))
+    terms.update({record: hits[entry["anchor"]] for record, entry in sales.items() if entry["anchor"] in hits})
+    return rooms, terms, {record: {**facts[entry["anchor"]], **entry, "order_status":entry["status"]}
+                          for record, entry in sales.items()}
+
+
+def cite(trace, sales):
+    """Save message keys only, so every later access check still covers the evidence."""
+    for branch in (branch for entry in trace for branch in entry["branches"]):
+        branch["message_count"] = len(branch["message_ids"])
+        branch["message_ids"] = list(dict.fromkeys(sales[record]["anchor"] for record in branch["message_ids"]))
 
 
 def report(node, ids, facts):
@@ -176,8 +192,8 @@ def report(node, ids, facts):
             label = account if node.group_by == "channel" else f"{account} · {sku}"
             group = groups[f'{label} · {entry["currency"]}']
             group[0] += {"order_amount":amount, "order_quantity":quantity, "order_count":entry["order_count"]}[node.field]
-            if not group[1] or group[1][-1] != key:
-                group[1].append(key)
+            if entry["anchor"] not in group[1][-1:]:
+                group[1].append(entry["anchor"])
             if node.field == "order_count":
                 break
     rows = [{"group":k, "value":format(v[0], ".2f") if node.field == "order_amount" else int(v[0])}
@@ -206,6 +222,9 @@ def attach(db, workspace, facts, end):
         for key in evidence:
             if key in facts:
                 membership[key].add(record_id)
+    for key, ids in membership.items():
+        if len(ids) > 1:
+            facts[key]["ambiguous_order"] = True
     records = {next(iter(ids)) for ids in membership.values() if len(ids) == 1}
     if not records:
         return

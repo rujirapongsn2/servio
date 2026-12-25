@@ -79,7 +79,9 @@ def partition(node, rooms, hits, facts, outcomes):
             unit = {"dataset": "all", "conversation": room, "message": key}.get(
                 node.scope, facts.get(key, {}).get(node.scope))
             if unit is None:
-                missing += 1
+                # A message about no approved order is outside an order rule, not missing data.
+                if node.scope != "order" or facts.get(key, {}).get("ambiguous_order"):
+                    missing += 1
             else:
                 units[unit].append(key)
     routed = defaultdict(set)

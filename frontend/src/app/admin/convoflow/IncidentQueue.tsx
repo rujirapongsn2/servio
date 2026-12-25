@@ -21,7 +21,7 @@ type Incident = {
   history:{action:string; at:string; actor:number|null; detail:string|null; target:string|null; failed:boolean; mine:boolean}[];
 };
 type Page = {items:Incident[]; before:number|null; failed:number[]; me:number; enabled:boolean;
-  staff:{id:number;name:string}[]; rule:Rule|null};
+  staff:{id:number;name:string;assignable:boolean}[]; rule:Rule|null};
 type Submit = (path:string,body:unknown,method?:string)=>Promise<boolean>;
 const control = "block w-full min-w-0 rounded-md border border-border bg-surface p-1.5 text-sm";
 const labels:Record<string,string> = {
@@ -162,7 +162,7 @@ function Task({row,page,tr,submit,manager}:{row:Incident;page:Page;tr:Tr;submit:
           <label className="min-w-0 flex-1">{tr("ผู้รับผิดชอบ","Assignee")}
             <select className={control} value={target} onChange={e=>setTarget(e.target.value)}>
               <option value="">{label("team",tr)}</option>
-              {page.staff.filter(s=>s.id!==row.owner).map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+              {page.staff.filter(s=>s.assignable && s.id!==row.owner).map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           </label>
           <Button variant="outline" disabled={mine && !target} onClick={()=>act(mine?"transfer":"assign")}>

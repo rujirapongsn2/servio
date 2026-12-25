@@ -771,3 +771,45 @@ def test_unreadable_timer_retries_without_rolling_back_other_rooms(board, monkey
     advance(8)
     for row in api.get(path).json()["items"]:
         assert actions(row).count("sla_ack_1") == 1
+
+
+def test_web_chat_assignment_requires_team_operator(board):
+    from app.convohub_registry import WorkspaceAccess
+    from app.orm_models import TeamUserMembership
+    api, _, factory, advance = board
+    path = enable(api, 6)
+    with factory() as db:
+        db.add(WorkspaceAccess(channel_id=6, user_id=3, role="operator"))
+        db.add(incoming(6, 101, CLOCK))
+    advance(0)
+
+    def assignable():
+        return {s["id"]: s["assignable"] for s in api.get(path).json()["staff"]}
+
+    assert assignable() == {1:True, 3:False}
+    assert act(api, path, one(api, path), "assign", target=3).status_code == 422
+    with factory() as db:
+        db.add(TeamUserMembership(admin_id=3, team_agent_id=7, role="operator"))
+    assert assignable() == {1:True, 3:True}
+    assert act(api, path, one(api, path), "assign", target=3).status_code == 200
+    advance(1)
+    row = one(api, path)
+    assert row["assigned"] == 3 and "revoked" not in actions(row)
+
+
+def test_deleted_channel_does_not_hold_the_watchdog_alert(board):
+    from app import convoflow_monitor as monitor
+    from app.convohub_registry import HubChannel
+    api, _, factory, advance = board
+    enable(api, 1)
+    enable(api, 5)
+    advance(0)
+    with factory() as db:
+        db.get(HubChannel, 1).deleted_at = CLOCK
+    advance(2)
+    now = CLOCK+2*MINUTE
+    with factory() as db:
+        monitor.pulse(db, now)
+        info = monitor.health(db, now)
+        assert info["status"] == "healthy" and [r["channel"] for r in info["incidents"]] == [5]
+        assert monitor.health(db, now+2*MINUTE)["incidents"][0]["status"] == "stale"

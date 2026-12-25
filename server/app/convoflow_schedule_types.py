@@ -42,6 +42,8 @@ def cron_next(expression, zone, after):
     minutes, hours, days, months, weekdays = cron_fields(expression)
     fields = expression.split()
     local = after.replace(tzinfo=timezone.utc).astimezone(zone)
+    # Recurring schedules also run in the repeated hour. A fixed time runs once, on its first pass.
+    folds = (0, 1) if any(field.startswith("*") for field in fields[:2]) else (0,)
     # Include the longest gap between leap days across a non-leap century.
     for offset in range(366 * 9):
         day = local.date() + timedelta(days=offset)
@@ -52,13 +54,14 @@ def cron_next(expression, zone, after):
         if not ((dom and dow) if fields[2].startswith("*") or fields[4].startswith("*") else (dom or dow)):
             continue
         for hour in hours:
-            for minute in minutes:
-                wall = datetime.combine(day, time(hour, minute))
-                if wall <= local.replace(tzinfo=None):
-                    continue
-                utc = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
-                if utc.astimezone(zone).replace(tzinfo=None) == wall:
-                    return utc.replace(tzinfo=None)
+            if offset == 0 and hour < local.hour:
+                continue
+            for fold in folds:
+                for minute in minutes:
+                    wall = datetime.combine(day, time(hour, minute))
+                    utc = wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+                    if utc.replace(tzinfo=None) > after and utc.astimezone(zone).replace(tzinfo=None) == wall:
+                        return utc.replace(tzinfo=None)
     raise ValueError("Cron expression has no calendar occurrence")
 
 

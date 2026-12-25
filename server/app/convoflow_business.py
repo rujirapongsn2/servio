@@ -203,6 +203,17 @@ class Approval(Strict):
     reason: Text
 
 
+def item_terms(data):
+    """What was ordered, regardless of line order or how a price is written."""
+    return {item["sku"]: (item["quantity"], Decimal(item["unit_price"])) for item in data["items"]}
+
+
+def same_data(task, left, right):
+    if task != "order":
+        return left == right
+    return {**left, "items":item_terms(left)} == {**right, "items":item_terms(right)}
+
+
 def transition(task, data, previous, record_id):
     """Apply a human approval to a snapshot. Never add quantities across revisions."""
     if task != "order":
@@ -223,8 +234,7 @@ def transition(task, data, previous, record_id):
     if order.intent == "proposal" and previous:
         raise ValueError("Use an amendment for an existing order")
     if order.intent == "confirm" and previous:
-        prior = [{k:v for k,v in item.items() if k != "id"} for item in previous.data["items"]]
-        if prior != data["items"]:
+        if item_terms(previous.data) != item_terms(data):
             raise ValueError("Review the amendment before confirming a changed order")
     if order.intent in {"complete", "cancel"}:
         return status, {**previous.data, "intent":order.intent,
@@ -243,7 +253,9 @@ _MARKERS = {"confirm": r"ยืนยัน|\bconfirm(?:ed)?\b", "cancel": r"ย
 
 
 def _tokens(text):
-    return re.findall(r"[A-Za-z0-9_.-]+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+    tokens = re.findall(r"[A-Za-z0-9_.-]+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+    # Codes may legally end in punctuation, so keep "A-1." and also offer "A-1".
+    return [form for token in tokens for form in dict.fromkeys((token, token.rstrip(".-"))) if form]
 
 
 def supported(data, keys, records, evidence):
