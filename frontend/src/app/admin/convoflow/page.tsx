@@ -9,7 +9,7 @@ import "reactflow/dist/style.css";
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { conditionScopes, acceptedInputs, arrangeSteps, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { actionOutputs, artifactFormats, isAlert, isReport, reportFormats, conditionScopes, acceptedInputs, arrangeSteps, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
@@ -198,12 +198,13 @@ function StepRoutes({ step, routing, required, tr }: {
   const minimum = step.kind === "condition" ? conditionMinimum(step) : null;
   function card(key: string, description?: string) {
     return <RouteCard key={key} label={nodeBranchName(step, key, tr)} route={routing.routeFor(key)}
-      onChange={target => routing.onChange(key, target)} description={description} tr={tr} />;
+      onChange={isReport(step) && key === "success" ? undefined : target => routing.onChange(key, target)}
+      onAction={(target, connected) => routing.onAction(key, target, connected)} description={description} tr={tr} />;
   }
   return <div className="grid gap-2 border-t border-border pt-3">
     <h3 className="font-medium">{step.kind === "summary" ? tr("เมื่อสรุปสำเร็จ", "When the summary is ready")
       : tr("เส้นทางตามผลลัพธ์", "Routing by outcome")}</h3>
-    {step.kind === "summary" && <p className="text-xs text-fg-2">{tr("เชื่อมได้ทั้งสองกิ่ง", "Both paths can be connected.")}</p>}
+    {isReport(step) && <p className="text-xs text-fg-2">{tr("ส่งได้หลายปลายทาง และเก็บไฟล์ได้พร้อมกัน", "Send to several destinations and save files from the same report.")}</p>}
     {outcomes.map(key => card(key, minimum === null ? undefined : key === "true"
       ? tr(`มีอย่างน้อย ${minimum} ข้อความ`, `At least ${minimum} messages.`)
       : tr(`มีน้อยกว่า ${minimum} ข้อความ`, `Fewer than ${minimum} messages.`)))}
@@ -342,6 +343,8 @@ function issueCopy(issue: ReturnType<typeof workflowIssues>[number], tr: Transla
     case "rule": return tr("พิมพ์คำถามที่ให้ AI ตอบ", "Enter a semantic criterion");
     case "merge_inputs": return tr("ต่ออย่างน้อยสองกิ่งเข้าจุดรวม", "Connect at least two inputs to Merge");
     case "integration": return tr("เลือกระบบปลายทาง", "Select a Custom API destination");
+    case "message": return tr("พิมพ์ข้อความแจ้งเตือน", "Enter the alert message");
+    case "attachment": return tr("เลือกไฟล์ที่สร้างจากรายงานเดียวกัน", "Choose a file built from the same report");
     case "formats": return tr("เลือกอย่างน้อยหนึ่งรูปแบบไฟล์", "Select at least one file format");
     case "keywords": return tr("ใช้ไม่เกิน 10 คำค้น คำละ 100 ตัวอักษร", "Use up to 10 keywords, 100 characters each");
     case "choice_names": return tr("ตั้งชื่อตัวเลือกให้ครบและไม่ซ้ำกัน", "Enter a distinct name for each option.");
@@ -368,7 +371,7 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
       const name = source && branch ? ` "${nodeBranchName(source, branch, tr)}"` : "";
       return tr(`ทางออก${name}ของ ${from} ต่อไปที่อื่นอยู่แล้ว ลบเส้นเดิมก่อน`, `The${name} output of ${from} is already connected. Remove that line first.`);
     }
-    case "action_input": return tr(`ขั้นตอน "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของตารางหรือสรุป AI เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of Table or LLM Summary.`);
+    case "action_input": return tr(`ขั้นตอน "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของรายงาน หรือกิ่งของขั้นตอนตัดสินใจ`, `Action accepts a report's "${branchName("success", tr)}" output or a logic branch.`);
     case "artifacts_input": return tr(`ขั้นตอน "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของตารางหรือสรุป AI เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of Table or LLM Summary.`);
     case "summary_output": return tr("ต่อรายงานเข้ากับปลายทางหรือไฟล์เท่านั้น", "Reports only connect to Action and Artifacts.");
     case "cycle": return tr("เส้นนี้จะทำให้ flow วนกลับมาที่เดิม", "This line would make the flow loop back on itself.");
@@ -379,7 +382,7 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
 
 function acceptedOutputs(source: Step, branch: string | null): StepKind[] {
   if (source.kind === "summary" || source.kind === "table") return branch === "artifacts" ? ["artifacts"] : branch === "success" ? ["action"] : ["action", "artifacts"];
-  return (Object.keys(acceptedInputs) as StepKind[]).filter(kind => kind !== "action" && kind !== "artifacts" && acceptedInputs[kind].includes(source.kind));
+  return (Object.keys(acceptedInputs) as StepKind[]).filter(kind => kind !== "artifacts" && acceptedInputs[kind].includes(source.kind));
 }
 
 const nodeGroups: StepKind[][] = [
@@ -465,7 +468,8 @@ function SummaryOutput({ result, messages, tr, hasCoverage }: {
 
 function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
   result: NonNullable<RunOutput["logic"][number]["action"]>;
-  destination: string; allowed: boolean; scoped: boolean; tr: Translate; send: () => Promise<string>;
+  destination: string; allowed: boolean; scoped: boolean; tr: Translate;
+  send: (operation: "send" | "retry" | "received" | "not_received") => Promise<string>;
 }) {
   const [confirmation, setConfirmation] = useState(false);
   const [error, setError] = useState("");
@@ -475,18 +479,19 @@ function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
   const labels: Record<string, string> = {
     preview: tr("ตัวอย่างพร้อมส่ง", "Preview ready"),
     sending: tr("กำลังส่ง", "Sending"),
-    sent: tr("ส่งสำเร็จ", "Sent"),
+    accepted: tr("ปลายทางรับคำขอแล้ว ยังไม่ยืนยันว่าผู้รับได้อ่าน", "Accepted by the destination. This does not confirm that anyone read it."),
+    retryable: tr("ปลายทางยังไม่รับคำขอ ลองใหม่ได้โดยไม่ซ้ำ", "The destination did not take the request. Retrying cannot duplicate it."),
     rejected: tr("ปลายทางปฏิเสธรายงาน", "The destination rejected the report."),
     unconfirmed: tr("ยังยืนยันผลการส่งไม่ได้ ตรวจที่ปลายทางก่อนส่งใหม่", "Delivery is unconfirmed. Check the destination before sending again."),
     blocked: tr("ระงับการส่งเพราะสิทธิ์หรือการตั้งค่าเปลี่ยน", "Delivery was blocked after access or settings changed."),
     incomplete: tr("ผลไม่ครบ ระงับการส่ง", "Incomplete report. Delivery blocked."),
     source_unavailable: tr("ข้อความต้นทางเปิดไม่ได้แล้ว", "Source messages are no longer available."),
   };
-  async function deliver() {
+  async function deliver(operation: Parameters<typeof send>[0]) {
     setBusy(true);
     setError("");
     try {
-      setStatus(await send());
+      setStatus(await send(operation));
       setConfirmation(false);
     } catch (error) {
       setError(error instanceof Error ? error.message : tr("ตรวจผลการส่งไม่ได้", "Unable to verify delivery."));
@@ -495,7 +500,8 @@ function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
     }
   }
   return <div className="grid gap-2">
-    <p role="status" className="text-sm">{labels[shown] ?? shown}</p>
+    <p role="status" className="text-sm">{destination && <strong className="font-medium">{destination} · </strong>}{labels[shown] ?? runLabel(shown, tr)}
+      {result.attempts > 1 && <span className="text-fg-2"> · {tr(`ส่ง ${result.attempts} ครั้ง`, `${result.attempts} attempts`)}</span>}</p>
     {result.fields && <details>
       <summary className="cursor-pointer text-sm text-brand">{tr("ข้อมูลที่จะส่ง", "Report payload")}</summary>
       <p className="mt-2 text-xs text-fg-2">{result.fields.name} · {tr(`${result.fields.count} ข้อความ`, `${result.fields.count} messages`)}</p>
@@ -506,9 +512,16 @@ function ActionOutput({ result, destination, allowed, scoped, tr, send }: {
     {shown === "preview" && allowed && confirmation && <div className="grid gap-2">
       <p className="text-sm">{tr(`ส่งรายงานไปยัง ${destination}?`, `Send this report to ${destination}?`)}</p>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" disabled={busy} data-viewer-action-bypass={scoped} onClick={() => void deliver()}>{tr("ยืนยันส่ง", "Confirm send")}</Button>
+        <Button size="sm" disabled={busy} data-viewer-action-bypass={scoped} onClick={() => void deliver("send")}>{tr("ยืนยันส่ง", "Confirm send")}</Button>
         <Button size="sm" disabled={busy} variant="outline" onClick={() => setConfirmation(false)}>{tr("ยกเลิก", "Cancel")}</Button>
       </div>
+    </div>}
+    {["retryable", "blocked", "rejected"].includes(shown) && allowed && <Button size="sm" className="w-fit" variant="outline" disabled={busy}
+      data-viewer-action-bypass={scoped} onClick={() => void deliver("retry")}>{tr("ลองส่งปลายทางนี้อีกครั้ง", "Retry this destination")}</Button>}
+    {shown === "unconfirmed" && <div className="flex flex-wrap items-center gap-2">
+      <span className="text-sm">{tr("ตรวจที่ปลายทางแล้วพบว่า", "At the destination, the report was")}</span>
+      <Button size="sm" variant="outline" disabled={busy} data-viewer-action-bypass={scoped} onClick={() => void deliver("received")}>{tr("ได้รับแล้ว", "Received")}</Button>
+      <Button size="sm" variant="outline" disabled={busy} data-viewer-action-bypass={scoped} onClick={() => void deliver("not_received")}>{tr("ไม่ได้รับ", "Not received")}</Button>
     </div>}
     {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
   </div>;
@@ -870,15 +883,19 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
     let edges = graph.edges;
     let from: Step | undefined;
     const windowNode = graph.nodes.find(item => item.kind === "window");
+    const chosen = graph.nodes.find(item => item.id === selected);
+    const selectedLogic = chosen && !isReport(chosen) && actionOutputs(chosen).length ? chosen : undefined;
     if (kind === "keyword" && windowNode) {
       const downstream = edges.find(edge => edge.source === windowNode.id && edge.branch === null);
       edges = [...edges.filter(edge => edge !== downstream),
         { source: windowNode.id, target: node.id, branch: null },
         ...(downstream ? [{ ...downstream, source: node.id }] : [])];
+    } else if (kind === "action" && selectedLogic) {
+      edges = [...edges, { source: selectedLogic.id, target: node.id, branch: actionOutputs(selectedLogic)[0] }];
     } else if (kind === "action" || kind === "artifacts") {
       const branch = kind === "action" ? "success" : "artifacts";
-      const summaries = graph.nodes.filter(item => (item.kind === "summary" || item.kind === "table")
-        && !edges.some(edge => edge.source === item.id && edge.branch === branch));
+      const summaries = graph.nodes.filter(item => isReport(item)
+        && (kind === "action" || !edges.some(edge => edge.source === item.id && edge.branch === branch)));
       const summary = summaries.find(item => item.id === selected) ?? (summaries.length === 1 ? summaries[0] : undefined);
       if (summary) edges = [...edges, { source: summary.id, target: node.id, branch }];
     } else {
@@ -969,8 +986,12 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
     removeEdges(new Set([id]));
   }
 
+  function feedsAction(graph: Definition, edge: Definition["edges"][number]) {
+    return graph.nodes.find(node => node.id === edge.target)?.kind === "action";
+  }
+
   function withoutBranch(graph: Definition, source: string, branch: string | null): Definition {
-    return { ...graph, edges: graph.edges.filter(edge => edge.source !== source || edge.branch !== branch) };
+    return { ...graph, edges: graph.edges.filter(edge => edge.source !== source || edge.branch !== branch || feedsAction(graph, edge)) };
   }
 
   function changeRoute(source: string, branch: string | null, target: string | null) {
@@ -986,14 +1007,24 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
   function routingFor(source: string): NodeRouting {
     return {
       onChange: (branch, target) => changeRoute(source, branch, target),
+      onAction: (branch, target, connected) => connected ? connect({ source, target, sourceHandle: branch })
+        : removeEdge(`${source}:${branch}:${target}`),
       routeFor: branch => {
-        const edge = definition.edges.find(item => item.source === source && item.branch === branch);
+        const outgoing = definition.edges.filter(item => item.source === source && item.branch === branch);
+        const edge = outgoing.find(item => !feedsAction(definition, item));
+        const named = (node: Step) => {
+          const target = node.kind === "action" && destinationOf(node.id)?.name;
+          return { id: node.id, label: stepTitle(node, tr) + (target ? ` · ${target}` : "") };
+        };
         const graph = withoutBranch(definition, source, branch);
         const next = graph.nodes.find(node => node.id === edge?.target);
         return {
           destination: next ? { id: next.id, label: stepTitle(next, tr) } : null,
-          options: graph.nodes.filter(node => canConnect({ source, target: node.id, sourceHandle: branch }, graph))
-            .map(node => ({ id: node.id, label: stepTitle(node, tr) })),
+          options: graph.nodes.filter(node => node.kind !== "action" && canConnect({ source, target: node.id, sourceHandle: branch }, graph))
+            .map(named),
+          actions: definition.nodes.filter(node => node.kind === "action" && outgoing.some(item => item.target === node.id)).map(named),
+          actionOptions: definition.nodes.filter(node => node.kind === "action"
+            && canConnect({ source, target: node.id, sourceHandle: branch })).map(named),
         };
       },
     };
@@ -1159,13 +1190,19 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
           : item.kind === "keyword" ? item.words.join(", ")
           : item.kind === "table" ? `${item.metric}(${item.field}) · ${item.group_by}`
           : item.kind === "semantic" ? item.rule
+          : item.kind === "action" ? integrations.find(target => target.id === item.integration_id)?.name ?? ""
           : minimum !== null ? tr(`อย่างน้อย ${minimum} ข้อความ`, `At least ${minimum} messages`)
           : item.kind === "condition" && item.conditions ? `${item.conditions.rules.length} ${tr("เงื่อนไข", item.conditions.rules.length === 1 ? "condition" : "conditions")}${item.conditions.rules.length > 1 ? ` · ${item.conditions.operator === "all" ? "AND" : item.conditions.operator === "switch" ? "Switch" : "OR"}` : ""}` : "",
       },
     };
   });
-  const actionStep = definition.nodes.find(node => node.kind === "action");
-  const destination = integrations.find(item => item.id === actionStep?.integration_id && item.version === actionStep.integration_version);
+  const actionSteps = definition.nodes.filter(node => node.kind === "action");
+  const liveActions = actionSteps.length > 0 && actionSteps.every(node => !node.simulation?.length);
+  function destinationOf(nodeId: string) {
+    const action = actionSteps.find(node => node.id === nodeId);
+    return integrations.find(item => item.id === action?.integration_id && item.version === action.integration_version);
+  }
+  const destinationNames = [...new Set(actionSteps.flatMap(node => destinationOf(node.id)?.name ?? []))].join(", ");
   const incoming = step && definition.edges.find(edge => edge.target === step.id);
   const inputs = definition.edges.filter(edge => edge.target === step?.id).flatMap(edge => {
     const node = definition.nodes.find(item => item.id === edge.source);
@@ -1234,7 +1271,7 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
         {saved && <ScheduleSettings windowStep={definition.nodes.find(n => n.kind === "window")} initialReviews={initialReviews} key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
-          scoped={!!scope} disabled={busy || dirty} hasAction={!!actionStep && !actionStep.simulation?.length} destination={destination?.name}
+          scoped={!!scope} disabled={busy || dirty} hasAction={liveActions} destination={destinationNames}
           date={date} locale={locale} tr={tr} onStatus={setScheduleStatus}
           onRun={id => {
             setError("");
@@ -1514,17 +1551,32 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
         {step?.kind === "artifacts" && <ReportSettings step={step} update={update} tr={tr}
           hasTable={definition.edges.some(edge=>edge.target===step.id && definition.nodes.some(n=>n.id===edge.source && n.kind==="table"))}/>}
         {step?.kind === "action" && scope && <SimulationSettings key={integrationQuery} query={integrationQuery} step={step} update={update} tr={tr}/>}
+        {step?.kind === "action" && isAlert(definition, step.id) && <label className="grid gap-1">{tr("ข้อความแจ้งเตือน", "Alert message")}
+          <textarea className={control} rows={3} maxLength={1000} value={step.message ?? ""}
+            onChange={event => update({ ...step, message: event.target.value })} />
+          <span className="text-xs text-fg-2">{tr("ส่งข้อความนี้พร้อมจำนวนข้อความที่เข้ากิ่ง โดยไม่ใช้ AI สรุป", "Sends this text and the number of messages in the branch. No AI summary is used.")}</span>
+        </label>}
         {step?.kind === "action" && !step.simulation?.length && <>
           <label className="grid gap-1">{tr("ระบบปลายทาง", "Custom API destination")}
             <select className={control} value={integrations.find(item => item.id === step.integration_id && item.version === step.integration_version)?.id ?? ""}
               onChange={event => {
                 const integration = integrations.find(item => item.id === Number(event.target.value));
-                update({ ...step, integration_id: integration?.id ?? null, integration_version: integration?.version ?? "" });
+                update({ ...step, integration_id: integration?.id ?? null, integration_version: integration?.version ?? "",
+                  attachment: integration?.attachment ? step.attachment ?? reportFormats(definition, step.id)[0] ?? "pdf" : undefined });
               }}>
               <option value="">{tr("เลือกระบบปลายทาง", "Select an integration")}</option>
               {integrations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </label>
+          {step.attachment && <label className="grid gap-1">{tr("ไฟล์แนบ", "Attachment")}
+            <select className={control} value={step.attachment} onChange={event => {
+              const attachment = artifactFormats.find(format => format === event.target.value);
+              if (attachment) update({ ...step, attachment });
+            }}>
+              {artifactFormats.map(format => <option key={format} value={format}>{format.toUpperCase()}</option>)}
+            </select>
+            <span className="text-xs text-fg-2">{tr("ต้องเลือกชนิดเดียวกันในขั้นบันทึกเป็นไฟล์ของรายงานนี้", "Select the same format in this report's Artifacts node.")}</span>
+          </label>}
           {integrationsReady && !integrations.length && <p className="text-xs text-fg-2">{integrationError
             ? tr("โหลดรายการระบบปลายทางไม่สำเร็จ", "Integrations could not be loaded.")
             : scope ? canManageDestinations
@@ -1583,11 +1635,12 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
             {tr("เปิดผลจำลองไม่ได้ เนื่องจากข้อมูลต้นทางไม่พร้อม", "Simulation results unavailable. Check source access.")}
           </p>}
           {node.action?.simulation && node.action.fields && saved &&
-            <SimulationResults initial={node.action.simulation} key={lastRun.id + JSON.stringify(node.action.simulation)} path={`${base}/workflows/${saved.id}/runs/${lastRun.id}`}
+            <SimulationResults initial={node.action.simulation} key={lastRun.id + JSON.stringify(node.action.simulation)} path={`${base}/workflows/${saved.id}/runs/${lastRun.id}`} actionId={node.id}
               enabled={lastRun.status==="succeeded" && !dirty && saved.revision===lastRun.revision && !!node.action.fields} tr={tr}/>}
-          {node.action && saved && !node.action.simulation && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
-            allowed={lastRun.status === "succeeded" && !dirty && !!destination && saved.revision === lastRun.revision}
-            send={async () => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, { method: "POST" }))} />}
+          {node.action && saved && !node.action.simulation && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destinationOf(node.id)?.name ?? ""}
+            allowed={lastRun.status === "succeeded" && !dirty && !!destinationOf(node.id) && saved.revision === lastRun.revision}
+            send={async operation => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, {
+              method: "POST", body: JSON.stringify({ action_id: node.id, operation }) }))} />}
           {node.artifacts?.status === "incomplete" && <p role="status" className="text-sm text-fg-2">
             {tr("ผลไม่ครบ ระงับการดาวน์โหลด", "Incomplete report. Download blocked.")}
           </p>}
@@ -1783,7 +1836,7 @@ export default function ConvoFlowPage() {
           channelId={delegatedChannel} tr={tr} />}
     </div>}
     {workspace && <IncidentQueue key={"incidents-"+workspace.id} workspace={workspace.id} tr={tr}/> }
-    {workspace?.canManageDestinations && <BusinessQueue key={workspace.id} workspace={workspace.id} tr={tr} />}
+    {workspace?.canManageDestinations && <BusinessQueue key={"business-"+workspace.id} workspace={workspace.id} tr={tr} />}
     {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
     {listStale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตรายการไม่สำเร็จ ข้อมูลอาจล้าสมัย", "Refresh failed. Status may be outdated.")}</p>}
     {deleteError && <p role="alert" className="text-sm text-danger">{deleteError}</p>}

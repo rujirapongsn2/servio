@@ -278,7 +278,7 @@ T06 ต้องใช้ P3.2 และ P3.4 ด้วย ให้พัฒน
 | P3 | In progress | P3.1–6 ผ่านกรณีจำลอง Table ข้อความแบบไม่ใช้ AI รองรับ 100,000 ข้อความ เชื่อม Order scope ใน P4.3.1 แล้ว รอตรวจรับจริง [ผลและข้อจำกัด](operations/convoflow-m1-fixture.md) | 13454aa, 9371ff3, 29c3811, 592d8c2, a581925, 96f038a, f991af4 |
 | P4 | In progress | P4.1–6 ตรวจด้วยข้อมูลจำลอง ดู [รายงานคุณภาพ](operations/convoflow-quality-report.md) และ [Code Review กับผล T07–T08](operations/convoflow-phase4-review.md) แก้ H1–H2, M1–M2 และ L1 ในชุดจำลองแล้ว ค้างชุดที่คนรับรอง และเกณฑ์ตรวจรับจริง | 364127a, 27a060d, fcdf275, eff9efd, 561834d, d22749d, 4794d70 |
 | P5 | Verified in test | P5.1–4 และ P5.5.1–5 ผ่าน T09–T10 ในชุดจำลองทั้ง 3 ช่องทาง ปิด [10 ประเด็นจากรีวิว](operations/convoflow-phase5-review.md) ใช้[การแจ้งภายใน](operations/convoflow-incidents.md) รอตกลงกฎบริการจริงและเชื่อม P6 | 0abf2fb |
-| P6 | In progress | ผ่าน [P6.1 จำลองการส่ง](operations/convoflow-delivery-simulation.md) และ [P6.2 รายงานหกรูปแบบ](operations/convoflow-report-artifacts.md) บน fixture ถัดไป P6.3 การส่งหลายปลายทางและการกู้คืน | e10d3e2 |
+| P6 | In progress | ผ่าน [P6.1 จำลองการส่ง](operations/convoflow-delivery-simulation.md) และ [P6.2 รายงานหกรูปแบบ](operations/convoflow-report-artifacts.md) บน fixture และ [P6.3 การส่งหลายปลายทาง](operations/convoflow-multi-destination.md) บนฐานทดสอบ ถัดไป P6.4 ผู้รับ การอนุมัติ และแม่แบบ | e10d3e2 |
 | P7 | Planned | P7.1 ตัวชี้วัดและหลักฐาน M1/M2 | — |
 
 **ขั้นตอนเมื่อรับช่วง**
@@ -675,3 +675,12 @@ schema, migration, config, feature flags, วิธี rollback:
 - **คิวเหตุ** มอบหมาย Web Chat ได้เฉพาะผู้มีสิทธิ์ตอบในทีม ตัวเฝ้าระวังไม่นับช่องทางที่ลบหรือปิดแล้ว
 - **รายงานและตารางเวลา** ค่าเฉลี่ยใน XLSX เป็นตัวเลขที่ 15 หลัก Cron แบบต่อเนื่องทำงานทั้งสองรอบของชั่วโมงที่ซ้ำเมื่อสิ้นสุด DST ส่วนเวลาคงที่ทำงานครั้งเดียว
 - **ขอบเขต** ไม่เปลี่ยน schema ยังไม่ deploy งานถัดไปยังเป็น P6.3
+
+### Checkpoint 2026-12-25 · P6.3 หลายปลายทางจากผลเดียว · Claude
+
+- **การต่อ workflow** รายงานหนึ่งฉบับส่งได้หลาย Action พร้อมไฟล์แนบจาก Artifacts ของรายงานเดียวกัน กิ่งของขั้นตัดสินใจต่อ Action เป็นการแจ้งเตือนได้โดยไม่ต้องมี Summary ดู[คู่มือและความหมายของสถานะ](operations/convoflow-multi-destination.md)
+- **สถานะและการกู้คืน** เก็บใบรับแยกต่อ run และ Action พร้อมจำนวนครั้ง ใช้ key เดิมทุกครั้ง ลองใหม่เฉพาะปลายทางที่ยังไม่รับคำขอ ผลที่ยืนยันไม่ได้ให้คนตรวจและบันทึก HTTP 2xx นับเป็น accepted เท่านั้น delivered และ read มีเฉพาะปลายทางจำลอง
+- **ฐานข้อมูล** convoflow_deliveries เปลี่ยน primary key และเพิ่ม 3 คอลัมน์ ซ้อมติดตั้งสองรอบบนสำเนาฐาน Dev แล้ว preflight ผ่าน ฐาน Dev ยังไม่มีใบรับ การแปลงใบรับเดิมจึงตรวจด้วย[เทสต์](../server/tests/test_convoflow_delivery.py)เท่านั้น
+- **ผลทดสอบ** PostgreSQL 15 ชุด ConvoFlow, ConvoHub และ omnichannel ผ่าน รวมโหลด เว็บ 368 ผ่าน TypeScript และ ESLint ของโฟลเดอร์ ConvoFlow ผ่าน Chromium 390/1366 px ผ่านการแจ้งสองปลายทาง ตรวจผล และลองใหม่ทีละปลายทาง
+- **ข้อจำกัด** รอบที่ไม่สมบูรณ์ไม่ส่งการแจ้งเตือน Custom API สอบถามผลย้อนหลังไม่ได้ ยังไม่ได้ส่งไปผู้ให้บริการจริงและยังไม่ deploy งานถัดไปคือ P6.4
+- **แก้ 6 ประเด็นจาก Code Review** ไม่ส่งช่วงเดิมซ้ำให้ปลายทางที่รับแล้ว ปรับสถานะรอบเมื่อคนยืนยันหรือลองใหม่ ล็อกปลายทางตามลำดับเดียวกัน แยกการเชื่อมต่อไม่ได้ออกจากผลที่ไม่แน่ใจ เก็บเหตุเสียสิทธิ์ไว้ในใบรับ และส่งต่อให้ปลายทางที่ยังมีสิทธิ์

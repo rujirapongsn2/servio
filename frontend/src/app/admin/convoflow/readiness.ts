@@ -1,7 +1,7 @@
-import { nodeOutputs, selectionReady, upstreamBranchNodes, type Definition, type StepKind } from "./model";
+import { isAlert, nodeOutputs, reportFormats, selectionReady, upstreamBranchNodes, type Definition, type StepKind } from "./model";
 
 type Issue = {
-  code: "merge_inputs" | "missing" | "connect" | "channel" | "selection" | "rule" | "integration" | "formats" | "keywords" | "choice_names" | "choice_thresholds" | "condition_keyword" | "condition_branch";
+  code: "merge_inputs" | "missing" | "connect" | "channel" | "selection" | "rule" | "integration" | "message" | "attachment" | "formats" | "keywords" | "choice_names" | "choice_thresholds" | "condition_keyword" | "condition_branch";
   kind: StepKind;
   nodeId?: string;
   from?: StepKind;
@@ -72,7 +72,10 @@ export function workflowIssues(definition: Definition): Issue[] {
         }
         break;
       }
-      case "action": if (!node.simulation?.length && (!node.integration_id || !node.integration_version)) issues.push({ ...issue, code: "integration" }); break;
+      case "action": if (!node.simulation?.length && (!node.integration_id || !node.integration_version)) issues.push({ ...issue, code: "integration" });
+        else if (isAlert(definition, node.id) && !node.message?.trim()) issues.push({ ...issue, code: "message" });
+        else if (node.attachment && !reportFormats(definition, node.id).includes(node.attachment)) issues.push({ ...issue, code: "attachment" });
+        break;
       case "artifacts": if (!node.formats.length) issues.push({ ...issue, code: "formats" }); break;
       case "keyword": if (node.words.length > 10 || node.words.some(word => word.length > 100)) issues.push({ ...issue, code: "keywords" }); break;
     }

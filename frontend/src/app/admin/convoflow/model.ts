@@ -58,7 +58,7 @@ export type Step = StepBase & (
       sort: "group" | "asc" | "desc"; deduplicate: "none" | "customer" | "conversation"; transform: "none" | "upper" | "lower";
       required: (typeof fields[number])[]; labels: Record<string,string>; timezone: string; retries: number; language: "th" | "en" }
   | { kind: "summary"; language: "th" | "en"; focus: string }
-  | { kind: "action"; integration_id: number | null; integration_version: string; simulation?: {id:string;version:string}[] }
+  | { kind: "action"; integration_id: number | null; integration_version: string; simulation?: {id:string;version:string}[]; message?: string; attachment?: ArtifactFormat | null }
   | { kind: "artifacts"; formats: ArtifactFormat[]; template?: ReportTemplate }
 );
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
@@ -457,9 +457,12 @@ function parseStep(value: unknown): Step {
       if ((value.integration_id === null || id(value.integration_id)) && typeof value.integration_version === "string") {
         const refs = value.simulation === undefined ? [] : value.simulation;
         if (!Array.isArray(refs) || !refs.every(r=>isRow(r) && typeof r.id==="string" && typeof r.version==="string")
-          || (refs.length && (value.integration_id || value.integration_version))) break;
+          || (refs.length && (value.integration_id || value.integration_version))
+          || !(value.message === undefined || typeof value.message === "string")
+          || !(value.attachment == null || isArtifactFormat(value.attachment))) break;
         return { ...base, kind, integration_id: value.integration_id, integration_version: value.integration_version,
-          ...(refs.length ? {simulation:refs.map(({id,version})=>({id,version}))} : {}) };
+          ...(refs.length ? {simulation:refs.map(({id,version})=>({id,version}))} : {}),
+          ...(value.message ? {message:value.message} : {}), ...(value.attachment ? {attachment:value.attachment} : {}) };
       }
       break;
     case "extract": {
@@ -615,7 +618,12 @@ export function runLabel(status: string, tr: (th: string, en: string) => string)
     case "started": return tr("เริ่มแล้ว", "Started");
     case "preview": return tr("ตัวอย่าง", "Preview");
     case "sending": return tr("กำลังส่ง", "Sending");
+    // History recorded before receipts named a level.
     case "sent": return tr("ส่งแล้ว", "Sent");
+    case "accepted": return tr("ปลายทางรับคำขอแล้ว", "Accepted by the destination");
+    case "delivered": return tr("ส่งถึงผู้รับแล้ว", "Delivered");
+    case "read": return tr("ผู้รับอ่านแล้ว", "Read");
+    case "retryable": return tr("ยังไม่ถูกส่ง ลองใหม่ได้", "Not sent. Safe to retry");
     case "rejected": return tr("ปลายทางปฏิเสธ", "Rejected");
     case "queued": return tr("รอรัน", "Queued");
     case "running": return tr("กำลังรัน", "Running");
@@ -640,9 +648,9 @@ export function runTone(status: string) {
     case "stalled": case "lease_expired": case "dead_letter":
     case "rejected": case "failed": case "blocked": case "interrupted": case "delivery_failed":
       return "text-danger";
-    case "retrying": case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
+    case "retrying": case "retryable": case "partial": case "unconfirmed": case "delivery_issue": case "skipped":
       return "text-amber-800 dark:text-amber-300";
-    case "sent": case "succeeded": return "text-success";
+    case "sent": case "accepted": case "delivered": case "read": case "succeeded": return "text-success";
     default: return "text-fg-2";
   }
 }
@@ -692,7 +700,7 @@ export function parseIntegrations(value: unknown) {
     if (!isRow(row) || !id(row.id) || typeof row.name !== "string" || typeof row.version !== "string") {
       throw new Error("Invalid integration");
     }
-    return { id: row.id, name: row.name, version: row.version };
+    return { id: row.id, name: row.name, version: row.version, attachment: row.attachment === true };
   });
 }
 
@@ -705,7 +713,7 @@ export function parseSimulation(value: unknown) {
   if (!Array.isArray(value)) throw new Error("Invalid simulation results");
   return value.map(item => {
     if (!isRow(item) || typeof item.id !== "string" || typeof item.status !== "string" ||
-        !["accepted", "retryable", "restricted", "unconfirmed"].includes(item.status) ||
+        !["accepted", "delivered", "read", "retryable", "restricted", "unconfirmed"].includes(item.status) ||
         typeof item.attempts !== "number" || !Number.isSafeInteger(item.attempts) || item.attempts < 0)
       throw new Error("Invalid simulation receipt");
     return { id: item.id, status: item.status, attempts: item.attempts };
@@ -715,11 +723,12 @@ export function parseSimulation(value: unknown) {
 function parseAction(value: unknown) {
   const status = parseDelivery(value);
   const simulation = isRow(value) && value.simulation != null ? parseSimulation(value.simulation) : null;
-  if (!isRow(value) || !isRow(value.arguments)) return { status, simulation, fields: null };
+  const attempts = isRow(value) && id(value.attempts) ? value.attempts : 0;
+  if (!isRow(value) || !isRow(value.arguments)) return { status, attempts, simulation, fields: null };
   const fields = value.arguments;
   if (typeof fields.report !== "string" || typeof fields.workflow_name !== "string"
     || !id(fields.message_count)) throw new Error("Invalid report preview");
-  return { status, simulation, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
+  return { status, attempts, simulation, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
 }
 
 function parseCoverage(value: unknown) {
@@ -786,7 +795,7 @@ export function parseStepRun(value: unknown): StepResult {
 
 export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary", "action", "artifacts"];
 export const maxWorkflowNodes = 30;
-const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary"]);
+const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary", "action"]);
 
 export function canAddStep(nodes: Step[], kind: StepKind) {
   return nodes.length < maxWorkflowNodes && (repeatableKinds.has(kind) || !nodes.some(node => node.kind === kind));
@@ -826,6 +835,28 @@ export function nodeOutputs(step: Step) {
 
 const decisionKinds: StepKind[] = ["semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary"];
 
+export function isReport(step: Step | undefined) {
+  return step?.kind === "summary" || step?.kind === "table";
+}
+
+/** Outputs that can feed an Action: a finished report, or any logic branch as an alert that needs no report. */
+export function actionOutputs(step: Step): string[] {
+  return isReport(step) ? ["success"] : nodeOutputs(step) ?? [];
+}
+
+/** Whether the Action sends its own message because no report comes before it. */
+export function isAlert(definition: Definition, actionId: string) {
+  const edge = definition.edges.find(item => item.target === actionId);
+  return !!edge && !isReport(definition.nodes.find(node => node.id === edge.source));
+}
+
+/** File formats built from the same report the Action sends. */
+export function reportFormats(definition: Definition, actionId: string): ArtifactFormat[] {
+  const parent = definition.edges.find(edge => edge.target === actionId)?.source;
+  const files = definition.edges.filter(edge => edge.source === parent && edge.branch === "artifacts").map(edge => edge.target);
+  return definition.nodes.flatMap(node => node.kind === "artifacts" && files.includes(node.id) ? node.formats : []);
+}
+
 export type ConnectionBlocker =
   | { code: "self" | "manual_input" | "target_has_input" | "branch_used" | "action_input" | "artifacts_input"
       | "summary_output" | "terminal" | "cycle" | "keyword_first" }
@@ -838,8 +869,10 @@ export function connectionBlocker(graph: Definition, sourceId: string, targetId:
   if (target.kind === "manual") return { code: "manual_input" };
   if (source.kind === "action" || source.kind === "artifacts") return { code: "terminal" };
   if (target.kind !== "merge" && graph.edges.some(edge => edge.target === target.id)) return { code: "target_has_input" };
-  if (graph.edges.some(edge => edge.source === source.id && edge.branch === branch)) return { code: "branch_used" };
-  if (target.kind === "action") return (source.kind === "summary" || source.kind === "table") && branch === "success" ? null : { code: "action_input" };
+  if (target.kind === "action") return actionOutputs(source).includes(branch ?? "") ? null : { code: "action_input" };
+  // An output continues to one node; Actions beside it do not take that place.
+  if (graph.edges.some(edge => edge.source === source.id && edge.branch === branch
+    && graph.nodes.find(node => node.id === edge.target)?.kind !== "action")) return { code: "branch_used" };
   if (target.kind === "artifacts") return (source.kind === "summary" || source.kind === "table") && branch === "artifacts" ? null : { code: "artifacts_input" };
   if (source.kind === "summary" || source.kind === "table") return { code: "summary_output" };
   const branches = nodeOutputs(source);
@@ -871,7 +904,7 @@ export const acceptedInputs: Record<StepKind, StepKind[]> = {
   condition: streamInputs,
   summary: streamInputs,
   extract: streamInputs, table: streamInputs, merge: streamInputs, split: streamInputs, wait: streamInputs, stop: streamInputs, loop: streamInputs,
-  action: ["summary","table"], artifacts: ["summary","table"],
+  action: ["summary", "table", "semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait"], artifacts: ["summary","table"],
 };
 
 export function nodeBranchName(step: Step, key: string, tr: Translate) {

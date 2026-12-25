@@ -13,6 +13,14 @@ from app.database import get_accessible_team_ids
 from app.orm_models import Base, TeamToolAssignment, Tool
 
 ARGUMENTS = frozenset({"report", "message_count", "workflow_name"})
+ATTACHMENT_ARGUMENTS = frozenset({"attachment_name", "attachment_type", "attachment_base64"})
+BODY_LIMIT = 65_536
+# TCP and TLS each get this long, so both must fit inside the whole-request limit in send_report.
+CONNECT_SECONDS = 4
+
+
+class DestinationChanged(HTTPException):
+    """One destination lost its approval. Other destinations of the same run are unaffected."""
 
 
 class WorkspaceDestination(Base):
@@ -47,12 +55,17 @@ def workspace_integration(db, workspace_id: int, channel_id: int | None, tool_id
     row = db.execute(workspace_integrations(workspace_id, channel_id)
                      .where(Tool.id == tool_id).with_for_update(of=Tool)).one_or_none()
     if row is None or row.tool_version != expected or version(row.Tool) != expected or not eligible(row.Tool):
-        raise HTTPException(409, "Workspace report destination is unavailable or changed.")
+        raise DestinationChanged(409, "Workspace report destination is unavailable or changed.")
     return row.Tool
 
 
 def version(tool: Tool) -> str:
     return tool.updated_at.isoformat()
+
+
+def accepts_attachment(tool: Tool) -> bool:
+    body = json.dumps(tool.config["request"]["body"]["value"])
+    return any("{{args.%s}}" % name in body for name in ATTACHMENT_ARGUMENTS)
 
 
 def eligible(tool: Tool) -> bool:
@@ -72,7 +85,7 @@ def eligible(tool: Tool) -> bool:
         serialized = json.dumps(request["body"]["value"])
         if "{{query}}" in serialized or "{{args.report}}" not in serialized:
             return False
-        sample = _bind(request["body"]["value"], "", {key: "sample" if key == "report" else 1 for key in ARGUMENTS})
+        sample = _bind(request["body"]["value"], "", {key: "sample" if key == "report" else 1 for key in ARGUMENTS | ATTACHMENT_ARGUMENTS})
         return sample != request["body"]["value"]
     except (KeyError, ValueError, TypeError):
         return False
@@ -93,7 +106,7 @@ def available_integrations(db, username: str):
 def action_integration(db, username: str, tool_id: int, expected: str) -> Tool:
     tool = next((item for item in available_integrations(db, username) if item.id == tool_id), None)
     if tool is None or version(tool) != expected:
-        raise HTTPException(409, "Integration is unavailable or changed. Select it again before sending.")
+        raise DestinationChanged(409, "Integration is unavailable or changed. Select it again before sending.")
     return tool
 
 
@@ -108,21 +121,30 @@ async def send_report(config: dict, arguments: dict, key: str, *, transport=None
     params = [(row["name"], row["value"]) for row in request["query"]]
     body = _bind(request["body"]["value"], "", arguments)
     try:
-        if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > 65_536:
+        # The artifact renderer already caps the file, so only the rest of the body is limited here.
+        attachment = arguments.get("attachment_base64", "")
+        if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > BODY_LIMIT + len(attachment):
             return "rejected"
-        async with asyncio.timeout(10):
-            async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False, timeout=10) as client:
+        seconds = 30 if attachment else 10
+        async with asyncio.timeout(seconds):
+            async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
+                                         timeout=httpx.Timeout(seconds, connect=CONNECT_SECONDS)) as client:
                 async with client.stream(config["method"], config["endpoint"], headers=headers, params=params, json=body) as response:
+                    if response.status_code == 429:
+                        return "retryable"
                     if not 200 <= response.status_code < 300:
                         return "rejected" if 400 <= response.status_code < 500 and response.status_code != 408 else "unconfirmed"
                     if config.get("result_contract") is None:
-                        return "sent"
+                        return "accepted"
                     content = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(content) + len(chunk) > 32_768:
                             return "unconfirmed"
                         content.extend(chunk)
                     result = api_result(config, json.loads(content))
-                    return "sent" if result["status"] == "succeeded" else "rejected"
+                    return "accepted" if result["status"] == "succeeded" else "rejected"
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        # No request left this host, so another attempt cannot duplicate one.
+        return "retryable"
     except (httpx.HTTPError, TimeoutError, ValueError):
         return "unconfirmed"

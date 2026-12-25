@@ -244,3 +244,23 @@ test("run history distinguishes live, pending and completed simulations and pres
   assert.throws(() => run({ simulation: [{ ...receipt, attempts: -1 }] }));
   assert.deepEqual(run({})[1].artifacts.issues, [{ format: "pdf", reason: "footer" }]);
 });
+
+test("alerts need a message and attachments need a file from the same report", () => {
+  const flow = valid();
+  const live = { integration_id: 9, integration_version: "v1" };
+  const alert = step("action", live);
+  flow.nodes.push(step("condition", { scope: "dataset", minimum: 1, conditions: null }), alert);
+  flow.edges.push(edge("window", "condition"), edge("condition", "action", "true"));
+  const codes = () => workflowIssues(model.parseWorkflow({ id: 1, revision: 1, name: "Alert", definition: flow }).definition).map(issue => issue.code);
+  assert.deepEqual(codes(), ["message"]);
+  alert.message = "New complaint";
+  assert.deepEqual(codes(), []);
+  alert.attachment = "pdf";
+  assert.deepEqual(codes(), ["attachment"]);
+  flow.nodes.push(step("summary", { language: "th", focus: "" }), step("artifacts", { formats: ["pdf"] }));
+  flow.edges = [edge("window", "summary"), edge("summary", "action", "success"), edge("summary", "artifacts", "artifacts")];
+  flow.nodes = flow.nodes.filter(node => node.kind !== "condition");
+  assert.ok(!codes().includes("attachment"));
+  alert.attachment = "exe";
+  assert.throws(codes);
+});

@@ -51,7 +51,8 @@ export function ChoiceSettings({ decision, routing, onChange, tr }: {
     }] });
   }
   function removeOption(option: ChoiceOption) {
-    if (routing.routeFor(option.key).destination && !window.confirm(tr(
+    const route = routing.routeFor(option.key);
+    if ((route.destination || route.actions.length > 0) && !window.confirm(tr(
       `ลบตัวเลือก “${option.label}” และเส้นเชื่อมของกิ่งนี้หรือไม่?`,
       `Remove “${option.label}” and its connection?`,
     ))) return;
@@ -72,7 +73,8 @@ export function ChoiceSettings({ decision, routing, onChange, tr }: {
     {config.options.map((option, index) => {
       const label = option.label.trim() || tr(`ตัวเลือก ${index + 1}`, `Option ${index + 1}`);
       return <RouteCard key={option.key} label={label} route={routing.routeFor(option.key)} tr={tr}
-        onChange={target => routing.onChange(option.key, target)}>
+        onChange={target => routing.onChange(option.key, target)}
+        onAction={(target, connected) => routing.onAction(option.key, target, connected)}>
           <label className="grid gap-1">{tr("ชื่อกิ่ง", "Branch name")}
             <input className={control} maxLength={60} value={option.label} onChange={event => updateOption(option.key, { label: event.target.value })} />
           </label>
@@ -90,6 +92,7 @@ export function ChoiceSettings({ decision, routing, onChange, tr }: {
         const label = branchName(key, tr);
         return <RouteCard key={key} label={label} route={routing.routeFor(key)} tr={tr}
           onChange={target => routing.onChange(key, target)}
+          onAction={(target, connected) => routing.onAction(key, target, connected)}
           description={key === "uncertain"
               ? tr("เมื่อไม่มีตัวเลือกที่เหมาะสม หรือคะแนนต่ำกว่าเกณฑ์", "When no option fits or the scores are below threshold.")
               : tr("เมื่อ AI ตอบไม่ได้เพราะระบบขัดข้อง", "When the Decision Model cannot complete the decision.")} />;

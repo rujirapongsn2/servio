@@ -34,7 +34,7 @@ def test_valid_delivery_uses_static_destination_json_and_idempotency():
 
     result = asyncio.run(send_report(config, {"report": "มีปัญหา", "message_count": 2}, "fixture-key",
                                      transport=httpx.MockTransport(response)))
-    assert result == "sent" and len(requests) == 1
+    assert result == "accepted" and len(requests) == 1
     config["request"]["headers"].append({"name": "X-Report", "value": "{{args.report}}"})
     assert not eligible(tool)
 

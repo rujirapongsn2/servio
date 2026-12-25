@@ -97,6 +97,31 @@ for width in (390,1366):
         node["x"]=210*i
     response = api.post(WORKFLOWS,json=report)
     assert response.status_code==201,response.text
+from app.convoflow_action import WorkspaceDestination, version
+from app.orm_models import Tool
+from tests.test_convoflow_action import integration
+with factory() as db:
+    for key, name in ((31, "Sales desk"), (32, "Support desk")):
+        db.add(Tool(id=key, name=name, type="custom_api", visibility="global", created_by_admin_id=1,
+                    config={**integration(), "endpoint": f"https://integration.invalid/{key}"}))
+    db.flush()
+    desks = {key: version(db.get(Tool, key)) for key in (31, 32)}
+    db.add_all([WorkspaceDestination(workspace_id=11, channel_id=1, tool_id=key, tool_version=v) for key, v in desks.items()])
+sent = {}
+async def fake_send(config, arguments, key):
+    sent[key] = sent.get(key, 0) + 1
+    return "unconfirmed" if config["endpoint"].endswith("/31") and sent[key] == 1 else "accepted"
+patch.setattr(convoflow, "send_report", fake_send)
+for width in (390,1366):
+    alert = flow({"kind":"accounts","channel_ids":[1]}, extra=[DATASET, *(
+        {"id":f"desk{key}","kind":"action","integration_id":key,"integration_version":v,"message":"แจ้งทีม"} for key, v in desks.items())],
+        edges=[{"source":"keyword","target":"both"}, *({"source":"both","target":f"desk{key}","branch":"true"} for key in desks)])
+    alert["definition"]["nodes"][4]["conditions"] = {"operator":"all","rules":[{"kind":"count","minimum":1}]}
+    for i,node in enumerate(alert["definition"]["nodes"]):
+        node.update(x=210*min(i,5), y=160*(i==6))
+    alert["name"]="Alerts "+str(width)
+    response = api.post(WORKFLOWS,json=alert)
+    assert response.status_code==201,response.text
 from app import convoflow_incidents
 incident_path = "/api/admin/convoflow/workspaces/11/incidents/1"
 assert api.put(incident_path+"/rule",json={"enabled":True}).status_code == 200
@@ -246,6 +271,35 @@ try {
  assert.equal(await simulate.count(),0);
  assert.equal(await results.getByRole('button').count(),0);
  console.log('UI PASS',width,'simulation history after reload');
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByText('Alerts '+width,{exact:false}).first().click();
+ await page.locator('.react-flow__node[data-id="both"]').click();
+ const branch=page.locator('details').filter({has:page.locator('button[aria-label^="เลิกส่งไปยัง"]')}).last();
+ await branch.locator('summary').first().click();
+ await branch.getByRole('button',{name:/^เลิกส่งไปยัง/}).last().click();
+ await branch.getByLabel(/^เพิ่มปลายทางของ/).selectOption({index:1});
+ assert.equal(await branch.getByRole('button',{name:/^เลิกส่งไปยัง/}).count(),2);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/routes-${width}.png`});
+ await page.locator('.react-flow__node[data-id="desk31"]').click();
+ await page.getByLabel(/^ข้อความแจ้งเตือน/).fill('ลูกค้ารอคำตอบ');
+ await page.getByRole('button',{name:'บันทึกฉบับร่าง'}).click();
+ await page.getByText('บันทึกฉบับร่างแล้ว').waitFor();
+ await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
+ await page.locator('.react-flow__node[data-id="desk31"] [data-run-status]').or(page.locator('.react-flow__node[data-id="desk31"]').getByText('ตัวอย่าง')).first().waitFor();
+ await page.getByRole('button',{name:'ผลรัน',exact:true}).click();
+ for(let i=0;i<2;i++){
+  await page.getByRole('button',{name:'ส่งรายงาน…'}).first().click();
+  await page.getByRole('button',{name:'ยืนยันส่ง'}).click();
+  await page.getByRole('button',{name:'ยืนยันส่ง'}).waitFor({state:'hidden'});
+ }
+ await page.getByText(/^Support desk · ปลายทางรับคำขอแล้ว/).waitFor();
+ if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/delivery-${width}.png`,fullPage:true});
+ await page.getByRole('button',{name:'ไม่ได้รับ',exact:true}).click();
+ await page.getByRole('button',{name:'ลองส่งปลายทางนี้อีกครั้ง'}).click();
+ await page.getByText(/^Sales desk · ปลายทางรับคำขอแล้ว/).waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'alert to two destinations, check and retry one');
  await page.goto(url+'/flow?workspace=11');
  await page.getByRole('button',{name:/คิวเหตุและ SLA/}).click();
  const queue = page.getByRole('dialog',{name:'คิวเหตุและ SLA'});

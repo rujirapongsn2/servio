@@ -25,6 +25,21 @@ SCHEDULE_ACTOR_UPGRADE = (
 
 
 QUEUE_UPGRADES = [
+    # P6.3: one receipt per Action. Earlier runs had one Action, named in their saved trace. 2xx only proved acceptance.
+    "ALTER TABLE convoflow_deliveries ADD COLUMN IF NOT EXISTS action_id VARCHAR(64) NOT NULL DEFAULT ''",
+    "ALTER TABLE convoflow_deliveries ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE convoflow_deliveries ADD COLUMN IF NOT EXISTS payload_hash VARCHAR(64)",
+    """UPDATE convoflow_deliveries d SET action_id = n.node->>'node_id'
+       FROM convoflow_runs r CROSS JOIN LATERAL json_array_elements(r.logic) n(node)
+       WHERE r.id = d.run_id AND d.action_id = '' AND n.node->>'kind' = 'action'""",
+    "UPDATE convoflow_deliveries SET status = 'accepted' WHERE status = 'sent'",
+    """DO $$ DECLARE current_key text; BEGIN
+         SELECT conname INTO current_key FROM pg_constraint
+         WHERE conrelid = 'convoflow_deliveries'::regclass AND contype = 'p' AND array_length(conkey, 1) = 1;
+         IF current_key IS NOT NULL THEN
+           EXECUTE format('ALTER TABLE convoflow_deliveries DROP CONSTRAINT %I, ADD PRIMARY KEY (run_id, action_id)', current_key);
+         END IF;
+       END $$""",
     """CREATE INDEX IF NOT EXISTS ix_business_evidence ON convoflow_business_versions
        USING gin ((CAST(evidence->'evidence' AS jsonb)))""",
     """INSERT INTO convoflow_review_items (workspace_id, run_id, node_id, position, proposal)

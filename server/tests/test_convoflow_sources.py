@@ -199,7 +199,7 @@ def test_account_lost_between_publish_and_run_is_partial_never_silent(shop, monk
 
     async def send(config, args, key):
         sent.append(args)
-        return "sent"
+        return "accepted"
 
     monkeypatch.setattr(convoflow, "send_report", send)
     actor[0] = "manager"
@@ -496,7 +496,7 @@ def recording_sends(monkeypatch):
 
     async def send(config, args, key):
         sent.append(args)
-        return "sent"
+        return "accepted"
 
     monkeypatch.setattr(convoflow, "send_report", send)
     return sent
@@ -565,7 +565,7 @@ def test_a_send_waiting_for_a_lower_channel_holds_no_higher_one(shop, monkeypatc
             sending = pool.submit(api.post, f"{WORKFLOWS}/{key}/runs/{run['id']}/deliver")
             wait_for_lock_waiter(db)
             db.scalar(select(HubChannel.id).where(HubChannel.id == 8).with_for_update(nowait=True))
-        assert sending.result(10).json() == {"status": "sent"}
+        assert sending.result(10).json() == {"status": "accepted", "attempts": 1}
     assert len(sent) == 1
 
 

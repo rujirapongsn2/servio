@@ -8,7 +8,7 @@ import { parseSimulation, type Step } from "./model";
 
 type Tr = (th:string, en:string)=>string;
 type Action = Extract<Step, {kind:"action"}>;
-type Destination = { id:string; version:string; audience:string; sender:string; recipient:string; attachment:string; cc:string };
+type Destination = { id:string; version:string; audience:string; sender:string; recipient:string; attachment:string; cc:string; confirms:string };
 const names:Record<string,string> = {
   line_text:"LINE · Text", line_flex:"LINE · Flex", wa_text:"WhatsApp · Text",
   wa_template:"WhatsApp · Template", wa_document:"WhatsApp · PDF", email:"Email · HTML",
@@ -25,7 +25,7 @@ export function SimulationSettings({query,step,update,tr}:{
   useEffect(()=>{
     const controller = new AbortController();
     workflowRequest("/convoflow/simulation-destinations"+query,{signal:controller.signal}).then(data=>{
-      if (!Array.isArray(data) || !data.every(d=>isRow(d) && ["id","version","audience","sender","recipient","attachment","cc"]
+      if (!Array.isArray(data) || !data.every(d=>isRow(d) && ["id","version","audience","sender","recipient","attachment","cc","confirms"]
         .every(k=>typeof d[k]==="string"))) throw new Error();
       if (!controller.signal.aborted) setItems(data);
     }).catch(()=>{if (!controller.signal.aborted) setFailed(true);});
@@ -45,28 +45,29 @@ export function SimulationSettings({query,step,update,tr}:{
         <input type="checkbox" className="mt-1" disabled={!!step.integration_id || stale.some(r=>r.id===d.id)} checked={checked}
           onChange={()=>update({...step,simulation:checked?refs.filter(r=>r.id!==d.id):[...refs,{id:d.id,version:d.version}]})}/>
         <span>{names[d.id] ?? d.id} · {d.audience==="customer"?tr("ลูกค้า","Customer"):tr("ภายใน","Internal")}
-          <small className="block text-fg-2">{d.sender} → {d.recipient}{d.cc && " · CC "+d.cc}</small>
+          <small className="block text-fg-2">{d.sender} → {d.recipient}{d.cc && " · CC "+d.cc} · {d.confirms==="read"
+            ? tr("ยืนยันได้ถึงอ่านแล้ว","Confirms up to read") : tr("ยืนยันได้แค่รับคำขอ","Confirms acceptance only")}</small>
         </span>
       </label>;
     })}
   </details>;
 }
 
-export function SimulationResults({path,enabled,tr,initial}:{
-  path:string;enabled:boolean;tr:Tr;initial:ReturnType<typeof parseSimulation>;
+export function SimulationResults({path,actionId,enabled,tr,initial}:{
+  path:string;actionId:string;enabled:boolean;tr:Tr;initial:ReturnType<typeof parseSimulation>;
 }) {
   const [rows,setRows] = useState(initial);
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   const statuses:Record<string,string> = {
-    accepted:tr("รับคำขอแล้ว","Accepted"),restricted:tr("ติดข้อจำกัด","Restricted"),
+    accepted:tr("รับคำขอแล้ว","Accepted"),delivered:tr("ส่งถึงแล้ว","Delivered"),read:tr("อ่านแล้ว","Read"),restricted:tr("ติดข้อจำกัด","Restricted"),
     retryable:tr("ลองใหม่ได้","Retryable"),unconfirmed:tr("รอตรวจสอบ","Unconfirmed"),
   };
   async function execute(operation:string) {
     setBusy(true);
     setError("");
     try {
-      const data = await workflowRequest(path+"/simulate",{method:"POST",body:JSON.stringify({operation})});
+      const data = await workflowRequest(path+"/simulate",{method:"POST",body:JSON.stringify({operation,action_id:actionId})});
       if (!isRow(data) || data.simulated!==true) throw new Error(tr("ผลจำลองไม่ถูกต้อง","Invalid simulation result"));
       setRows(parseSimulation(data.results));
     } catch (e) {
@@ -82,6 +83,6 @@ export function SimulationResults({path,enabled,tr,initial}:{
     {error && <p role="alert">{error}</p>}
     {!rows.length && <Button onClick={()=>execute("simulate")}>{tr("จำลองการส่ง","Simulate delivery")}</Button>}
     {rows.some(r=>r.status==="retryable") && <Button onClick={()=>execute("retry")}>{tr("ลองใหม่เฉพาะที่ส่งได้","Retry eligible only")}</Button>}
-    {rows.some(r=>r.status==="unconfirmed") && <Button variant="outline" onClick={()=>execute("reconcile")}>{tr("ตรวจผลเดิม","Check receipt")}</Button>}
+    {rows.some(r=>r.status==="unconfirmed" || (r.status==="accepted" && r.id.startsWith("wa_"))) && <Button variant="outline" onClick={()=>execute("reconcile")}>{tr("ตรวจผลเดิม","Check receipt")}</Button>}
   </fieldset>;
 }
