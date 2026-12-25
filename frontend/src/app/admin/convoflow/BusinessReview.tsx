@@ -10,6 +10,7 @@ const labels: Record<Extraction["task"],string> = {
   intent:"เจตนา", sentiment:"ความรู้สึก", feedback:"คะแนน CSAT", service_request:"คำขอบริการ",
   follow_up:"งานติดตาม", entity:"สกัดข้อมูล", summary:"สรุป", quality:"ตรวจคุณภาพ", custom:"งานกำหนดเอง",
 };
+const intents = {proposal:"เสนอสั่งซื้อ",confirm:"ยืนยัน",amend:"แก้ไข",cancel:"ยกเลิก",complete:"เสร็จสิ้น"};
 const control = "min-w-0 w-full rounded-md border border-border bg-surface px-2 py-1.5";
 export function ExtractionSettings({step,update,tr}:{step:Extraction;update:(s:Step)=>void;tr:Tr}) {
   return <>
@@ -27,7 +28,7 @@ export function ExtractionSettings({step,update,tr}:{step:Extraction;update:(s:S
   </>;
 }
 
-type Review = {proposal:Proposal;version:number;reviews:{revision:number;action:string;actor_id:number;at:string;reason:string}[]; messages:{id:string|number;text:string;cited:boolean}[];
+type Review = {record_id:string;proposal:Proposal;version:number;reviews:{revision:number;action:string;actor_id:number;at:string;reason:string}[]; messages:{id:string|number;text:string;cited:boolean}[];
   history:{version:number;status:string;reason:string;data:Record<string,unknown>}[]};
 type Decision = "approve"|"request_info"|"reject";
 export function RunProposals({items,path,tr}:{items:Proposal[];path:string|null;tr:Tr}) {
@@ -61,6 +62,7 @@ function ProposalReview({proposal:initial,path,tr,onDecision,onProposal}:{
   const data = proposal.data;
   const task = extractionTasks.find(t=>t===proposal.task);
   const [edit,setEdit] = useState<Record<string,unknown>>();
+  const [picked,setPicked] = useState<(string|number)[]>();
   const closed = ["approve","reject"].includes(review?.reviews[0]?.action ?? "");
   async function request(action?:Decision|"retry") {
     if (!path || busy) return;
@@ -72,10 +74,20 @@ function ProposalReview({proposal:initial,path,tr,onDecision,onProposal}:{
         await workflowRequest(path+"/retry",{method:"POST"});
         setReason("");
       } else if (action && review) {
+        if (action==="approve" && picked) {
+          const known = await workflowRequest(path+"?reference="+encodeURIComponent(String(edit?.reference))) as Review;
+          if (known.history.length && (known.record_id!==review.record_id || known.version!==review.version)) {
+            // The person sees this order's history before changing it.
+            setReview(known);
+            setResult(tr("Order นี้มีประวัติแล้ว ตรวจด้านบนแล้วกดยืนยันอีกครั้ง","This order has history. Check it above, then approve again."));
+            return;
+          }
+        }
         const response = await workflowRequest(path,{method:"POST",body:JSON.stringify({version:review.version,reason,
-          review_revision:review.reviews.length,action,correction:action==="approve"?edit:undefined})}) as {duplicate:boolean;status:string};
+          review_revision:review.reviews.length,action,...(action==="approve"?{correction:edit,evidence:picked}:{})})}) as {duplicate:boolean;status:string};
         setReason("");
         setEdit(undefined);
+        setPicked(undefined);
         const message = (response.duplicate ? tr("เคยบันทึกแล้ว","Already recorded") : tr("บันทึกแล้ว","Recorded"))+" · "+response.status;
         onDecision?.(action,message);
         if (onDecision && action!=="request_info") return;
@@ -84,6 +96,7 @@ function ProposalReview({proposal:initial,path,tr,onDecision,onProposal}:{
       const updated = await workflowRequest(path) as Review;
       setReview(updated);
       setEdit(undefined);
+      setPicked(undefined);
       onProposal?.(updated.proposal);
     } catch (e) {
       setError(e instanceof Error ? e.message : tr("บันทึกไม่ได้","Request failed"));
@@ -103,7 +116,9 @@ function ProposalReview({proposal:initial,path,tr,onDecision,onProposal}:{
     </Button>}
     {review && <>
       <div className="grid max-h-60 gap-2 overflow-auto">{review.messages.map(m=>
-        <p className="whitespace-pre-wrap" key={m.id}>{m.cited ? "✓ " : ""}#{m.id} · {m.text}</p>)}</div>
+        picked ? <label className="whitespace-pre-wrap" key={m.id}><input type="checkbox" checked={picked.includes(m.id)}
+          onChange={e=>setPicked(e.target.checked ? [...picked,m.id] : picked.filter(id=>id!==m.id))}/> #{m.id} · {m.text}</label>
+        : <p className="whitespace-pre-wrap" key={m.id}>{m.cited ? "✓ " : ""}#{m.id} · {m.text}</p>)}</div>
       {review.history.map(v=><details key={v.version}><summary>v{v.version} · {v.status} {String(v.data.confirmed_total ?? "")} {String(v.data.currency ?? "")}</summary>{v.reason}</details>)}
       {review.reviews.map(r=><details key={r.revision}><summary>{r.action} · #{r.actor_id} · {new Date(r.at).toLocaleString()}</summary>{r.reason}</details>)}
       {!closed && !busy && <>
@@ -114,7 +129,18 @@ function ProposalReview({proposal:initial,path,tr,onDecision,onProposal}:{
         {data && !inquiry && !["complete","cancel"].includes(String(data.intent)) && <Button size="sm" variant="outline" onClick={()=>setEdit(edit?undefined:data)}>
           {edit ? tr("ยกเลิกการแก้ไข","Discard changes") : tr("แก้ไขก่อนยืนยัน","Edit before approval")}
         </Button>}
+        {task==="order" && !data && !proposal.retrying && <Button size="sm" variant="outline" onClick={()=>{
+          setPicked(picked ? undefined : []);
+          setEdit(picked ? undefined : {reference:"",intent:"confirm",currency:"THB",items:[{sku:"",quantity:1,unit_price:""}]});
+        }}>{picked ? tr("ยกเลิกการกรอก","Discard entry") : tr("กรอก Order เองจากหลักฐาน","Enter the order from evidence")}</Button>}
+        {picked && <p>{tr("เลือกข้อความที่เป็นหลักฐานด้านบน แล้วกรอกให้ตรงกับข้อความ","Tick the evidence messages above, then enter what they say.")}</p>}
         {edit && Object.entries(edit).map(([key,value])=>{
+          if (picked && key==="intent") return <label key={key}>{tr("ลูกค้าต้องการ","Customer intent")}<select className={control} value={String(value)}
+            onChange={e=>setEdit({...edit,intent:e.target.value})}>{Object.entries(intents).map(([k,th])=><option key={k} value={k}>{tr(th,k)}</option>)}</select></label>;
+          if (picked && key==="currency") return <label key={key}>{tr("สกุลเงิน","Currency")}<select className={control} value={String(value)}
+            onChange={e=>setEdit({...edit,currency:e.target.value})}>{["THB","USD","EUR"].map(k=><option key={k}>{k}</option>)}</select></label>;
+          if (picked && key==="reference") return <label key={key}>{tr("เลข Order","Order reference")}<input className={control} value={String(value)}
+            onChange={e=>setEdit({...edit,reference:e.target.value.trim()})}/></label>;
           if (["reference","currency","intent"].includes(key)) return null;
           if (key==="items" && Array.isArray(value)) return value.map((item,index)=>
             <fieldset className="grid gap-2 sm:grid-cols-3" key={index}><legend>{tr("สินค้า","Item")} {index+1}</legend>
@@ -128,9 +154,15 @@ function ProposalReview({proposal:initial,path,tr,onDecision,onProposal}:{
           return <label key={key}>{key}<input className={control} value={String(value??"")} onChange={e=>setEdit({...edit,[key]:
             typeof value==="number"?Number(e.target.value):e.target.value})}/></label>;
         })}
+        {picked && edit && Array.isArray(edit.items) && <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={()=>setEdit({...edit,items:[...edit.items as unknown[],{sku:"",quantity:1,unit_price:""}]})}>
+            {tr("เพิ่มสินค้า","Add item")}</Button>
+          {edit.items.length>0 && <Button size="sm" variant="outline" onClick={()=>setEdit({...edit,items:(edit.items as unknown[]).slice(0,-1)})}>
+            {tr("ลบสินค้าล่างสุด","Remove last item")}</Button>}
+        </div>}
         <label>{tr("เหตุผลการตรวจ","Review reason")}<input className={control} value={reason} maxLength={500} onChange={e=>setReason(e.target.value)} /></label>
         <div className="flex flex-wrap gap-2">
-        {data && !inquiry && <Button size="sm" disabled={!reason.trim()} onClick={()=>request("approve")}>
+        {(data ? !inquiry : picked && edit) && <Button size="sm" disabled={!reason.trim() || (!!picked && (!picked.length || !edit?.reference))} onClick={()=>request("approve")}>
           {data?.intent==="cancel" ? tr("ยืนยันการยกเลิก","Confirm cancellation") : tr("ยืนยันข้อมูล","Approve record")}
         </Button>}
         <Button size="sm" variant="outline" disabled={!reason.trim()} onClick={()=>request("request_info")}>{tr("ขอข้อมูลเพิ่ม (ภายใน)","Request info (internal)")}</Button>

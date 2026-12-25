@@ -4,15 +4,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Bell, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { workflowRequest } from "@/lib/team-workflow";
+import { applyRule, type Rule, type RulePatch, type RuleTemplate } from "./templates";
 
 type Tr = (th:string,en:string)=>string;
 type Channel = {workspace:number; workspace_name:string; id:number; kind:string; name:string; count:number; role:string};
-type Rule = {
-  enabled:boolean; timezone:string; weekdays:number[]; holidays:string[]; start:number; end:number;
-  ack:number; reply:number; escalate:number; repeat:number|null; quiet:number|null; count_ai:boolean;
-  first:string; backup:string; team:number[]; human:string[]; complaints:string[]; vip:string[];
-  high:Record<string,string>; revision:number;
-};
 type Incident = {
   id:number; room:number; timezone:string; priority:string; status:string; owner:number|null; assigned:number|null;
   revision:number; kinds:string[]; level:number; href:string; paused_at:string|null; due_at:string|null;
@@ -36,8 +31,22 @@ const labels:Record<string,string> = {
 };
 function label(key:string,tr:Tr) { return tr(labels[key] ?? key,key.replaceAll("_"," ")); }
 
+function settingCopy(key:keyof RulePatch,rule:Rule,tr:Tr) {
+  switch (key) {
+    case "first": return tr("แจ้งครั้งแรก","Notify")+" → "+label(rule.first,tr);
+    case "backup": return tr("ยกระดับถึง","Escalate to")+" → "+label(rule.backup,tr);
+    case "ack": return tr("รับงาน","Claim")+" → "+rule.ack+tr(" นาที"," min");
+    case "reply": return tr("ตอบ","Reply")+" → "+rule.reply+tr(" นาที"," min");
+    case "escalate": return tr("ยกระดับ","Escalate")+" → "+rule.escalate+tr(" นาที"," min");
+    case "human": return tr("คำขอคุยกับคน","Human request words")+" → "+rule.human.join(", ");
+    case "complaints": return tr("คำร้องเรียน","Complaint words")+" → "+rule.complaints.join(", ");
+    case "high": return tr("เกณฑ์ยอดสูง","High order limits")+" → "+Object.entries(rule.high).map(([unit,limit])=>limit+" "+unit).join(", ");
+  }
+}
 
-function RuleForm({rule,staff,submit,tr}:{rule:Rule;staff:Page["staff"];submit:Submit;tr:Tr}) {
+
+function RuleForm({rule:saved,template,staff,submit,tr}:{rule:Rule;template?:RuleTemplate;staff:Page["staff"];submit:Submit;tr:Tr}) {
+  const {rule,changed} = applyRule(saved,template?.rule ?? {});
   const [warning,setWarning] = useState("");
   function save(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -61,8 +70,18 @@ function RuleForm({rule,staff,submit,tr}:{rule:Rule;staff:Page["staff"];submit:S
       vip:list("vip"),high},"PUT");
   }
   const hhmm = (minutes:number)=>new Date((minutes%1440)*60000).toISOString().slice(11,16);
-  return <details className="rounded-lg border border-border p-3">
+  return <details open={template?true:undefined} className="rounded-lg border border-border p-3">
     <summary className="cursor-pointer font-medium">{tr("กฎเหตุการณ์และ SLA","Events and SLA")}</summary>
+    {template && <div data-rule-template={template.id} className="mt-3 grid gap-1 rounded-lg bg-muted p-3 [overflow-wrap:anywhere]">
+      <strong>{tr(template.name.th,template.name.en)}</strong>
+      {changed.length ? <>
+        <span>{tr("เติมให้แล้วแต่ยังไม่บันทึก มีผลกับทุกเหตุในช่องทางนี้","Filled in, not saved. Applies to every event in this channel.")}</span>
+        <ul className="list-disc pl-5">{changed.map(key=><li key={key}>{settingCopy(key,rule,tr)}</li>)}</ul>
+      </> : <span>{tr("กฎเดิมมีค่าที่ต้องใช้แล้ว","The current rule already has these settings.")}</span>}
+      <span>{tr("ผู้รับแจ้งของช่องทาง","Channel recipients")} · {label(rule.first,tr)} → {label(rule.backup,tr)}</span>
+      <span>{tr(template.setup.th,template.setup.en)}</span>
+      {!rule.enabled && <span>{tr("ช่องทางนี้ยังปิดติดตามอยู่","Tracking is off for this channel.")}</span>}
+    </div>}
     <form onSubmit={save} className="mt-3 grid min-w-0 gap-3">
       <label><input name="enabled" type="checkbox" defaultChecked={rule.enabled}/> {tr("เปิดติดตามช่องทางนี้","Enable tracking for this channel")}</label>
       <label><input name="count_ai" type="checkbox" defaultChecked={rule.count_ai}/> {tr("นับคำตอบ AI","Count AI replies")}</label>
@@ -93,7 +112,7 @@ function RuleForm({rule,staff,submit,tr}:{rule:Rule;staff:Page["staff"];submit:S
         <div className="mt-2 flex flex-wrap gap-3">{["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map((day,i)=>
           <label key={day}><input name="day" type="checkbox" defaultChecked={rule.weekdays.includes(i)} value={i}/> {tr(["จ","อ","พ","พฤ","ศ","ส","อา"][i],day)}</label>)}</div>
       </details>
-      <details><summary>{tr("คำตรวจจับ · VIP · เกณฑ์ยอดสูง","Keywords · VIP · high orders")}</summary>
+      <details open={template?true:undefined}><summary>{tr("คำตรวจจับ · VIP · เกณฑ์ยอดสูง","Keywords · VIP · high orders")}</summary>
         {(["human","complaints","vip"] as const).map((key,i)=><label key={key}>
           {tr(["ขอคุยกับคน","ร้องเรียน","รหัสลูกค้า VIP"][i],["Human request","Complaint","VIP customer IDs"][i])} ({tr("คั่นด้วยจุลภาค","comma separated")})
           <input name={key} className={control} defaultValue={rule[key].join(", ")}/>
@@ -185,7 +204,7 @@ function Task({row,page,tr,submit,manager}:{row:Incident;page:Page;tr:Tr;submit:
   </details>;
 }
 
-function Board({channel,tr,refresh}:{channel:Channel;tr:Tr;refresh:()=>void}) {
+function Board({channel,template,onRuleSaved,tr,refresh}:{channel:Channel;template?:RuleTemplate;onRuleSaved:()=>void;tr:Tr;refresh:()=>void}) {
   const path = "/convoflow/workspaces/"+channel.workspace+"/incidents/"+channel.id;
   const [page,setPage] = useState<Page>();
   const [closed,setClosed] = useState(false);
@@ -223,7 +242,12 @@ function Board({channel,tr,refresh}:{channel:Channel;tr:Tr;refresh:()=>void}) {
     const action = (body as {action?:string}).action;
     setBusy(true); setError(""); setNotice("");
     try {
-      await workflowRequest(path+suffix,{method,body:JSON.stringify(body)});
+      const result = await workflowRequest(path+suffix,{method,body:JSON.stringify(body)});
+      if (suffix==="/rule") {
+        // The form remounts without the template, so it needs the saved rule now, not after the reload.
+        setPage(current=>current && {...current,rule:result as Rule});
+        onRuleSaved();
+      }
       const index = page?.items.findIndex(item=>suffix==="/"+item.id) ?? -1;
       const closing = action==="close" || action==="return_ai";
       if (closing && page && index>=0) pendingFocus.current = {id:page.items[index].id,index};
@@ -237,7 +261,7 @@ function Board({channel,tr,refresh}:{channel:Channel;tr:Tr;refresh:()=>void}) {
   return <fieldset ref={board} disabled={busy} className="grid min-w-0 gap-3">
     {error && <div role="alert" className="text-danger">{error}</div>}
     {notice && <div role="status">{notice}</div>}
-    {page?.rule && <RuleForm key={page.rule.revision} rule={page.rule} staff={page.staff} submit={submit} tr={tr}/>}
+    {page?.rule && <RuleForm key={page.rule.revision+(template?.id??"")} rule={page.rule} template={template} staff={page.staff} submit={submit} tr={tr}/>}
     {page && !page.enabled && <p>{tr("ปิดการรับเหตุและเตือน SLA","Event intake and SLA alerts disabled")}</p>}
     {page?.failed.map(id=><div key={id} role="alert">{tr("ประมวลผลไม่สำเร็จ","Processing failed")} #{id}{" "}
       {page.rule && <Button onClick={()=>submit("/signals/"+id+"/retry",{})}>{tr("ลองใหม่","Retry")}</Button>}</div>)}
@@ -252,11 +276,15 @@ function Board({channel,tr,refresh}:{channel:Channel;tr:Tr;refresh:()=>void}) {
   </fieldset>;
 }
 
-export function IncidentQueue({workspace,tr}:{workspace?:number;tr:Tr}) {
+export function IncidentQueue({workspace,template,channelId,onClosed,tr}:{
+  workspace?:number;template?:RuleTemplate;channelId?:number|null;onClosed?:()=>void;tr:Tr;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [channels,setChannels] = useState<Channel[]>([]);
   const [id,setId] = useState(0);
   const [open,setOpen] = useState(false);
+  // A saved rule is the owner's own. The template fills each channel once.
+  const [filled,setFilled] = useState<number[]>([]);
   const [version,setVersion] = useState(0);
   const [error,setError] = useState("");
   useEffect(()=>{
@@ -273,26 +301,36 @@ export function IncidentQueue({workspace,tr}:{workspace?:number;tr:Tr}) {
     void load();
     return ()=>{active=false;clearTimeout(timer);};
   },[workspace,version]);
-  const channel = channels.find(c=>c.id===id) ?? channels[0];
+  useEffect(()=>{
+    if (!template || dialog.current?.open) return;
+    setId(channelId ?? 0);
+    setFilled([]);
+    setOpen(true);
+    dialog.current?.showModal();
+  },[template,channelId]);
+  // A template never picks the channel it would change when there is more than one.
+  const channel = channels.find(c=>c.id===id) ?? (template && channels.length>1 ? undefined : channels[0]);
   const title = tr("คิวเหตุและ SLA","Incidents and SLA");
   return <>
     <Button variant="outline" onClick={()=>{setOpen(true);dialog.current?.showModal();}}>
       <Bell/>{title} · {error?"—":channels.reduce((sum,c)=>sum+c.count,0)}
     </Button>
-    <dialog ref={dialog} aria-label={title} onClose={()=>setOpen(false)}
+    <dialog ref={dialog} aria-label={title} onClose={()=>{setOpen(false);onClosed?.();}}
       className="m-auto max-h-[90dvh] w-[min(38rem,94vw)] overflow-y-auto rounded-xl bg-surface p-4 text-sm text-fg backdrop:bg-black/40">
       <div className="mb-3 flex items-center justify-between">
         <h2 className="font-semibold">{title}</h2>
         <Button size="iconSmall" variant="ghost" aria-label={tr("ปิด","Close")} title={tr("ปิด","Close")} onClick={()=>dialog.current?.close()}><X/></Button>
       </div>
       {error && <div role="alert">{error}</div>}
-      {open && (channel ? <>
+      {open && (channels.length ? <>
         <label>{tr("ช่องทาง","Channel")}
-          <select className={control+" mb-3"} value={channel.id} onChange={e=>setId(Number(e.target.value))}>
+          <select className={control+" mb-3"} value={channel?.id ?? ""} onChange={e=>setId(Number(e.target.value))}>
+            {!channel && <option value="" disabled>{tr("เลือกช่องทางที่จะใช้ Template","Choose a channel for this template")}</option>}
             {channels.map(c=><option key={c.id} value={c.id}>{c.workspace_name} · {c.kind} · {c.name} ({c.count})</option>)}
           </select>
         </label>
-        <Board key={channel.id} channel={channel} tr={tr} refresh={()=>setVersion(v=>v+1)}/>
+        {channel && <Board key={channel.id} channel={channel} template={filled.includes(channel.id)?undefined:template}
+          onRuleSaved={()=>setFilled(ids=>[...ids,channel.id])} tr={tr} refresh={()=>setVersion(v=>v+1)}/>}
       </> : <p>{tr("ไม่มีช่องทางที่เข้าถึงได้","No accessible channels")}</p>)}
     </dialog>
   </>;

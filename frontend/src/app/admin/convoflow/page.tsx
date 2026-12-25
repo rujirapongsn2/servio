@@ -19,6 +19,8 @@ import { ArtifactDownloads, ArtifactHistory, ReportSettings } from "./Artifacts"
 import { AuditHistory, WorkerHealth } from "./Operations";
 import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
 import { IncidentQueue } from "./IncidentQueue";
+import { TemplateGallery } from "./TemplateGallery";
+import type { RuleTemplate, WorkflowTemplate } from "./templates";
 import { SimulationSettings, SimulationResults } from "./Simulation";
 import { BusinessQueue, RunProposals, ExtractionSettings } from "./BusinessReview";
 import { ProcessingSettings } from "./ProcessingSettings";
@@ -720,15 +722,16 @@ function ActivitySummary({ activity, locale, tr }: { activity: WorkflowActivity;
   </span>;
 }
 
-function Editor({ initialHistory, initialReviews, initial, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
-  initialHistory: boolean; initialReviews: boolean; initial: Workflow | null; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
+function Editor({ initialHistory, initialReviews, initial, template, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
+  initialHistory: boolean; initialReviews: boolean; initial: Workflow | null; template?: WorkflowTemplate; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
   canManageDestinations: boolean;
   onBack: () => void; onSaved: (workflow: Workflow) => void; tr: Translate; locale: string;
 }) {
   const [saved, setSaved] = useState(initial);
-  const [name, setName] = useState(initial?.name ?? "");
+  const emptyName = template ? tr(template.name.th, template.name.en) : "";
+  const [name, setName] = useState(initial?.name ?? emptyName);
   const [emptyDefinition] = useState(() => {
-    const draft = initialDefinition();
+    const draft = template?.definition ?? initialDefinition();
     return scope ? { ...draft, nodes: draft.nodes.map(node => node.kind === "source" ? { ...node, selection: channelSelection(scope.channelId, null) } : node) } : draft;
   });
   const [definition, setDefinition] = useState(initial?.definition ?? emptyDefinition);
@@ -816,7 +819,7 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
   const [sheetTall, setSheetTall] = useState(false);
   const nameField = useRef<HTMLInputElement>(null);
   const choiceInvalid = issues.some(issue => issue.code === "choice_names" || issue.code === "choice_thresholds");
-  const draftChanged = saved ? dirty : !!name.trim() || JSON.stringify(definition) !== JSON.stringify(emptyDefinition);
+  const draftChanged = saved ? dirty : name.trim() !== emptyName || JSON.stringify(definition) !== JSON.stringify(emptyDefinition);
   useEffect(() => {
     if (!draftChanged) return;
     function guard(event: BeforeUnloadEvent) {
@@ -1130,6 +1133,8 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
     setBusy(true);
     setError("");
     setMessage("");
+    let savedMessage = tr("บันทึกฉบับร่างแล้ว", "Draft saved");
+    let timeFailed = "";
     try {
       let workflow = saved;
       if (dirty || !workflow) {
@@ -1147,6 +1152,14 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
           method: workflow ? "PUT" : "POST",
           body: JSON.stringify({ name, definition: published, ...(workflow ? { revision: workflow.revision } : scope ? { workspace_id: scope.workspaceId, channel_id: scope.channelId } : {}) }),
         }));
+        if (template && !saved) {
+          // Before the schedule panel mounts, so it opens on the suggested time, switched off.
+          await workflowRequest(`${base}/workflows/${workflow.id}/schedule`, { method: "PUT",
+            body: JSON.stringify({ ...template.schedule, enabled: false, deliver: false, revision: workflow.revision }) })
+            .then(() => { savedMessage = tr("บันทึกฉบับร่างแล้ว ตั้งเวลาไว้ให้แต่ยังไม่เปิด", "Draft saved. Its time is filled in but off."); },
+              () => { timeFailed = tr(`บันทึกฉบับร่างแล้ว แต่เติมเวลาไม่สำเร็จ โปรดตั้งเวลาเอง: ${template.trigger.th}`,
+                `Draft saved, but its time could not be filled in. Set it yourself: ${template.trigger.en}`); });
+        }
         setScheduleStatus("loading");
         setSaved(workflow);
         setName(workflow.name);
@@ -1169,12 +1182,13 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
         setLastRun(result);
         setExecution({ phase: "completed", outcome: result.status, nodes: new Map(result.progress.map(node => [node.id, node])) });
       }
+      if (timeFailed) { setLeaving(false); setError(timeFailed); return workflow; }
       if (leaveAfterSave) { onBack(); return null; }
-      if (!run) setMessage(tr("บันทึกฉบับร่างแล้ว", "Draft saved"));
+      if (!run) setMessage(savedMessage);
       return workflow;
     } catch (error) {
       if (run) setExecution(current => current?.phase === "running" ? { ...current, phase: "failed" } : current);
-      setError(error instanceof Error ? error.message : tr("ทำรายการไม่สำเร็จ", "Request failed."));
+      setError([timeFailed, error instanceof Error ? error.message : tr("ทำรายการไม่สำเร็จ", "Request failed.")].filter(Boolean).join(" · "));
       return null;
     } finally {
       setBusy(false);
@@ -1713,6 +1727,8 @@ export default function ConvoFlowPage() {
   const [initialReviews, setInitialReviews] = useState(false);
   const [listStale, setListStale] = useState(false);
   const [active, setActive] = useState<Workflow | "new" | null>(null);
+  const [template, setTemplate] = useState<WorkflowTemplate>();
+  const [ruleTemplate, setRuleTemplate] = useState<RuleTemplate>();
   const [initialHistory,setInitialHistory] = useState(false);
   const historyChecked = useRef(false);
   const [failed, setFailed] = useState(false);
@@ -1810,10 +1826,10 @@ export default function ConvoFlowPage() {
   const delegatedChannel = createChannel === "workspace" ? null : Number(createChannel);
   const needsChannel = !!workspace && (!createChannel || !channels.length) && !loading && !failed;
 
-  if (active) return <Editor initialHistory={initialHistory} initialReviews={initialReviews} initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
+  if (active) return <Editor initialHistory={initialHistory} initialReviews={initialReviews} initial={active === "new" ? null : active} template={active === "new" ? template : undefined} channels={channels} tr={tr} locale={locale}
     scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: delegatedChannel } : undefined) : active.scope}
     workspaceName={workspace?.name} canManageDestinations={!!workspace?.canManageDestinations}
-    onBack={() => { setInitialHistory(false); setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
+    onBack={() => { setTemplate(undefined); setInitialHistory(false); setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
     onSaved={workflow => setWorkflows(previous => [workflow, ...previous.filter(item => item.id !== workflow.id)])} />;
 
   return <section className="grid min-w-0 gap-4 p-4 sm:p-6 lg:p-8">
@@ -1823,6 +1839,9 @@ export default function ConvoFlowPage() {
         {needsChannel && <p id="convoflow-create-reason" className="text-sm text-fg-2">
           {channels.length ? tr("เลือกช่องทางก่อนสร้าง", "Pick a channel first.")
             : tr("ยังไม่มีช่องทางที่พร้อมใช้งาน", "No active channels available.")}</p>}
+        {workspace && <TemplateGallery key={`templates-${workspace.id}:${createChannel}`} workspaceId={workspace.id} channelId={delegatedChannel}
+          disabled={loading || failed || deleting !== null || needsChannel} tr={tr}
+          onChoose={item => { if (item.kind === "rule") setRuleTemplate(item); else { setTemplate(item); setActive("new"); } }} />}
         <Button data-viewer-action-bypass={!!workspace} aria-describedby={needsChannel ? "convoflow-create-reason" : undefined}
           disabled={loading || failed || deleting !== null || needsChannel}
           onClick={() => setActive("new")}><Plus size={16} />{tr("สร้าง Workflow", "Create workflow")}</Button>
@@ -1851,7 +1870,7 @@ export default function ConvoFlowPage() {
         <WorkspaceDestinations key={`${workspace.id}:${createChannel}`} workspaceId={workspace.id}
           channelId={delegatedChannel} tr={tr} />}
     </div>}
-    {workspace && <IncidentQueue key={"incidents-"+workspace.id} workspace={workspace.id} tr={tr}/> }
+    {workspace && <IncidentQueue key={"incidents-"+workspace.id} workspace={workspace.id} template={ruleTemplate} channelId={delegatedChannel} onClosed={() => setRuleTemplate(undefined)} tr={tr}/> }
     {workspace?.canManageDestinations && <BusinessQueue key={"business-"+workspace.id} workspace={workspace.id} tr={tr} />}
     {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
     {listStale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตรายการไม่สำเร็จ ข้อมูลอาจล้าสมัย", "Refresh failed. Status may be outdated.")}</p>}

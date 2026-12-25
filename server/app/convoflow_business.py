@@ -137,6 +137,20 @@ async def propose(task, instruction, texts, model):
     return response.choices[0].message.content or ""
 
 
+MAX_MESSAGES, MAX_CHARS = 30, 12_000
+
+
+def with_context(keys, earlier, records):
+    """Add as many earlier messages, newest first, as fit the model input. The new messages always stay."""
+    known, size = list(keys), sum(len(records[key].text or "") for key in keys)
+    for key in earlier:
+        size += len(records[key].text)
+        if len(known) >= MAX_MESSAGES or size > MAX_CHARS:
+            break
+        known.append(key)
+    return known
+
+
 async def extract(node, keys, facts, records, remaining, *, provider=None):
     model = enrichment_model() if provider is None else "fixture"
     generate = propose if provider is None else provider
@@ -144,7 +158,7 @@ async def extract(node, keys, facts, records, remaining, *, provider=None):
     row = {"task":node.task, "model":model, "prompt_version":PROMPT_VERSION,
            "schema_version":SCHEMA_VERSION, "input_ids":keys, "status":"uncertain",
            "evidence":[], "data":None, "subject":digest(facts[keys[0]].get("customer")), "fingerprint":digest([keys, texts])}
-    if (not facts[keys[0]].get("customer") or len(keys) > 30 or sum(map(len, texts)) > 12000
+    if (not facts[keys[0]].get("customer") or len(keys) > MAX_MESSAGES or sum(map(len, texts)) > MAX_CHARS
             or any(not t.strip() or facts[k].get("message_type") != "text" for k,t in zip(keys, texts))):
         return {**row, "skipped_input": True}
     try:
@@ -170,6 +184,36 @@ async def extract(node, keys, facts, records, remaining, *, provider=None):
         return {**row, "status":"unavailable"}
     except (ValidationError, ValueError, TypeError):
         return {**row, "status":"invalid"}
+
+
+async def read_group(node, fresh, older, facts, records, budget):
+    """Judge one customer's new messages. Returns the proposal and how many model calls it took.
+
+    Earlier messages are offered only when the new ones are not a whole order, so a complete new order is never
+    mixed with an old one. The proposal keeps the new messages and the earlier ones it cites, nothing else.
+    """
+    first = await extract(node, fresh, facts, records, budget())
+    # Quantities and prices must be quoted, so chat without a digit cannot complete an order.
+    useful = node.task == "order" and any(re.search(r"\d", records[key].text) for key in older)
+    known = with_context(fresh, older, records) if useful else fresh
+    # Kept while the order is unsettled, for a retry or for a person to enter it from.
+    context = {"context_ids": known[len(fresh):]} if len(known) > len(fresh) else {}
+    if first["status"] != "valid":
+        first.update(context)
+    if first.get("deferred") or first.get("skipped_input"):
+        return first, 0
+    if first["status"] not in ("uncertain", "invalid") or not context:
+        return first, 1
+    hint = (f"The first {len(fresh)} messages are new. The rest were read before: use them only to complete "
+            "the record that the new messages confirm or change. " + node.instruction)
+    second = await extract(node.model_copy(update={"instruction": hint}), known, facts, records, budget())
+    if second["status"] == "unavailable":
+        deferred = {"deferred": True} if second.get("deferred") else {}
+        return {**first, "status": "unavailable", "evidence": [], "data": None, **deferred}, 1 if deferred else 2
+    if second["status"] != "valid" or not set(second["evidence"]) & set(fresh):
+        return first, 2
+    keys = [key for key in known if key in fresh or key in second["evidence"]]
+    return {**second, "input_ids": keys, "fingerprint": digest([keys, [records[key].text or "" for key in keys]])}, 2
 
 
 class BusinessVersion(Base):
@@ -199,8 +243,37 @@ class Approval(Strict):
     action: Literal["approve", "reject", "request_info"] = "approve"
     review_revision: int = Field(0, ge=0)
     correction: dict | None = None
+    # The messages a person read the order from, when the AI could not.
+    evidence: list[int | str] | None = Field(None, min_length=1, max_length=30)
     version: int = Field(ge=0)
     reason: Text
+
+
+def review_keys(item, rows):
+    """The messages a reviewer sees, newest first: the group, then earlier context that still exists."""
+    return [*item["input_ids"], *(key for key in item.get("context_ids", []) if key in rows)]
+
+
+def entered(item, body, rows):
+    """An order a person typed in, bound to the messages they chose by the same rules as an extraction."""
+    if item["task"] != "order" or item["status"] == "valid" or body.correction is None:
+        raise ValueError("Enter an order for a message group the AI could not read")
+    data = Order.model_validate(body.correction)
+    known = review_keys(item, rows)
+    keys = [key for key in known if key in body.evidence]
+    if len(keys) != len(body.evidence):
+        raise ValueError("Unknown evidence")
+    skus = {line.sku for line in data.items}
+    for key in known[:known.index(keys[-1])]:
+        text = rows[key].text or ""
+        words = set(_tokens(text))
+        if key not in keys and (data.reference in words or skus & words and re.search(r"\d", text)):
+            raise ValueError("A newer message mentions this order. Include it as evidence")
+    if not supported(data, known[known.index(keys[0]):], rows, keys):
+        raise ValueError("Insufficient evidence for the entered data")
+    # The person chose the evidence, so the record depends on nothing else in the conversation.
+    return {**item, "status":"valid", "evidence":keys, "data":data.model_dump(), "input_ids":keys,
+            "fingerprint":digest([keys, [rows[key].text or "" for key in keys]])}
 
 
 def item_terms(data):
