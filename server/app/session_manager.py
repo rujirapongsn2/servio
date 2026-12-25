@@ -23,6 +23,8 @@ class SessionInfo(BaseModel):
     operator_username: Optional[str] = None
     # The monitor socket whose claim holds the room; None when the hold came from the ConvoHub inbox.
     operator_socket: Optional[int] = Field(default=None, exclude=True)
+    pending_socket: Optional[int] = Field(default=None, exclude=True)
+    pending_operator: Optional[str] = Field(default=None, exclude=True)
     response_in_progress: bool = False
     background_responses: int = 0
     operator_reply_in_progress: bool = False
@@ -86,6 +88,9 @@ class SessionManager:
         if session_id in self.active_helpers:
             del self.active_helpers[session_id]
         if session_id in self.sessions:
+            session = self.sessions[session_id]
+            if session.operator_username and session.channel_type == "web_widget" and session.api_key_id:
+                self.set_mode(session_id, "AI")
             del self.sessions[session_id]
         # Notify admins of session removal
         asyncio.create_task(self.broadcast_sessions_list())
@@ -136,6 +141,8 @@ class SessionManager:
         self.admin_team_context.pop(id(websocket), None)
         self.monitor_users.pop(id(websocket), None)
         session = self.sessions.get(session_id) if session_id else None
+        if session and session.pending_socket == id(websocket):
+            session.pending_operator = session.pending_socket = None
         if session is None or session.operator_socket != id(websocket):
             return
         holder = (session.operator_username, session_id)
@@ -222,12 +229,22 @@ class SessionManager:
             sessions = [session for session in sessions if session.team_agent_id == team_agent_id]
         return sessions
 
-    def set_mode(self, session_id: str, mode: str, *, operator: str | None = None, via: WebSocket | None = None):
+    def set_mode(self, session_id: str, mode: str, *, operator: str | None = None, via: WebSocket | None = None, record_incident: bool = True):
         if session_id in self.sessions:
             session = self.sessions[session_id]
+            session.pending_operator = session.pending_socket = None
+            previous = session.operator_username
             session.mode = mode
             session.operator_username = operator if mode == "MANUAL" else None
             session.operator_socket = id(via) if session.operator_username and via else None
+            if (record_incident and session.channel_type == "web_widget" and session.api_key_id
+                    and session.operator_username != previous):
+                from app.convoflow_incidents import web_mode
+                try:
+                    web_mode(session, session.operator_username)
+                except Exception as exc:
+                    import logging
+                    logging.warning("Web Chat operator change failed (%s)", type(exc).__name__)
             # Notify admins
             asyncio.create_task(self.broadcast_mode_update(session_id, mode))
 

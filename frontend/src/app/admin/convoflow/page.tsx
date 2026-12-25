@@ -2,20 +2,25 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Undo2, Workflow as WorkflowIcon, X, LayoutGrid, MoreHorizontal } from "lucide-react";
+import { Merge, Repeat, Timer, CircleStop, Table2, ArrowLeft, CalendarDays, Check, ChevronDown, Copy, FileOutput, Files, GitBranch, Inbox, ListFilter, LoaderCircle, Map as MapIcon, Maximize, Minus, Play, Plus, Send, Sparkles, Split, Trash2, Undo2, Workflow as WorkflowIcon, X, LayoutGrid, MoreHorizontal } from "lucide-react";
 import ReactFlow, { Background, BaseEdge, EdgeLabelRenderer, getBezierPath, Handle, MarkerType, MiniMap, NodeToolbar, Position, ReactFlowProvider, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, getRectOfNodes, getViewportForBounds, type Connection, type NodeDimensionChange, type EdgeProps, type NodeProps, type OnConnectStartParams, type Viewport } from "reactflow";
 import "reactflow/dist/style.css";
 
 import { useAdminLocale } from "@/lib/admin-locale";
 import { workflowRequest } from "@/lib/team-workflow";
 import { Button } from "@/components/ui/Button";
-import { acceptedInputs, arrangeSteps, artifactFormats, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
+import { conditionScopes, acceptedInputs, arrangeSteps, branchName, canAddStep, channelSelection, connectionBlocker, conditionMinimum, conditionOutcomeName, initialDefinition, maxWorkflowNodes, newStep, nodeBranchName, nodeOutputs, parseDelivery, parseIntegrations, parseChannels, parseRooms, parseRun, runLabel, runTone, parseScopes, parseRecentRuns, parseWorkflow, previewBlocker, publishedSelection, selectedChannel, selectionReady, stepNumber, upstreamBranchNodes, type ConnectionBlocker, type Definition, type MessageKey, type SourceSelection, type WorkflowActivity, type RunNodeProgress, type Step, type StepKind, type StepResult, type Workflow, type WorkflowScope } from "./model";
 import { ChoiceSettings } from "./ChoiceSettings";
 import { ConditionSettings } from "./ConditionSettings";
 import { NextNodeField, RouteCard, type NodeRouting } from "./NodeRoutes";
 
-import { ArtifactDownloads, ArtifactHistory } from "./Artifacts";
+import { ArtifactDownloads, ArtifactHistory, ReportSettings } from "./Artifacts";
 import { AuditHistory, WorkerHealth } from "./Operations";
+import { WindowSettings, periodLabel, windowLabel } from "./WindowSettings";
+import { IncidentQueue } from "./IncidentQueue";
+import { SimulationSettings, SimulationResults } from "./Simulation";
+import { BusinessQueue, RunProposals, ExtractionSettings } from "./BusinessReview";
+import { ProcessingSettings } from "./ProcessingSettings";
 import { ScheduleSettings, type ScheduleStatus } from "./ScheduleSettings";
 import { WorkspaceDestinations } from "./WorkspaceDestinations";
 import { channelTypeName, publishBlockerCopy, useSourcePreview, WorkspaceSourcePicker, type PreviewState } from "./SourcePicker";
@@ -75,6 +80,7 @@ function statusCopy(status: CanvasStatus, tr: Translate) {
 
 const stepIcons = {
   manual: Play, source: Inbox, window: CalendarDays, keyword: ListFilter, semantic: Sparkles,
+  extract: Sparkles, split: Split, merge: Merge, loop: Repeat, wait: Timer, stop: CircleStop, table: Table2,
   choice: Split, condition: GitBranch, summary: FileOutput, action: Send, artifacts: Files,
 } satisfies Record<StepKind, typeof Play>;
 
@@ -119,6 +125,18 @@ function FlowStep({ id, data, selected }: NodeProps<{
 
 type Translate = (th: string, en: string) => string;
 
+function exportLimitMessage(reason: unknown, tr: Translate) {
+  switch (reason) {
+    case "header": return tr("ลดหัวรายงานให้เหลือไม่เกิน 300 ตัวอักษรหลังแทนค่า", "Shorten the expanded header to 300 characters.");
+    case "footer": return tr("ลดท้ายรายงานให้เหลือไม่เกิน 180 ตัวอักษรหลังแทนค่า", "Shorten the expanded footer to 180 characters.");
+    case "cell": return tr("ลดข้อความในเซลล์ให้ไม่เกิน 32,767 ตัวอักษร", "Shorten cell text to 32,767 characters.");
+    case "rows": return tr("เกิน 3,000 แถว ลองลดช่วงเวลา", "Over 3,000 rows. Shorten the period.");
+    case "pages": return tr("เกิน 100 หน้า ลองลดช่วงเวลา", "Over 100 pages. Shorten the period.");
+    case "bytes": return tr("ไฟล์เกิน 1 MiB ลองลดช่วงเวลา", "File exceeds 1 MiB. Shorten the period.");
+    default: return tr("เกินขีดจำกัดการส่งออก", "Export limit exceeded.");
+  }
+}
+
 function stepName(kind: StepKind, tr: Translate) {
   switch (kind) {
     case "manual": return tr("รันด้วยตนเอง", "Manual trigger");
@@ -128,6 +146,13 @@ function stepName(kind: StepKind, tr: Translate) {
     case "semantic": return tr("ถาม AI", "Ask AI");
     case "choice": return tr("ให้ AI จัดกลุ่ม", "Choice");
     case "condition": return "If/Else";
+    case "table": return tr("ตารางคำนวณ","Table");
+    case "extract": return tr("สกัดข้อมูลธุรกิจ","Extract business data");
+    case "split": return tr("แยกข้อมูล","Split");
+    case "merge": return tr("รวมกิ่ง","Merge");
+    case "loop": return tr("วนทีละชุด","Batch loop");
+    case "wait": return tr("หน่วงเวลา","Wait");
+    case "stop": return tr("จบกิ่ง","Stop");
     case "summary": return tr("สรุปด้วย AI", "LLM Summary");
     case "action": return tr("ส่งรายงาน", "Action");
     case "artifacts": return tr("บันทึกเป็นไฟล์", "Artifacts");
@@ -137,12 +162,19 @@ function stepName(kind: StepKind, tr: Translate) {
 function stepPurpose(kind: StepKind, tr: Translate) {
   switch (kind) {
     case "manual": return tr("เริ่ม workflow เมื่อกดรัน", "Starts when you press Run");
-    case "source": return tr("เลือกช่องทาง LINE ที่จะอ่านบทสนทนา", "Picks the LINE channel to read");
-    case "window": return tr("กำหนดช่วงเวลาย้อนหลัง", "Sets how far back to look");
+    case "source": return tr("เลือกแหล่งบทสนทนา", "Select conversation sources");
+    case "window": return tr("เลือกช่วงข้อมูล", "Select the data window");
     case "keyword": return tr("คัดเฉพาะข้อความที่มีคำที่กำหนด", "Keeps messages with chosen words");
     case "semantic": return tr("ให้ AI ตอบว่าบทสนทนาตรงเกณฑ์หรือไม่", "AI answers whether a conversation meets your criterion");
     case "choice": return tr("ให้ AI แยกบทสนทนาเป็นหลายกลุ่ม", "AI sorts conversations into groups");
     case "condition": return tr("แยกทางตามกฎ เช่น จำนวนข้อความหรือคำค้น", "Branches on rules like message count or keywords");
+    case "table": return tr("จัดกลุ่มและคำนวณ","Group and aggregate");
+    case "extract": return tr("วิเคราะห์ข้อความลูกค้าด้วย AI","Analyze customer messages with AI");
+    case "split": return tr("แยกตามผู้ส่งหรือทำสำเนา","Separate senders or copy");
+    case "merge": return tr("รวมข้อความไม่ซ้ำ","Union of inputs");
+    case "loop": return tr("หยุดตามคำค้นหรือเมื่อข้อมูลหมด","Stop at a keyword or end of input");
+    case "wait": return tr("พักก่อนทำขั้นต่อไป","Delay the next step");
+    case "stop": return tr("หยุดเฉพาะกิ่งนี้","End this path");
     case "summary": return tr("ให้ AI สรุปบทสนทนาเป็นรายงาน", "AI writes a report from the conversations");
     case "action": return tr("ส่งรายงานไปยังระบบปลายทาง", "Sends the report to a Custom API");
     case "artifacts": return tr("บันทึกรายงานเป็นไฟล์", "Saves the report as files");
@@ -305,9 +337,10 @@ function issueCopy(issue: ReturnType<typeof workflowIssues>[number], tr: Transla
     case "connect": return issue.from
       ? tr(`เชื่อมจาก ${stepName(issue.from, tr)}`, `Connect from ${stepName(issue.from, tr)}`)
       : tr("ต่อขั้นนี้เข้ากับขั้นก่อนหน้า", "Connect to the workflow");
-    case "channel": return tr("เลือกช่องทาง LINE", "Select a LINE channel");
+    case "channel": return tr("เลือกช่องทาง", "Select a channel");
     case "selection": return tr("เลือกสิ่งที่ Source จะอ่านให้ครบ", "Finish choosing what the Source reads");
     case "rule": return tr("พิมพ์คำถามที่ให้ AI ตอบ", "Enter a semantic criterion");
+    case "merge_inputs": return tr("ต่ออย่างน้อยสองกิ่งเข้าจุดรวม", "Connect at least two inputs to Merge");
     case "integration": return tr("เลือกระบบปลายทาง", "Select a Custom API destination");
     case "formats": return tr("เลือกอย่างน้อยหนึ่งรูปแบบไฟล์", "Select at least one file format");
     case "keywords": return tr("ใช้ไม่เกิน 10 คำค้น คำละ 100 ตัวอักษร", "Use up to 10 keywords, 100 characters each");
@@ -335,9 +368,9 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
       const name = source && branch ? ` "${nodeBranchName(source, branch, tr)}"` : "";
       return tr(`ทางออก${name}ของ ${from} ต่อไปที่อื่นอยู่แล้ว ลบเส้นเดิมก่อน`, `The${name} output of ${from} is already connected. Remove that line first.`);
     }
-    case "action_input": return tr(`ขั้นตอน "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of LLM Summary.`);
-    case "artifacts_input": return tr(`ขั้นตอน "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของ "สรุปด้วย AI" เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of LLM Summary.`);
-    case "summary_output": return tr(`"สรุปด้วย AI" ส่งต่อได้เฉพาะ "ส่งรายงาน" และ "บันทึกเป็นไฟล์"`, "LLM Summary only connects to Action and Artifacts.");
+    case "action_input": return tr(`ขั้นตอน "ส่งรายงาน" รับได้จากทางออก "${branchName("success", tr)}" ของตารางหรือสรุป AI เท่านั้น`, `Action only accepts the "${branchName("success", tr)}" output of Table or LLM Summary.`);
+    case "artifacts_input": return tr(`ขั้นตอน "บันทึกเป็นไฟล์" รับได้จากทางออก "${branchName("artifacts", tr)}" ของตารางหรือสรุป AI เท่านั้น`, `Artifacts only accepts the "${branchName("artifacts", tr)}" output of Table or LLM Summary.`);
+    case "summary_output": return tr("ต่อรายงานเข้ากับปลายทางหรือไฟล์เท่านั้น", "Reports only connect to Action and Artifacts.");
     case "cycle": return tr("เส้นนี้จะทำให้ flow วนกลับมาที่เดิม", "This line would make the flow loop back on itself.");
     case "keyword_first": return tr("flow นี้มีคำค้นอยู่ ช่วงเวลาจึงต้องต่อกับคำค้นก่อน", "This flow has a Keyword node, so Time range must connect to it first.");
     case "order": return tr(`${from} ต่อได้เฉพาะ ${kindList(blocker.expected, tr)}`, `${from} can only connect to ${kindList(blocker.expected, tr)}.`);
@@ -345,12 +378,12 @@ function blockerCopy(blocker: ConnectionBlocker, source: Step | undefined, targe
 }
 
 function acceptedOutputs(source: Step, branch: string | null): StepKind[] {
-  if (source.kind === "summary") return branch === "artifacts" ? ["artifacts"] : branch === "success" ? ["action"] : ["action", "artifacts"];
+  if (source.kind === "summary" || source.kind === "table") return branch === "artifacts" ? ["artifacts"] : branch === "success" ? ["action"] : ["action", "artifacts"];
   return (Object.keys(acceptedInputs) as StepKind[]).filter(kind => kind !== "action" && kind !== "artifacts" && acceptedInputs[kind].includes(source.kind));
 }
 
 const nodeGroups: StepKind[][] = [
-  ["manual", "source"], ["window", "keyword", "semantic", "choice", "condition"], ["summary", "action", "artifacts"],
+  ["manual", "source"], ["window", "keyword", "semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop"], ["table", "summary", "action", "artifacts"],
 ];
 
 type RunOutput = ReturnType<typeof parseRun>;
@@ -361,6 +394,7 @@ function Coverage({ coverage, tr }: { coverage: RunOutput["logic"][number]["cove
     budget: tr("เกินเวลา/จำนวนครั้ง", "AI limit reached"),
     context: tr("ข้อความไม่ครบหรือยาวเกิน", "Missing or truncated text"),
     model_error: tr("AI ขัดข้อง", "AI error"),
+    missing_identity_or_field: tr("ขาดรหัสหรือข้อมูลสำหรับประเมิน", "Missing identity or field"),
     no_permission: tr("ไม่มีสิทธิ์อ่านบัญชี", "No access to the account"),
     inactive: tr("บัญชีหยุดใช้งาน", "Account inactive"),
     not_found: tr("ไม่พบบัญชี", "Account not found"),
@@ -391,6 +425,23 @@ function SummaryOutput({ result, messages, tr, hasCoverage }: {
     };
     return <p role="status" className="text-sm text-fg-2">{copy[result.status]}</p>;
   }
+  if (result.rows) return <div className="max-h-80 overflow-auto">
+    <table className="w-full text-start text-sm">
+      <thead className="sticky top-0 bg-surface"><tr>
+        <th className="text-start">{tr("กลุ่ม","Group")}</th>
+        <th className="text-end">{result.metric} ({result.field})</th>
+        <th className="text-end">{tr("หลักฐาน","Evidence")}</th>
+      </tr></thead>
+      <tbody>{result.rows.map((row,index) => <tr key={row.group} className="border-t border-border">
+        <td className="break-all py-2">{row.group}</td><td className="text-end tabular-nums">{row.value}</td>
+        <td className="text-end">{result.points[index]?.ids.map((key,i) => {
+          const message = messages.find(m => m.id === key);
+          return message && <Link className="px-1 text-brand underline" key={key} href={message.href}
+            aria-label={tr("เปิดข้อความ ","Open message ")+key}>{i+1}</Link>;
+        })}</td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
   return <>
     <ul className="grid gap-3">
       {result.points.map((point, index) => <li className="grid gap-1 text-sm" key={index}>
@@ -610,7 +661,7 @@ function KeywordSettings({ step, update, tr }: { step: Extract<Step, { kind: "ke
       <select className={control} value={step.match}
         onChange={event => update({ ...step, match: event.target.value === "all" ? "all" : "any" })}>
         <option value="any">{tr("อย่างน้อยหนึ่งคำ", "Any keyword")}</option>
-        <option value="all">{tr("ทุกคำ", "All keywords")}</option>
+        <option value="all">{tr("ทุกคำในข้อความเดียว", "All keywords in one message")}</option>
       </select>
     </label>
   </>;
@@ -641,8 +692,8 @@ function ActivitySummary({ activity, locale, tr }: { activity: WorkflowActivity;
   </span>;
 }
 
-function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
-  initialReviews: boolean; initial: Workflow | null; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
+function Editor({ initialHistory, initialReviews, initial, channels, onBack, onSaved, tr, locale, scope, workspaceName, canManageDestinations }: {
+  initialHistory: boolean; initialReviews: boolean; initial: Workflow | null; channels: ReturnType<typeof parseChannels>; scope?: WorkflowScope; workspaceName?: string;
   canManageDestinations: boolean;
   onBack: () => void; onSaved: (workflow: Workflow) => void; tr: Translate; locale: string;
 }) {
@@ -655,7 +706,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const [definition, setDefinition] = useState(initial?.definition ?? emptyDefinition);
   const [nodeDimensions, setNodeDimensions] = useState<Partial<Record<string, NonNullable<NodeDimensionChange["dimensions"]>>>>({});
   const [selected, setSelected] = useState<string | null>(null);
-  const [panel, setPanel] = useState<"editor" | "runs" | "files">("editor");
+  const [panel, setPanel] = useState<"editor" | "runs" | "files">(initialHistory?"runs":"editor");
   const [showMap, setShowMap] = useState(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
@@ -718,6 +769,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const [error, setError] = useState("");
   const step = definition.nodes.find(node => node.id === selected);
   const dirty = !saved || name !== saved.name || JSON.stringify(definition) !== JSON.stringify(saved.definition);
+  const changedDataset = saved?.definition.nodes.some(old =>
+    old.kind === "condition" && old.scope === "dataset" && definition.nodes.some(node =>
+      node.id === old.id && node.kind === "condition" && node.scope !== "dataset"));
   const visibleExecution = dirty && execution?.phase !== "running" ? null : execution;
   // Step results belong to one saved revision; saving an edit leaves them behind.
   const revisionKey = saved ? `${saved.id}:${saved.revision}` : "";
@@ -726,9 +780,10 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   const sourceNode = definition.nodes.find(node => node.kind === "source");
   const workspaceSelection = scope && sourceNode?.kind === "source" ? sourceNode.selection : null;
   const sourcePreview = useSourcePreview(scope?.workspaceId, workspaceSelection);
+  const checkingSources = dirty && sourcePreview?.status === "loading";
   const canRun = name.trim().length > 0 && issues.length === 0;
   const setupCount = issues.length + (name.trim() ? 0 : 1);
-  const needsSummary = canAddStep(definition.nodes, "summary") && !definition.nodes.some(node => node.kind === "summary");
+  const needsSummary = canAddStep(definition.nodes, "summary") && !definition.nodes.some(node => node.kind === "summary" || node.kind === "table");
   const [setupOpen, setSetupOpen] = useState(false);
   const [sheetTall, setSheetTall] = useState(false);
   const nameField = useRef<HTMLInputElement>(null);
@@ -785,7 +840,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
 
   const needsIntegrationList = definition.nodes.some(item => item.kind === "action");
   const [integrationReload, setIntegrationReload] = useState(0);
-  const integrationQuery = scope ? `?workspace_id=${scope.workspaceId}&channel_id=${scope.channelId}` : "";
+  const integrationQuery = scope
+    ? `?workspace_id=${scope.workspaceId}` + (scope.channelId === null ? "" : `&channel_id=${scope.channelId}`)
+    : "";
   const integrationKey = `${integrationQuery}#${integrationReload}`;
   // The empty-list advice waits for the list that matches the current channel and reload.
   const [loadedIntegrations, setLoadedIntegrations] = useState("");
@@ -820,7 +877,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         ...(downstream ? [{ ...downstream, source: node.id }] : [])];
     } else if (kind === "action" || kind === "artifacts") {
       const branch = kind === "action" ? "success" : "artifacts";
-      const summaries = graph.nodes.filter(item => item.kind === "summary"
+      const summaries = graph.nodes.filter(item => (item.kind === "summary" || item.kind === "table")
         && !edges.some(edge => edge.source === item.id && edge.branch === branch));
       const summary = summaries.find(item => item.id === selected) ?? (summaries.length === 1 ? summaries[0] : undefined);
       if (summary) edges = [...edges, { source: summary.id, target: node.id, branch }];
@@ -903,7 +960,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
     if (busy) return;
     setSelectedEdge(null);
     changeUndoably(ids.size === 1 ? tr("ลบเส้นแล้ว", "Line removed") : tr(`ลบ ${ids.size} เส้นแล้ว`, `${ids.size} lines removed`), graph => {
-      const edges = graph.edges.filter(edge => !ids.has(`${edge.source}:${edge.target}`));
+      const edges = graph.edges.filter(edge => !ids.has(`${edge.source}:${edge.branch ?? ""}:${edge.target}`));
       return edges.length === graph.edges.length ? graph : { ...graph, edges };
     });
   }
@@ -972,6 +1029,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
   }
 
   function stepActions(item: Step) {
+    const wholeOrderRun = definition.nodes.some(n=>n.kind==="table" && n.field.startsWith("order_")) ||
+      (item.kind==="condition" && item.scope==="order");
     return <>
       <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy} onClick={removeSelected}
         aria-label={tr("ลบขั้นตอน", "Delete node")} title={tr("ลบขั้นตอน", "Delete node")}><Trash2 aria-hidden /></Button>
@@ -979,8 +1038,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         <Button variant="ghost" size="icon" data-viewer-action-bypass={!!scope} disabled={busy || !!duplicateBlocked}
           onClick={() => duplicateNode(item)} aria-label={tr("ทำสำเนา", "Duplicate")} title={tr("ทำสำเนา", "Duplicate")}><Copy aria-hidden /></Button>
       </span>
-      <span title={item.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
-        <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || item.kind === "artifacts"}
+      <span title={wholeOrderRun ? tr("รันทั้งกราฟเพื่อคำนวณยอดที่อนุมัติ","Run the whole graph for approved orders") : item.kind === "merge" ? tr("รันทั้งกราฟเพื่อรวมกิ่ง","Run the full graph to merge") : item.kind === "artifacts" ? tr("รันทั้ง workflow เพื่อสร้างไฟล์", "Run the whole workflow to build files") : undefined}>
+        <Button variant="outline" className="h-9 px-3" data-viewer-action-bypass={!!scope} disabled={busy || wholeOrderRun || item.kind === "artifacts" || item.kind === "merge"}
           onClick={() => requestStep(item.id)} aria-label={tr("รันขั้นนี้", "Run step")} title={tr("รันขั้นนี้", "Run step")}>
           {selectedStep?.phase === "running" ? <LoaderCircle className="motion-safe:animate-spin" aria-hidden /> : <Play aria-hidden />}
           {tr("รันขั้นนี้", "Run step")}
@@ -1095,20 +1154,24 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         status: stepState?.phase === "running" ? "running" : stepResult?.progress.status
           ?? visibleExecution?.nodes.get(item.id)?.status ?? (visibleExecution ? "pending" : undefined),
         roomCounts: stepLogic ? Object.fromEntries(stepLogic.branches.map(branch => [branch.key, branch.rooms])) : undefined,
-        detail: item.kind === "window" ? tr(`ย้อนหลัง ${item.days} วัน`, `Last ${item.days} ${item.days === 1 ? "day" : "days"}`)
+        detail: item.kind === "window" ? periodLabel(item, tr)
           : item.kind === "source" ? sourceDetail(item, channels, tr)
           : item.kind === "keyword" ? item.words.join(", ")
+          : item.kind === "table" ? `${item.metric}(${item.field}) · ${item.group_by}`
           : item.kind === "semantic" ? item.rule
           : minimum !== null ? tr(`อย่างน้อย ${minimum} ข้อความ`, `At least ${minimum} messages`)
-          : item.kind === "condition" && item.conditions ? `${item.conditions.rules.length} ${tr("เงื่อนไข", item.conditions.rules.length === 1 ? "condition" : "conditions")}${item.conditions.rules.length > 1 ? ` · ${item.conditions.operator === "all" ? "AND" : "OR"}` : ""}` : "",
+          : item.kind === "condition" && item.conditions ? `${item.conditions.rules.length} ${tr("เงื่อนไข", item.conditions.rules.length === 1 ? "condition" : "conditions")}${item.conditions.rules.length > 1 ? ` · ${item.conditions.operator === "all" ? "AND" : item.conditions.operator === "switch" ? "Switch" : "OR"}` : ""}` : "",
       },
     };
   });
   const actionStep = definition.nodes.find(node => node.kind === "action");
   const destination = integrations.find(item => item.id === actionStep?.integration_id && item.version === actionStep.integration_version);
   const incoming = step && definition.edges.find(edge => edge.target === step.id);
-  const previous = incoming && definition.nodes.find(node => node.id === incoming.source);
-  const suggestedFrom = step && !incoming ? definition.nodes.flatMap(node => {
+  const inputs = definition.edges.filter(edge => edge.target === step?.id).flatMap(edge => {
+    const node = definition.nodes.find(item => item.id === edge.source);
+    return node ? [{ node, branch: edge.branch }] : [];
+  });
+  const suggestedFrom = step && (!incoming || step.kind === "merge") ? definition.nodes.flatMap(node => {
     const branches = nodeOutputs(node);
     return (branches?.length ? branches : [null]).flatMap(handle =>
       canConnect({ source: node.id, target: step.id, sourceHandle: handle }) ? [{ node, handle }] : [],
@@ -1170,8 +1233,8 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         </span>
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
-        {saved && <ScheduleSettings initialReviews={initialReviews} key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
-          scoped={!!scope} disabled={busy || dirty} hasAction={!!actionStep} destination={destination?.name}
+        {saved && <ScheduleSettings windowStep={definition.nodes.find(n => n.kind === "window")} initialReviews={initialReviews} key={`${saved.id}:${saved.revision}`} workflowId={saved.id} revision={saved.revision}
+          scoped={!!scope} disabled={busy || dirty} hasAction={!!actionStep && !actionStep.simulation?.length} destination={destination?.name}
           date={date} locale={locale} tr={tr} onStatus={setScheduleStatus}
           onRun={id => {
             setError("");
@@ -1181,8 +1244,11 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
               setPanel("runs");
             }).catch(() => setError(tr("เปิดผลรอบตามเวลาไม่สำเร็จ", "Could not open the scheduled run.")));
           }} />}
-        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" variant="outline" disabled={busy || !dirty || !name.trim() || choiceInvalid} onClick={() => void submit(false)}>{tr("บันทึกฉบับร่าง", "Save draft")}</Button>
-        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" disabled={busy || !canRun} onClick={() => void submit(true)}><Play aria-hidden />
+        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" variant="outline" disabled={busy || checkingSources || !dirty || !name.trim() || choiceInvalid} onClick={() => void submit(false)}>
+          {checkingSources && <LoaderCircle aria-hidden className="animate-spin" />}
+          {tr("บันทึกฉบับร่าง", "Save draft")}
+        </Button>
+        <Button data-viewer-action-bypass={!!scope} className="h-9 px-2.5 sm:px-3.5" disabled={busy || checkingSources || !canRun} onClick={() => void submit(true)}><Play aria-hidden />
           {dirty ? tr("บันทึกและรัน", "Save & run") : tr("รันตอนนี้", "Run now")}
         </Button>
       </div>
@@ -1191,7 +1257,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
       <p className="me-auto text-sm">{tr("ต้องการเก็บการแก้ไขก่อนกลับหรือไม่?", "Save your changes before leaving?")}</p>
       <Button size="sm" variant="outline" onClick={() => setLeaving(false)}>{tr("แก้ต่อ", "Keep editing")}</Button>
       <Button size="sm" variant="outline" disabled={busy} onClick={onBack}>{tr("ทิ้งการแก้ไข", "Discard changes")}</Button>
-      <Button size="sm" data-viewer-action-bypass={!!scope} disabled={busy || !name.trim() || choiceInvalid} onClick={() => void submit(false, true)}>
+      <Button size="sm" data-viewer-action-bypass={!!scope} disabled={busy || checkingSources || !name.trim() || choiceInvalid} onClick={() => void submit(false, true)}>
         {tr("บันทึกแล้วกลับ", "Save and leave")}
       </Button>
     </div>}
@@ -1222,6 +1288,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
     </div>
     {message && <p role="status" className="px-3 py-1.5 text-sm text-fg-2 sm:px-4">{message}</p>}
     {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">{error}</p>}
+    {changedDataset && <p role="status" className="px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
+      {tr("เปลี่ยนจาก Dataset แล้ว ตรวจผลแยกกลุ่มก่อนบันทึกรุ่นใหม่", "Scope changed from Dataset. Review grouped results before saving a new revision.")}
+    </p>}
     {dirty && saved && (scheduleStatus === "active" || scheduleStatus === "unavailable" || scheduleStatus === "loading") &&
       <p role="status" className="px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
         {scheduleStatus === "active"
@@ -1300,7 +1369,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
               const traversed = source && target && target.status !== "skipped"
                 && (edge.branch === null || source.branches.includes(edge.branch));
               const color = traversed ? "var(--color-brand)" : "var(--text-secondary)";
-              const id = `${edge.source}:${edge.target}`;
+              const id = `${edge.source}:${edge.branch ?? ""}:${edge.target}`;
               return {
                 source: edge.source, target: edge.target, sourceHandle: edge.branch, id, type: "removable", selected: id === selectedEdge,
                 data: { label: tr("ลบเส้นนี้", "Remove this line"), disabled: busy, onRemove: () => removeEdge(id) },
@@ -1391,9 +1460,9 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         </div>
         <fieldset disabled={busy} aria-labelledby="convoflow-node-settings" className="grid min-h-0 min-w-0 content-start gap-3 overflow-y-auto overscroll-contain p-4 text-sm">
         {selectedIssue && <p className="text-xs text-amber-800 dark:text-amber-300">{issueCopy(selectedIssue, tr)}</p>}
-        {previous && <span className="rounded-md bg-muted px-2.5 py-2 text-xs text-fg-2">
-          {tr("รับจาก", "Input from")} <strong className="font-medium text-fg">{stepTitle(previous, tr)}</strong>{incoming?.branch ? ` · ${nodeBranchName(previous, incoming.branch, tr)}` : ""}
-        </span>}
+        {inputs.map(({ node, branch }) => <span key={`${node.id}:${branch}`} className="rounded-md bg-muted px-2.5 py-2 text-xs text-fg-2">
+          {tr("รับจาก", "Input from")} <strong className="font-medium text-fg">{stepTitle(node, tr)}</strong>{branch ? ` · ${nodeBranchName(node, branch, tr)}` : ""}
+        </span>)}
         {connectionGuide && <p className="text-xs text-fg-2">{connectionGuide}</p>}
         {suggestedFrom.slice(0, 4).map(({ node, handle }) => <Button key={`${node.id}:${handle}`} variant="outline" size="sm" className="h-auto min-h-7 whitespace-normal py-1" onClick={() => step && connect({
           source: node.id, target: step.id, sourceHandle: handle,
@@ -1401,11 +1470,7 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           {handle && ` · ${nodeBranchName(node, handle, tr)}`}</Button>)}
         {noInputReason && <p className="text-xs text-amber-800 dark:text-amber-300">{noInputReason}</p>}
         {step?.kind === "source" && <SourceSettings key={scope ? step.id : selectedChannel(step)?.channelId ?? "none"} step={step} update={update} channels={channels} tr={tr} scope={scope} preview={sourcePreview} />}
-        {step?.kind === "window" && <label className="grid gap-1">{tr("ย้อนหลัง", "Lookback")}
-          <select className={control} value={step.days} onChange={event => update({ ...step, days: event.target.value === "7" ? 7 : 1 })}>
-            <option value={1}>{tr("1 วัน", "1 day")}</option><option value={7}>{tr("7 วัน", "7 days")}</option>
-          </select>
-        </label>}
+        {step?.kind === "window" && <WindowSettings step={step} workflowId={dirty ? undefined : savedId} update={update} tr={tr} locale={locale} />}
         {step?.kind === "keyword" && <>
           <KeywordSettings key={step.id} step={step} update={update} tr={tr} />
           {!step.words.length && <p className="text-xs text-fg-2">{tr("ถ้าเว้นว่าง ข้อความทั้งหมดจะผ่านตัวกรองนี้", "With no keywords, all messages pass this filter.")}</p>}
@@ -1421,9 +1486,20 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
             nodes: previous.nodes.map(item => item.kind === "choice" && item.id === step.id ? { ...item, decision } : item),
             edges: removed ? previous.edges.filter(edge => edge.source !== step.id || edge.branch !== removed) : previous.edges,
           }))} tr={tr} />}
-        {step?.kind === "condition" && <ConditionSettings key={step.id} minimum={step.minimum} conditions={step.conditions}
+        {step?.kind === "condition" && <>
+          <label className="grid gap-1">{tr("ประเมินแยกตาม", "Evaluate per")}
+            <select className={control} value={step.scope} onChange={e => update({...step, scope:e.target.value as typeof step.scope})}>
+              {conditionScopes.map(scope => <option key={scope} value={scope}>
+                {tr({conversation:"ห้องสนทนา",message:"ข้อความ",customer:"ลูกค้าในบัญชี",channel:"บัญชีช่องทาง",dataset:"ข้อมูลทั้งชุด",order:"คำสั่งซื้อ"}[scope], scope)}
+              </option>)}
+            </select>
+          </label>
+          {step.scope === "dataset" && <p className="text-xs text-amber-700">{tr("รวมข้ามห้องและบัญชี ตรวจผลก่อนเปลี่ยนหน่วย", "Combines rooms and accounts. Review before changing scope.")}</p>}
+          <ConditionSettings linked={definition.edges.some(edge => edge.source === step.id)} key={step.id} minimum={step.minimum} conditions={step.conditions}
           upstream={upstreamBranchNodes(definition, step.id)} title={node => stepTitle(node, tr)}
-          onChange={conditions => update({ ...step, conditions })} tr={tr} />}
+          onChange={conditions => update({ ...step, conditions })} tr={tr} /></>}
+        {step?.kind === "extract" && <ExtractionSettings step={step} update={update} tr={tr} />}
+        {step && <ProcessingSettings step={step} update={update} tr={tr} linked={definition.edges.some(edge => edge.source === step.id)} />}
         {step?.kind === "summary" && <>
           <label className="grid gap-1">{tr("ภาษาของรายงาน", "Report language")}
             <select className={control} value={step.language} onChange={event => update({ ...step, language: event.target.value === "en" ? "en" : "th" })}>
@@ -1435,16 +1511,10 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           </label>
           <p className="text-xs text-fg-2">{tr("ตอนรัน ระบบส่งข้อความในกิ่งนี้ให้ LLM ที่ตั้งค่าไว้", "Runs send this branch’s text to the configured LLM.")}</p>
         </>}
-        {step?.kind === "artifacts" && <fieldset className="grid gap-2">
-          <legend className="font-medium">{tr("รูปแบบไฟล์", "File formats")}</legend>
-          {artifactFormats.map(format => <label key={format} className="flex w-fit items-center gap-2">
-            <input type="checkbox" checked={step.formats.includes(format)} onChange={event => update({
-              ...step, formats: event.target.checked ? [...step.formats, format] : step.formats.filter(item => item !== format),
-            })} />
-            {format.toUpperCase()}
-          </label>)}
-        </fieldset>}
-        {step?.kind === "action" && <>
+        {step?.kind === "artifacts" && <ReportSettings step={step} update={update} tr={tr}
+          hasTable={definition.edges.some(edge=>edge.target===step.id && definition.nodes.some(n=>n.id===edge.source && n.kind==="table"))}/>}
+        {step?.kind === "action" && scope && <SimulationSettings key={integrationQuery} query={integrationQuery} step={step} update={update} tr={tr}/>}
+        {step?.kind === "action" && !step.simulation?.length && <>
           <label className="grid gap-1">{tr("ระบบปลายทาง", "Custom API destination")}
             <select className={control} value={integrations.find(item => item.id === step.integration_id && item.version === step.integration_version)?.id ?? ""}
               onChange={event => {
@@ -1502,14 +1572,20 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
         }}>{tr("ดูสถานะบน Canvas", "View execution on canvas")}</Button>}
       </div>
       {oldRun && <p className="text-sm text-fg-2">{tr("ผลนี้มาจาก Workflow ฉบับที่ระบุด้านล่าง", "This result belongs to the revision shown below.")}</p>}
-      <p className="text-sm text-fg-2">{lastRun.channel} · {tr(`พบ ${lastRun.count} ข้อความ`, `${lastRun.count} matching messages`)} · {date(lastRun.at)}</p>
-      <p className="text-xs text-fg-2">{date(lastRun.startAt)} – {date(lastRun.at)} · {tr("ฉบับ", "Revision")} {lastRun.revision}</p>
-      {lastRun.messages.length < lastRun.count && <p className="text-xs text-fg-2">{tr(`แสดงตัวอย่าง ${lastRun.messages.length} จาก ${lastRun.count} ข้อความ`, `Previewing ${lastRun.messages.length} of ${lastRun.count} messages`)}</p>}
+      <p className="text-sm text-fg-2">{lastRun.channel} · {lastRun.orders ? tr(`${lastRun.count} คำสั่งซื้อ`,`${lastRun.count} orders`) : tr(`พบ ${lastRun.count} ข้อความ`, `${lastRun.count} matching messages`)} · {date(lastRun.at)}</p>
+      <p className="text-xs text-fg-2">{windowLabel(lastRun.startAt, lastRun.endAt, lastRun.timezone, locale)} · {tr("ฉบับ", "Revision")} {lastRun.revision}</p>
+      {!lastRun.orders && lastRun.messages.length < lastRun.count && <p className="text-xs text-fg-2">{tr(`แสดงตัวอย่าง ${lastRun.messages.length} จาก ${lastRun.count} ข้อความ`, `Previewing ${lastRun.messages.length} of ${lastRun.count} messages`)}</p>}
       {lastRun.logic.length > 0 && <div className="grid gap-2">
         {lastRun.logic.map(node => <div key={node.id} className="grid gap-1 rounded-lg border border-border p-2">
           <h3 className="text-sm font-semibold">{stepTitle(node, tr)} {node.skipped && <span className="text-fg-2">{tr("· ข้าม", "· Skipped")}</span>}</h3>
           <Coverage coverage={node.coverage} tr={tr} />
-          {node.action && saved && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
+          {node.action?.simulation && saved && !node.action.fields && <p role="status">
+            {tr("เปิดผลจำลองไม่ได้ เนื่องจากข้อมูลต้นทางไม่พร้อม", "Simulation results unavailable. Check source access.")}
+          </p>}
+          {node.action?.simulation && node.action.fields && saved &&
+            <SimulationResults initial={node.action.simulation} key={lastRun.id + JSON.stringify(node.action.simulation)} path={`${base}/workflows/${saved.id}/runs/${lastRun.id}`}
+              enabled={lastRun.status==="succeeded" && !dirty && saved.revision===lastRun.revision && !!node.action.fields} tr={tr}/>}
+          {node.action && saved && !node.action.simulation && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
             allowed={lastRun.status === "succeeded" && !dirty && !!destination && saved.revision === lastRun.revision}
             send={async () => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, { method: "POST" }))} />}
           {node.artifacts?.status === "incomplete" && <p role="status" className="text-sm text-fg-2">
@@ -1520,16 +1596,22 @@ function Editor({ initialReviews, initial, channels, onBack, onSaved, tr, locale
           </p>}
           {node.artifacts?.files.length && saved ? <ArtifactDownloads
             workflowId={saved.id} runId={lastRun.id} files={node.artifacts.files} tr={tr} /> : null}
-          {!!node.artifacts?.failed.length && <p role="status" className="text-sm text-red-600">
-            {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.map(format => format.toUpperCase()).join(", ")}
+          {!!node.artifacts?.failed.some(f=>!node.artifacts?.oversized.includes(f)) && <p role="status" className="text-sm text-red-600">
+            {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.filter(f=>!node.artifacts?.oversized.includes(f)).map(format => format.toUpperCase()).join(", ")}
           </p>}
+          {node.artifacts?.issues.map(({format, reason}) => <p key={format} role="alert" className="text-sm text-red-600">
+            {format.toUpperCase()} · {exportLimitMessage(reason, tr)}
+          </p>)}
+          {!!node.proposals.length && <RunProposals key={`${lastRun.id}-${node.id}`} items={node.proposals} tr={tr}
+            path={scope && saved && !oldRun ? `${base}/workflows/${saved.id}/runs/${lastRun.id}/proposals/${node.id}` : null} />}
           {node.summary && <SummaryOutput hasCoverage={!!node.coverage} result={node.summary} messages={lastRun.messages} tr={tr} />}
+          {node.scope && <span className="text-xs text-fg-2">{tr("หน่วย", "Scope")} · {node.scope}</span>}
           {!node.skipped && node.branches.length > 0 && <div className="flex flex-wrap gap-2">
             {node.branches.map(outcome => <Button key={outcome.key} size="sm" disabled={!outcome.selected}
               variant={branchFilter?.node === node.id && branchFilter.branch === outcome.key ? "primary" : "outline"}
               onClick={() => setBranchFilter({ node: node.id, branch: outcome.key, ids: outcome.ids })}>
               {outcome.label ?? (node.conditionGroup ? conditionOutcomeName(outcome.key, tr) : branchName(outcome.key, tr))}
-              {" · "}{tr(`${outcome.rooms} ห้อง`, `${outcome.rooms} ${outcome.rooms === 1 ? "conversation" : "conversations"}`)}
+              {" · "}{lastRun.orders ? tr(`${outcome.count} คำสั่งซื้อ`,`${outcome.count} orders`) : node.scope === "message" ? tr(`${outcome.count} ข้อความ`, `${outcome.count} messages`) : tr(`${outcome.rooms} ห้อง`, `${outcome.rooms} ${outcome.rooms === 1 ? "conversation" : "conversations"}`)}
             </Button>)}
           </div>}
         </div>)}
@@ -1562,6 +1644,8 @@ export default function ConvoFlowPage() {
   const [initialReviews, setInitialReviews] = useState(false);
   const [listStale, setListStale] = useState(false);
   const [active, setActive] = useState<Workflow | "new" | null>(null);
+  const [initialHistory,setInitialHistory] = useState(false);
+  const historyChecked = useRef(false);
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState<number | null>(null);
@@ -1592,16 +1676,26 @@ export default function ConvoFlowPage() {
     ]).then(([list, sources]) => {
       if (abort.signal.aborted) return;
       if (!Array.isArray(list)) throw new Error("Invalid workflow list");
-      setWorkflows(list.map(parseWorkflow));
+      const workflows = list.map(parseWorkflow);
+      setWorkflows(workflows);
       setListStale(false);
+      if (!historyChecked.current) {
+        historyChecked.current = true;
+        const params = new URLSearchParams(window.location.search);
+        const requested = workflows.find(w=>String(w.id)===params.get("history"));
+        if (requested && selectedScope===(params.get("workspace")??"personal")) {
+          setInitialHistory(true);
+          setActive(requested);
+        }
+      }
       const loaded = parseChannels(sources);
       setChannels(loaded);
-      // With a single channel there is nothing to choose.
-      if (selectedScope !== "personal" && loaded.length === 1) setCreateChannel(String(loaded[0].id));
+      if (workspace?.canManageDestinations) setCreateChannel("workspace");
+      else if (workspace && loaded.length === 1) setCreateChannel(String(loaded[0].id));
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [selectedScope, listVersion]);
+  }, [selectedScope, listVersion, workspace]);
 
   useEffect(() => {
     if (!selectedScope || loading || failed || active || deleting !== null) return;
@@ -1644,12 +1738,13 @@ export default function ConvoFlowPage() {
     } finally { setDeleting(null); }
   }
 
-  const needsChannel = !!workspace && !createChannel && !loading && !failed;
+  const delegatedChannel = createChannel === "workspace" ? null : Number(createChannel);
+  const needsChannel = !!workspace && (!createChannel || !channels.length) && !loading && !failed;
 
-  if (active) return <Editor initialReviews={initialReviews} initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
-    scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: Number(createChannel) } : undefined) : active.scope}
+  if (active) return <Editor initialHistory={initialHistory} initialReviews={initialReviews} initial={active === "new" ? null : active} channels={channels} tr={tr} locale={locale}
+    scope={active === "new" ? (workspace && createChannel ? { workspaceId: workspace.id, channelId: delegatedChannel } : undefined) : active.scope}
     workspaceName={workspace?.name} canManageDestinations={!!workspace?.canManageDestinations}
-    onBack={() => { setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
+    onBack={() => { setInitialHistory(false); setInitialReviews(false); setActive(null); setListVersion(version => version + 1); }}
     onSaved={workflow => setWorkflows(previous => [workflow, ...previous.filter(item => item.id !== workflow.id)])} />;
 
   return <section className="grid min-w-0 gap-4 p-4 sm:p-6 lg:p-8">
@@ -1657,8 +1752,8 @@ export default function ConvoFlowPage() {
       <h1 className="flex items-center gap-2 text-2xl font-semibold"><WorkflowIcon aria-hidden />ConvoFlow</h1>
       {selectedScope && <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
         {needsChannel && <p id="convoflow-create-reason" className="text-sm text-fg-2">
-          {channels.length ? tr("เลือกช่องทาง LINE ด้านล่างก่อนสร้าง", "Pick a LINE channel below first.")
-            : tr("พื้นที่นี้ยังไม่มีช่องทาง LINE ที่เปิดใช้", "This workspace has no enabled LINE channel yet.")}</p>}
+          {channels.length ? tr("เลือกช่องทางก่อนสร้าง", "Pick a channel first.")
+            : tr("ยังไม่มีช่องทางที่พร้อมใช้งาน", "No active channels available.")}</p>}
         <Button data-viewer-action-bypass={!!workspace} aria-describedby={needsChannel ? "convoflow-create-reason" : undefined}
           disabled={loading || failed || deleting !== null || needsChannel}
           onClick={() => setActive("new")}><Plus size={16} />{tr("สร้าง Workflow", "Create workflow")}</Button>
@@ -1674,17 +1769,21 @@ export default function ConvoFlowPage() {
           {scopes.workspaces.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>
-      {workspace && <label className="grid min-w-0 gap-1 text-sm">{tr("ช่องทางสำหรับ Workflow ใหม่", "Channel for new workflow")}
+      {workspace && <label className="grid min-w-0 gap-1 text-sm">{tr("สิทธิ์จัดการ Workflow ใหม่", "Who can manage new workflows")}
         <select className={control} value={createChannel} disabled={loading || !channels.length}
           onChange={event => setCreateChannel(event.target.value)}>
-          <option value="">{channels.length || loading ? tr("เลือกช่องทาง LINE", "Select a LINE channel") : tr("ไม่มีช่องทางที่เปิดใช้", "No enabled channels")}</option>
-          {channels.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {workspace.canManageDestinations
+            ? <option value="workspace">{tr("เจ้าของพื้นที่เท่านั้น", "Workspace owner only")}</option>
+            : <option value="">{tr("เลือกช่องทาง", "Select a channel")}</option>}
+          {channels.map(item => <option key={item.id} value={item.id}>{tr(`เจ้าของและผู้จัดการ · ${item.name}`, `Owner and managers · ${item.name}`)}</option>)}
         </select>
       </label>}
       {workspace?.canManageDestinations && createChannel &&
         <WorkspaceDestinations key={`${workspace.id}:${createChannel}`} workspaceId={workspace.id}
-          channelId={Number(createChannel)} tr={tr} />}
+          channelId={delegatedChannel} tr={tr} />}
     </div>}
+    {workspace && <IncidentQueue key={"incidents-"+workspace.id} workspace={workspace.id} tr={tr}/> }
+    {workspace?.canManageDestinations && <BusinessQueue key={workspace.id} workspace={workspace.id} tr={tr} />}
     {selectedScope && !failed && <WorkerHealth key={selectedScope} scope={selectedScope} locale={locale} tr={tr} />}
     {listStale && <p role="alert" className="text-sm text-danger">{tr("อัปเดตรายการไม่สำเร็จ ข้อมูลอาจล้าสมัย", "Refresh failed. Status may be outdated.")}</p>}
     {deleteError && <p role="alert" className="text-sm text-danger">{deleteError}</p>}
@@ -1697,7 +1796,8 @@ export default function ConvoFlowPage() {
           <button disabled={deleting !== null} className="flex min-w-0 flex-1 flex-col items-start justify-between gap-2 px-3 py-3 text-start sm:flex-row sm:items-center hover:bg-hover" onClick={() => setActive(workflow)}>
             <span className="min-w-0 break-words font-medium">{workflow.name}
               {workflow.scope && <span className="block text-xs font-normal text-fg-2">
-                {channels.find(channel => channel.id === workflow.scope?.channelId)?.name ?? tr("ช่องทาง LINE ที่บันทึกไว้", "Saved LINE channel")}
+                {workflow.scope.channelId === null ? tr("เจ้าของพื้นที่เท่านั้น", "Workspace owner only")
+                  : channels.find(channel => channel.id === workflow.scope?.channelId)?.name ?? tr("ช่องทางที่บันทึกไว้", "Saved channel")}
               </span>}
             </span>
             {workflow.activity && <ActivitySummary activity={workflow.activity} locale={locale} tr={tr} />}

@@ -592,12 +592,18 @@ async def reply_with_agent(channel_id, thread_id, inbound, binding_generation, m
             ~select(LineAttachment.message_id).where(LineAttachment.message_id == HubLineMessage.id).exists(),
         ).order_by(HubLineMessage.id.desc()).limit(25)))
         context = [{"role": row.role, "content": row.text} for row in reversed(rows)]
-    async with asyncio.timeout(25):
-        if binding.workspace_team is None:
-            answer = await agent_reply(binding.team_id, context)
-        else:
-            answer = await reply_workspace_team(binding.workspace_team, context)
+    from app.convoflow_incidents import agent_signal
+    try:
+        async with asyncio.timeout(25):
+            if binding.workspace_team is None:
+                answer = await agent_reply(binding.team_id, context)
+            else:
+                answer = await reply_workspace_team(binding.workspace_team, context)
+    except Exception:
+        await asyncio.to_thread(agent_signal, get_db, channel_id, thread_id, inbound, "ai_failed")
+        raise
     if not (answer.text or answer.carousel):
+        await asyncio.to_thread(agent_signal, get_db, channel_id, thread_id, inbound, "ai_uncertain")
         return
     with get_db() as db:
         db.scalar(select(HubChannel.id).where(HubChannel.id == channel_id).with_for_update())

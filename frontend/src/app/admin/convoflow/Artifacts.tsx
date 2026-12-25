@@ -5,7 +5,7 @@ import { Download } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { getApiBaseUrl } from "@/lib/api";
 import { workflowRequest } from "@/lib/team-workflow";
-import { parseArtifactHistory } from "./model";
+import { artifactFormats, defaultReportTemplate, parseArtifactHistory, type ReportTemplate, type Step } from "./model";
 
 type Translate = (thai: string, english: string) => string;
 type Files = ReturnType<typeof parseArtifactHistory>["items"][number]["files"];
@@ -100,4 +100,44 @@ export function ArtifactHistory({ workflowId, latestRunId, date, tr }: {
         onClick={() => void more()}>{tr("โหลดไฟล์เก่า", "Load older files")}</Button>}
     </div>
   </section>;
+}
+
+export function ReportSettings({step,update,tr,hasTable}:{
+  step:Extract<Step,{kind:"artifacts"}>; update:(node:Step)=>void; tr:Translate; hasTable:boolean;
+}) {
+  const template = step.template ?? defaultReportTemplate;
+  const change = (patch:Partial<ReportTemplate>)=>update({...step,template:{...template,...patch}});
+  const control = "w-full min-w-0 rounded-md border border-border bg-surface p-2 text-sm";
+  const dataOnly = step.formats.length===1 && step.formats[0]==="csv";
+  return <div className="grid min-w-0 gap-3">
+    <fieldset className="grid grid-cols-2 gap-2">
+      <legend className="mb-2 font-medium">{tr("รูปแบบไฟล์","File formats")}</legend>
+      {artifactFormats.map(format=><label key={format} className="flex items-center gap-2">
+        <input type="checkbox" checked={step.formats.includes(format)} onChange={event=>update({
+          ...step,formats:event.target.checked?[...step.formats,format]:step.formats.filter(f=>f!==format),
+        })}/>{format.toUpperCase()}
+      </label>)}
+    </fieldset>
+    {dataOnly ? <span className="text-sm text-fg-2">{tr("CSV มีเฉพาะข้อมูลและรหัสหลักฐาน","CSV includes data and evidence IDs only")}</span> : <>
+      <label className="grid gap-1">{tr("แม่แบบรายงาน","Report template")}
+        <select className={control} value={template.layout} onChange={e=>change({layout:e.target.value==="executive"?"executive":"standard"})}>
+          <option value="standard">{tr("มาตรฐาน","Standard")}</option>
+          <option value="executive">{tr("สรุปผู้บริหาร","Executive summary")}</option>
+        </select>
+      </label>
+      {hasTable && <label className="flex items-center gap-2"><input type="checkbox" checked={template.chart}
+        onChange={e=>change({chart:e.target.checked})}/>{tr("กราฟแท่ง 5 อันดับ","Top 5 bar chart")}</label>}
+      {step.formats.some(f=>f!=="csv" && f!=="md") && <label className="flex items-center gap-2">
+        <input type="checkbox" checked={template.logo} onChange={e=>change({logo:e.target.checked})}/>{tr("โลโก้ Servio","Servio logo")}
+      </label>}
+      <details className="min-w-0">
+        <summary className="cursor-pointer">{tr("หัวและท้ายรายงาน","Header and footer")}</summary>
+        {(["header","footer"] as const).map(key=><label key={key} className="mt-2 grid gap-1">
+          {key==="header"?tr("หัวรายงาน","Header"):tr("ท้ายรายงาน","Footer")}
+          <input className={control} maxLength={160} value={template[key]} onChange={e=>change({[key]:e.target.value})}/>
+        </label>)}
+        <code className="mt-2 block text-xs text-fg-2 [overflow-wrap:anywhere]">{"{workflow} {period} {revision} {generated} {inputs}"}</code>
+      </details>
+    </>}
+  </div>;
 }

@@ -18,6 +18,7 @@ import { InboxAssistant } from "./InboxAssistant";
 import { InboxNotes } from "./InboxNotes";
 import { responder, ResponderBadge, ResponderSummary, useCurrentUser, type Responder } from "./ResponderBadge";
 import { LineChatAvatar, LineMessageSender } from "./LineChatAvatar";
+import { IncidentQueue } from "../convoflow/IncidentQueue";
 import { UnifiedInbox, type Room } from "./UnifiedInbox";
 import { draftKey, mediaKind, sendProblem, sendWhatsApp, settled, WhatsAppTemplateForm, WhatsAppWindow, windowOpen, type WhatsAppMessageDraft } from "./WhatsAppSend";
 import { useLiveInbox } from "./live-inbox";
@@ -218,7 +219,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
   const canEnableAi = standalone && data?.canEnableAi === true;
   const textWindow = windowOpen(data?.windowClosesAt ?? null);
   const canOperate = data?.canOperate === true;
-  const canTakeOver = canOperate && (data.mode === "AI" || (data.mode === "MANUAL" && !data.operator));
+  const canTakeOver = canOperate && !data.pendingOperator && (data.mode === "AI" || (data.mode === "MANUAL" && !data.operator));
   const cursor = olderCursor === undefined ? data?.before : olderCursor;
   const seen = new Set(data?.messages.map(message => message.id));
   const messages = [...older.filter(message => !seen.has(message.id)), ...(data?.messages ?? [])];
@@ -353,6 +354,9 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
         {reply ? (th ? "ให้ AI ตอบต่อ" : "Let AI reply") : (th ? "รับช่วงตอบ" : "Take over")}
       </Button>}</div>}
     </header>
+    {data?.pendingOperator && <p role="status" className="break-words px-3 py-2 text-sm text-fg-2">
+      {th ? `${data.pendingOperator} จะรับช่วงเมื่อ AI ตอบเสร็จ` : `${data.pendingOperator} will take over after this reply`}
+    </p>}
     {anchor && <div className="flex items-center justify-between gap-2 px-3 py-1 text-xs text-fg-2">
       <span>{th ? "ข้อความต้นทาง" : "Source message"}</span>
       <Button variant="ghost" size="sm" onClick={onLatest}>{th ? "ไปข้อความล่าสุด" : "Go to latest"}</Button>
@@ -477,7 +481,7 @@ function Chat({ path, id, revision, line, standalone, mobileChat, onBack, onRead
     {standalone && data && !canOperate && <p className="border-t border-border p-3 text-sm text-fg-2">
       {th ? "สิทธิ์ดูอย่างเดียว" : "Read-only access"}
     </p>}
-    {assistant && !notes && !reply && data && canOperate && !failed && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface p-3">
+    {assistant && !notes && !reply && data && !data.pendingOperator && canOperate && !failed && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface p-3">
       <p className="text-sm text-fg-2" role="status">{data.mode === "AI"
         ? (th ? "AI กำลังตอบลูกค้าอยู่ กดรับช่วงเมื่ออยากตอบเอง" : "AI is replying. Take over when you want to answer yourself.")
         : data.operator ? (data.operator === me ? (th ? "คุณกำลังดูแลห้องนี้" : "You are handling this room")
@@ -890,6 +894,7 @@ export default function ConvoHubPage() {
   return <main className={`flex min-w-0 flex-col gap-2 ${fullHeight ? "h-[calc(100dvh-4.25rem)] sm:h-[calc(100dvh-4.75rem)] lg:h-[calc(100dvh-2rem)]" : ""}`}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h1 className="text-xl font-semibold">ConvoHub</h1>
+      <IncidentQueue tr={(thai,english)=>th?thai:english}/>
       <div className="flex flex-wrap items-center gap-2">
         <nav aria-label={th ? "มุมมอง ConvoHub" : "ConvoHub views"} className="inline-flex rounded-lg border border-hairline bg-surface p-0.5">
           {([["inbox", th ? "กล่องข้อความรวม" : "Unified inbox"], ["registry", th ? "ช่องทาง" : "Channels"],

@@ -23,6 +23,46 @@ def pulse(db, now):
         index_elements=[WorkerPulse.id], set_={"seen_at": now}, where=WorkerPulse.seen_at < now))
 
 
+def incident_health(db, now):
+    """Unscoped watchdog only. Workflow visibility does not imply channel access."""
+    from app.convoflow_incidents import Incident, IncidentPulse, Policy, Signal
+    from app.omnichannel_ledger import scoped_channels
+
+    def oldest(model, column, condition):
+        return select(func.min(column)).where(model.workspace_id == Policy.workspace_id,
+            model.channel_id == Policy.channel_id, condition).correlate(Policy).scalar_subquery()
+
+    query = select(Policy.workspace_id, Policy.channel_id, IncidentPulse.seen_at,
+        oldest(Signal, Signal.at, Signal.state == "pending"),
+        oldest(Signal, Signal.at, Signal.state == "failed"),
+        oldest(Incident, Incident.due_at, Incident.active.is_(True) & (Incident.due_at <= now))
+    ).outerjoin(IncidentPulse, (IncidentPulse.channel_id == Policy.channel_id) &
+                (IncidentPulse.workspace_id == Policy.workspace_id)).where(Policy.enabled.is_(True)).order_by(Policy.channel_id)
+
+    def age(at):
+        return max(0, int((now - at).total_seconds())) if at else None
+
+    # The worker skips deleted and disabled channels, so their pulse stops on purpose.
+    tracked = {(scope.workspace_id, scope.channel_id) for scope in scoped_channels(db)}
+    rows = []
+    for workspace, channel, seen, pending, failed, due in db.execute(query):
+        if (workspace, channel) not in tracked:
+            continue
+        if not seen:
+            status = "missing"
+        elif seen <= now - STALE_AFTER:
+            status = "stale"
+        elif failed:
+            status = "failed"
+        elif any(at and at <= now - STALE_AFTER for at in (pending, due)):
+            status = "overdue"
+        else:
+            status = "healthy"
+        rows.append(dict(workspace=workspace, channel=channel, status=status, pulse_age=age(seen),
+                         pending_age=age(pending), failed_age=age(failed), timer_age=age(due)))
+    return rows
+
+
 def health(db, now, workflows=None):
     def scoped(query, model):
         return query if workflows is None else query.where(model.workflow_id.in_(workflows))
@@ -52,8 +92,17 @@ def health(db, now, workflows=None):
     def iso(value):
         return value.replace(tzinfo=timezone.utc).isoformat() if value else None
 
-    return {"status": status, "required": scheduled is not None or oldest is not None,
-            "checked_at": iso(now), "last_seen_at": iso(seen), "oldest_at": iso(oldest)}
+    result = {"status": status, "required": scheduled is not None or oldest is not None,
+              "checked_at": iso(now), "last_seen_at": iso(seen), "oldest_at": iso(oldest)}
+    if workflows is None:
+        incidents = incident_health(db, now)
+        if incidents:
+            result["incidents"] = incidents
+            result["required"] = True
+            failure = next((row for row in incidents if row["status"] != "healthy"), None)
+            if failure:
+                result["status"] = "incident_" + failure["status"]
+    return result
 
 
 def check(db, now, previous):
@@ -61,8 +110,9 @@ def check(db, now, previous):
     state = info["status"] if info["required"] else "idle"
     if state != previous:
         if state not in {"healthy", "idle"}:
-            logger.error("ConvoFlow alert status=%s last_seen=%s oldest=%s",
-                         state, info["last_seen_at"], info["oldest_at"])
+            logger.error("ConvoFlow alert status=%s last_seen=%s oldest=%s incidents=%s",
+                         state, info["last_seen_at"], info["oldest_at"],
+                         [r for r in info.get("incidents", []) if r["status"] != "healthy"])
         elif previous not in {None, "healthy", "idle"}:
             logger.info("ConvoFlow alert cleared status=%s", state)
     return state

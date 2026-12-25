@@ -1,6 +1,7 @@
 import { isRow } from "@/lib/convohub-inbox";
 
-export type StepKind = "manual" | "source" | "window" | "keyword" | "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts";
+export const periods = ["rolling", "today", "yesterday", "this_week", "last_week", "this_month", "last_month", "since_success", "custom"] as const;
+export type StepKind = "manual" | "source" | "window" | "keyword" | "semantic" | "choice" | "condition" | "extract" | "split" | "merge" | "loop" | "wait" | "stop" | "table" | "summary" | "action" | "artifacts";
 type StepBase = { id: string; x: number; y: number };
 export type ChoiceOption = { key: string; label: string; criterion: string };
 export type ChoiceDecision = {
@@ -11,11 +12,16 @@ export type ChoiceDecision = {
   min_margin: number | null;
 };
 export const maxMessageThreshold = 2_147_483_647;
-export type ConditionRule =
+export const conditionScopes = ["conversation", "message", "customer", "channel", "dataset", "order"] as const;
+export type ConditionScope = typeof conditionScopes[number];
+export const compareFields = ["sender", "message_type", "status", "count", "date", "order_amount", "order_quantity", "order_status", "currency"] as const;
+export const comparators = ["eq", "lt", "le", "gt", "ge"] as const;
+export type ConditionRule = { negate?: boolean } & (
+  | { kind: "compare"; field: typeof compareFields[number]; op: typeof comparators[number]; value: string }
   | { kind: "count"; minimum: number }
   | { kind: "keyword"; term: string; match: "contains" | "not_contains" }
-  | { kind: "branch"; node_id: string | null; branch: string | null };
-export type ConditionGroup = { operator: "all" | "any"; rules: ConditionRule[] };
+  | { kind: "branch"; node_id: string | null; branch: string | null });
+export type ConditionGroup = { operator: "all" | "any" | "switch"; rules: ConditionRule[] };
 export type Membership = "static" | "include_new";
 type Pinned = { membership: Membership; pinned: number[] | null };
 export type SourceChannelType = "line" | "whatsapp" | "web_chat";
@@ -28,20 +34,35 @@ export type SourceSelection =
   | { kind: "rooms"; rooms: { channel_id: number; room_id: number }[] };
 // A LINE message is keyed by its id; other channels by the ledger event key, e.g. "whatsapp:12" or "web:3".
 export type MessageKey = number | string;
+export const dimensions = ["channel", "sku", "sender", "status", "message_type", "date"] as const;
+export const salesFields = ["order_amount","order_quantity","order_count"] as const;
+export const fields = [...dimensions.filter(d=>d!=="sku"), "customer", "conversation", "characters", ...salesFields] as const;
+export const metrics = ["count", "distinct", "sum", "average", "min", "max"] as const;
+export const extractionTasks = ["order","customer","product","lead","complaint","intent","sentiment","feedback","service_request","follow_up","entity","summary","quality","custom"] as const;
+export type Proposal = {status:string; deferred?:boolean; retrying?:boolean; task?:string; model?:string; data?:Record<string,unknown> | null; evidence?:MessageKey[]};
 export type Step = StepBase & (
   | { kind: "manual" }
   | { kind: "source"; channel_id: number | null; thread_id: number | null; selection: SourceSelection | null }
-  | { kind: "window"; days: 1 | 7 }
+  | { kind: "window"; days: 1 | 7; period: typeof periods[number]; timezone: string; start?: string; end?: string }
   | { kind: "keyword"; words: string[]; match: "any" | "all" }
   | { kind: "semantic"; rule: string }
   | { kind: "choice"; decision: ChoiceDecision | null }
-  | { kind: "condition"; minimum: number; conditions: ConditionGroup | null }
+  | { kind: "condition"; scope: ConditionScope; minimum: number; conditions: ConditionGroup | null }
+  | { kind: "extract"; task:typeof extractionTasks[number]; instruction:string }
+  | { kind: "split"; mode: "sender" | "copy" }
+  | { kind: "merge"; empty: "continue" | "stop" | "fail" }
+  | { kind: "loop"; batch_size: number; max_iterations: number; until: string }
+  | { kind: "wait"; seconds: number }
+  | { kind: "stop" }
+  | { kind: "table"; group_by: typeof dimensions[number]; field: typeof fields[number]; metric: typeof metrics[number];
+      sort: "group" | "asc" | "desc"; deduplicate: "none" | "customer" | "conversation"; transform: "none" | "upper" | "lower";
+      required: (typeof fields[number])[]; labels: Record<string,string>; timezone: string; retries: number; language: "th" | "en" }
   | { kind: "summary"; language: "th" | "en"; focus: string }
-  | { kind: "action"; integration_id: number | null; integration_version: string }
-  | { kind: "artifacts"; formats: ArtifactFormat[] }
+  | { kind: "action"; integration_id: number | null; integration_version: string; simulation?: {id:string;version:string}[] }
+  | { kind: "artifacts"; formats: ArtifactFormat[]; template?: ReportTemplate }
 );
 export type Definition = { version: 1; nodes: Step[]; edges: { source: string; target: string; branch: string | null }[] };
-export type WorkflowScope = { workspaceId: number; channelId: number };
+export type WorkflowScope = { workspaceId: number; channelId: number | null };
 export type WorkflowActivity = {
   reviewCount: number;
   schedule: { enabled: boolean; pausedByEdit: boolean; nextAt: string | null } | null;
@@ -96,7 +117,9 @@ export function parseNodeProgress(value: unknown): RunNodeProgress {
   return { id: value.node_id, status, branches: value.branches };
 }
 
-export const artifactFormats = ["md", "docx", "pdf", "html", "xlsx"] as const;
+export type ReportTemplate = {layout:"standard"|"executive"; header:string; footer:string; logo:boolean; chart:boolean};
+export const defaultReportTemplate:ReportTemplate = {layout:"standard",header:"",footer:"",logo:false,chart:true};
+export const artifactFormats = ["md", "docx", "pdf", "html", "xlsx", "csv"] as const;
 export type ArtifactFormat = typeof artifactFormats[number];
 
 function isArtifactFormat(value: unknown): value is ArtifactFormat {
@@ -125,7 +148,11 @@ export function parseArtifactHistory(value: unknown) {
 function parseArtifacts(value: unknown) {
   if (!isRow(value) || typeof value.status !== "string" || !Array.isArray(value.failed)
     || !value.failed.every(isArtifactFormat)) throw new Error("Invalid artifacts");
-  return { status: value.status, files: parseArtifactFiles(value.files), failed: value.failed };
+  const oversized = value.oversized ?? [];
+  if (!Array.isArray(oversized) || !oversized.every(isArtifactFormat)) throw new Error("Invalid size limits");
+  const limits = isRow(value.limits) ? value.limits : {};
+  const issues = oversized.map(format => ({ format, reason: limits[format] }));
+  return { status: value.status, files: parseArtifactFiles(value.files), failed: value.failed, oversized, issues };
 }
 
 export function id(value: unknown): value is number {
@@ -170,8 +197,9 @@ export function parseSelection(value: unknown): SourceSelection {
   throw new Error("Invalid Source selection");
 }
 
-// The selection that reads one Workspace channel, or one conversation in it: a new Workspace workflow's first Source.
-export function channelSelection(channelId: number, roomId: number | null): SourceSelection {
+// Owner-only drafts start with a preview of current accounts and pin them on save.
+export function channelSelection(channelId: number | null, roomId: number | null): SourceSelection {
+  if (channelId === null) return { kind: "workspace", membership: "static", pinned: null };
   return roomId === null ? { kind: "accounts", channel_ids: [channelId] } : { kind: "rooms", rooms: [{ channel_id: channelId, room_id: roomId }] };
 }
 
@@ -365,6 +393,16 @@ function parseChoiceDecision(value: unknown): ChoiceDecision | null {
 }
 
 function parseConditionRule(value: unknown): ConditionRule {
+  const rule = parsePredicate(value);
+  return isRow(value) && value.negate === true ? { ...rule, negate: true } : rule;
+}
+
+function parsePredicate(value: unknown): ConditionRule {
+  if (isRow(value) && value.kind === "compare" && typeof value.value === "string") {
+    const field = compareFields.find(f => f === value.field);
+    const op = comparators.find(o => o === value.op);
+    if (field && op) return { kind: "compare", field, op, value: value.value };
+  }
   if (isRow(value)) {
     if (value.kind === "count" && id(value.minimum) && value.minimum <= maxMessageThreshold) return { kind: "count", minimum: value.minimum };
     if (value.kind === "keyword" && typeof value.term === "string" && (value.match === "contains" || value.match === "not_contains")) {
@@ -380,7 +418,7 @@ function parseConditionRule(value: unknown): ConditionRule {
 
 function parseConditionGroup(value: unknown): ConditionGroup | null {
   if (value == null) return null;
-  if (!isRow(value) || (value.operator !== "all" && value.operator !== "any") ||
+  if (!isRow(value) || (value.operator !== "all" && value.operator !== "any" && value.operator !== "switch") ||
       !Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > 8) {
     throw new Error("Invalid If/Else conditions");
   }
@@ -407,20 +445,67 @@ function parseStep(value: unknown): Step {
       if (typeof value.rule === "string") return { ...base, kind, rule: value.rule };
       break;
     case "artifacts":
-      if (Array.isArray(value.formats) && value.formats.every(isArtifactFormat)) return { ...base, kind, formats: value.formats };
+      if (Array.isArray(value.formats) && value.formats.every(isArtifactFormat)) {
+        const t = value.template;
+        if (t === undefined) return { ...base, kind, formats:value.formats };
+        if (isRow(t) && (t.layout==="standard" || t.layout==="executive") &&
+            typeof t.header==="string" && typeof t.footer==="string" && typeof t.logo==="boolean" && typeof t.chart==="boolean")
+          return { ...base, kind, formats:value.formats, template:{layout:t.layout,header:t.header,footer:t.footer,logo:t.logo,chart:t.chart} };
+      }
       break;
     case "action":
       if ((value.integration_id === null || id(value.integration_id)) && typeof value.integration_version === "string") {
-        return { ...base, kind, integration_id: value.integration_id, integration_version: value.integration_version };
+        const refs = value.simulation === undefined ? [] : value.simulation;
+        if (!Array.isArray(refs) || !refs.every(r=>isRow(r) && typeof r.id==="string" && typeof r.version==="string")
+          || (refs.length && (value.integration_id || value.integration_version))) break;
+        return { ...base, kind, integration_id: value.integration_id, integration_version: value.integration_version,
+          ...(refs.length ? {simulation:refs.map(({id,version})=>({id,version}))} : {}) };
       }
       break;
+    case "extract": {
+      const task = extractionTasks.find(t => t === value.task);
+      if (task && typeof value.instruction === "string") return {...base,kind,task,instruction:value.instruction};
+      break;
+    }
+    case "split":
+      if (value.mode === "copy" || value.mode === "sender") return {...base, kind, mode:value.mode};
+      break;
+    case "merge":
+      if (value.empty === "continue" || value.empty === "stop" || value.empty === "fail") return {...base,kind,empty:value.empty};
+      break;
+    case "loop":
+      if (id(value.batch_size) && id(value.max_iterations) && typeof value.until === "string")
+        return {...base,kind,batch_size:value.batch_size,max_iterations:value.max_iterations,until:value.until};
+      break;
+    case "wait":
+      if (id(value.seconds)) return {...base,kind,seconds:value.seconds};
+      break;
+    case "stop": return {...base,kind};
+    case "table": {
+      const group_by = dimensions.find(field => field === value.group_by);
+      const field = fields.find(f => f === value.field);
+      const metric = metrics.find(m => m === value.metric);
+      if (!group_by || !field || !metric || !isRow(value.labels) || !Array.isArray(value.required)
+        || typeof value.timezone !== "string" || typeof value.retries !== "number"
+        || !Object.values(value.labels).every(v => typeof v === "string") || !value.required.every(v => fields.includes(v))
+        || !["none","customer","conversation"].includes(String(value.deduplicate))
+        || !["none","upper","lower"].includes(String(value.transform)) || !["group","asc","desc"].includes(String(value.sort))
+        || !["th","en"].includes(String(value.language))) throw new Error("Invalid report");
+      return {...base,kind,group_by,field,metric,timezone:value.timezone,required:value.required,
+        labels:value.labels,retries:value.retries,language:value.language,sort:value.sort,
+        deduplicate:value.deduplicate,transform:value.transform} as Extract<Step,{kind:"table"}>;
+    }
     case "summary":
       if ((value.language === "th" || value.language === "en") && typeof value.focus === "string") {
         return { ...base, kind, language: value.language, focus: value.focus };
       }
       break;
     case "condition":
-      if (id(value.minimum)) return { ...base, kind, minimum: value.minimum, conditions: parseConditionGroup(value.conditions) };
+      if (id(value.minimum)) {
+        const scope = conditionScopes.find(s => s === (value.scope ?? "dataset"));
+        if (!scope) throw new Error("Invalid condition scope");
+        return { ...base, kind, scope, minimum: value.minimum, conditions: parseConditionGroup(value.conditions) };
+      }
       break;
     case "source":
       if (value.selection != null) return { ...base, kind, channel_id: null, thread_id: null, selection: parseSelection(value.selection) };
@@ -429,7 +514,14 @@ function parseStep(value: unknown): Step {
       }
       break;
     case "window":
-      if (value.days === 1 || value.days === 7) return { ...base, kind, days: value.days };
+      if (value.days === 1 || value.days === 7) {
+        const period = periods.find(p => p === (value.period ?? "rolling"));
+        if (!period) throw new Error("Invalid window");
+        return { ...base, kind, days: value.days, period,
+          timezone: typeof value.timezone === "string" ? value.timezone : "Asia/Bangkok",
+          start: typeof value.start === "string" ? value.start : undefined,
+          end: typeof value.end === "string" ? value.end : undefined };
+      }
       break;
     case "keyword":
       if (Array.isArray(value.words) && value.words.every((word: unknown): word is string => typeof word === "string")
@@ -447,8 +539,8 @@ export function parseWorkflow(value: unknown): Workflow {
     return { source: edge.source, target: edge.target, branch: typeof edge.branch === "string" ? edge.branch : null };
   });
   const scoped = value.workspace_id !== undefined || value.channel_id !== undefined;
-  if (scoped && (!id(value.workspace_id) || !id(value.channel_id))) throw new Error("Invalid workflow scope");
-  const scope = id(value.workspace_id) && id(value.channel_id)
+  if (scoped && (!id(value.workspace_id) || (value.channel_id !== null && !id(value.channel_id)))) throw new Error("Invalid workflow scope");
+  const scope = id(value.workspace_id) && (value.channel_id === null || id(value.channel_id))
     ? { workspaceId: value.workspace_id, channelId: value.channel_id } : undefined;
   return { id: value.id, name: value.name, revision: value.revision,
     definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges }, ...(scope && { scope }),
@@ -562,8 +654,9 @@ export function parseRun(value: unknown) {
   const messages = parseMessages(value.messages);
   const logic = Array.isArray(value.logic) ? value.logic.map(parseLogic) : [];
   const progress = Array.isArray(value.node_progress) ? value.node_progress.map(parseNodeProgress) : [];
-  return { logic, progress, status: typeof value.status === "string" ? value.status : "unknown", id: value.id, revision: value.revision, count: value.matched_count,
-    at: value.at, startAt: value.start_at, channel: value.channel, messages };
+  return { logic, progress, orders:value.unit === "order", status: typeof value.status === "string" ? value.status : "unknown", id: value.id, revision: value.revision, count: value.matched_count,
+    at: value.at, startAt: value.start_at, endAt: typeof value.end_at === "string" ? value.end_at : value.at,
+    timezone: typeof value.timezone === "string" ? value.timezone : "Asia/Bangkok", channel: value.channel, messages };
 }
 
 type SummaryStatus = "ready" | "no_evidence" | "unavailable" | "invalid_response" | "source_unavailable";
@@ -584,7 +677,13 @@ function parseSummary(value: unknown) {
     return { text: point.text, ids };
   });
   const verifiedStatus: SummaryStatus = status;
-  return { status: verifiedStatus, points, limited: value.limited };
+  const rows = Array.isArray(value.rows) ? value.rows.map((row:unknown) => {
+    if (!isRow(row) || typeof row.group !== "string" || (typeof row.value !== "number" &&
+        !(value.field === "order_amount" && typeof row.value === "string" && /^-?\d+\.\d{2}$/.test(row.value)))) throw new Error("Invalid table row");
+    return { group:row.group, value:row.value };
+  }) : undefined;
+  return { status: verifiedStatus, points, limited: value.limited,
+    ...(rows && { rows, metric:String(value.metric), field:String(value.field) }) };
 }
 
 export function parseIntegrations(value: unknown) {
@@ -602,13 +701,25 @@ export function parseDelivery(value: unknown): string {
   return value.status;
 }
 
+export function parseSimulation(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid simulation results");
+  return value.map(item => {
+    if (!isRow(item) || typeof item.id !== "string" || typeof item.status !== "string" ||
+        !["accepted", "retryable", "restricted", "unconfirmed"].includes(item.status) ||
+        typeof item.attempts !== "number" || !Number.isSafeInteger(item.attempts) || item.attempts < 0)
+      throw new Error("Invalid simulation receipt");
+    return { id: item.id, status: item.status, attempts: item.attempts };
+  });
+}
+
 function parseAction(value: unknown) {
   const status = parseDelivery(value);
-  if (!isRow(value) || !isRow(value.arguments)) return { status, fields: null };
+  const simulation = isRow(value) && value.simulation != null ? parseSimulation(value.simulation) : null;
+  if (!isRow(value) || !isRow(value.arguments)) return { status, simulation, fields: null };
   const fields = value.arguments;
   if (typeof fields.report !== "string" || typeof fields.workflow_name !== "string"
     || !id(fields.message_count)) throw new Error("Invalid report preview");
-  return { status, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
+  return { status, simulation, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
 }
 
 function parseCoverage(value: unknown) {
@@ -627,7 +738,7 @@ function parseCoverage(value: unknown) {
 
 function parseLogic(value: unknown) {
   if (!isRow(value) || typeof value.node_id !== "string" || typeof value.skipped !== "boolean"
-    || (value.kind !== "source" && value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
+    || (value.kind !== "source" && value.kind !== "semantic" && value.kind !== "choice" && value.kind !== "condition" && !["extract","split","merge","wait","stop","loop","table"].includes(String(value.kind)) && value.kind !== "summary" && value.kind !== "action" && value.kind !== "artifacts")
     || !Array.isArray(value.branches)) throw new Error("Invalid logic result");
   const branches = value.branches.map((branch: unknown) => {
     if (!isRow(branch) || typeof branch.key !== "string" || typeof branch.selected !== "boolean"
@@ -638,8 +749,14 @@ function parseLogic(value: unknown) {
       count: typeof branch.message_count === "number" ? branch.message_count : branch.message_ids.length,
       selected: branch.selected, rooms: branch.room_count, ids };
   });
-  const kind: Extract<StepKind, "source" | "semantic" | "choice" | "condition" | "summary" | "action" | "artifacts"> = value.kind;
-  return { id: value.node_id, kind, skipped: value.skipped, branches, conditionGroup: value.condition_group === true,
+  const kind = value.kind as Exclude<StepKind, "manual" | "window" | "keyword">;
+  return { id: value.node_id, kind, skipped: value.skipped, branches, scope: kind === "condition" ? conditionScopes.find(s => s === value.scope) ?? "dataset" : null, conditionGroup: value.condition_group === true || value.branches.some(b => isRow(b) && b.key === "default"),
+    proposals: Array.isArray(value.proposals) ? value.proposals.map((item):Proposal => {
+      if (!isRow(item) || typeof item.status !== "string" || (item.data != null && !isRow(item.data))
+        || (item.task != null && typeof item.task !== "string") || (item.model != null && typeof item.model !== "string")
+        || (item.evidence != null && (!Array.isArray(item.evidence) || !item.evidence.every(messageKey)))) throw new Error("Invalid proposal");
+      return item as Proposal;
+    }) : [],
     coverage: parseCoverage(value.coverage),
     inputCount: typeof value.input_count === "number" ? value.input_count : null,
     summary: value.summary == null ? null : parseSummary(value.summary),
@@ -667,9 +784,9 @@ export function parseStepRun(value: unknown): StepResult {
   return { progress, skippedBy, messages, output: { kind: "logic", logic: parseLogic(entry) } };
 }
 
-export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "summary", "action", "artifacts"];
+export const order: StepKind[] = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary", "action", "artifacts"];
 export const maxWorkflowNodes = 30;
-const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "summary"]);
+const repeatableKinds = new Set<StepKind>(["semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary"]);
 
 export function canAddStep(nodes: Step[], kind: StepKind) {
   return nodes.length < maxWorkflowNodes && (repeatableKinds.has(kind) || !nodes.some(node => node.kind === kind));
@@ -687,7 +804,9 @@ const outputs: Partial<Record<StepKind, string[]>> = {
   semantic: ["match", "no_match", "uncertain", "error"],
   choice: ["complaint", "product_info", "product_usage", "other", "uncertain", "error"],
   condition: ["true", "false"],
-  summary: ["success", "artifacts"],
+  extract: ["valid","uncertain","invalid","unavailable"],
+  split: ["customer","reply"], merge: ["done","error"], loop: ["done","error"], wait: ["done"], stop: [],
+  table: ["success","artifacts"], summary: ["success", "artifacts"],
   artifacts: [],
   action: [],
 };
@@ -695,13 +814,17 @@ const outputs: Partial<Record<StepKind, string[]>> = {
 type Translate = (thai: string, english: string) => string;
 
 export function nodeOutputs(step: Step) {
+  if (step.kind === "split" && step.mode === "copy") return ["left","right"];
+  if (step.kind === "condition" && step.conditions?.operator === "switch") {
+    return [...step.conditions.rules.map((_, index) => `case_${index + 1}`), "default"];
+  }
   if (step.kind === "choice" && step.decision) {
     return [...step.decision.options.map(option => option.key), "uncertain", "error"];
   }
   return outputs[step.kind];
 }
 
-const decisionKinds: StepKind[] = ["semantic", "choice", "condition", "summary"];
+const decisionKinds: StepKind[] = ["semantic", "choice", "condition", "extract", "split", "merge", "loop", "wait", "stop", "table", "summary"];
 
 export type ConnectionBlocker =
   | { code: "self" | "manual_input" | "target_has_input" | "branch_used" | "action_input" | "artifacts_input"
@@ -714,11 +837,11 @@ export function connectionBlocker(graph: Definition, sourceId: string, targetId:
   if (!source || !target || source.id === target.id) return { code: "self" };
   if (target.kind === "manual") return { code: "manual_input" };
   if (source.kind === "action" || source.kind === "artifacts") return { code: "terminal" };
-  if (graph.edges.some(edge => edge.target === target.id)) return { code: "target_has_input" };
+  if (target.kind !== "merge" && graph.edges.some(edge => edge.target === target.id)) return { code: "target_has_input" };
   if (graph.edges.some(edge => edge.source === source.id && edge.branch === branch)) return { code: "branch_used" };
-  if (target.kind === "action") return source.kind === "summary" && branch === "success" ? null : { code: "action_input" };
-  if (target.kind === "artifacts") return source.kind === "summary" && branch === "artifacts" ? null : { code: "artifacts_input" };
-  if (source.kind === "summary") return { code: "summary_output" };
+  if (target.kind === "action") return (source.kind === "summary" || source.kind === "table") && branch === "success" ? null : { code: "action_input" };
+  if (target.kind === "artifacts") return (source.kind === "summary" || source.kind === "table") && branch === "artifacts" ? null : { code: "artifacts_input" };
+  if (source.kind === "summary" || source.kind === "table") return { code: "summary_output" };
   const branches = nodeOutputs(source);
   if (branches) {
     if (!nodeOutputs(target) || !branch || !branches.includes(branch)) return { code: "order", expected: decisionKinds };
@@ -740,27 +863,33 @@ export function connectionBlocker(graph: Definition, sourceId: string, targetId:
   return { code: "order", expected: [] };
 }
 
+const streamInputs: StepKind[] = ["window", "keyword", "semantic", "choice", "condition", "extract", "merge", "split", "loop", "wait"];
 export const acceptedInputs: Record<StepKind, StepKind[]> = {
   manual: [], source: ["manual"], window: ["source"], keyword: ["window"],
-  semantic: ["window", "keyword", "semantic", "choice", "condition"],
-  choice: ["window", "keyword", "semantic", "choice", "condition"],
-  condition: ["window", "keyword", "semantic", "choice", "condition"],
-  summary: ["window", "keyword", "semantic", "choice", "condition"],
-  action: ["summary"], artifacts: ["summary"],
+  semantic: streamInputs,
+  choice: streamInputs,
+  condition: streamInputs,
+  summary: streamInputs,
+  extract: streamInputs, table: streamInputs, merge: streamInputs, split: streamInputs, wait: streamInputs, stop: streamInputs, loop: streamInputs,
+  action: ["summary","table"], artifacts: ["summary","table"],
 };
 
 export function nodeBranchName(step: Step, key: string, tr: Translate) {
+  if (key === "error" && (step.kind === "loop" || step.kind === "merge")) return tr("ข้อผิดพลาด","Error");
   if (step.kind === "condition" && conditionMinimum(step) === null) return conditionOutcomeName(key, tr);
   return (step.kind === "choice" && step.decision?.options.find(option => option.key === key)?.label) || branchName(key, tr);
 }
 
 export function conditionMinimum(step: Extract<Step, { kind: "condition" }>) {
   if (!step.conditions) return step.minimum;
+  if (step.conditions.operator === "switch" || step.conditions.rules.some(rule => rule.negate)) return null;
   const { rules } = step.conditions;
   return rules.length === 1 && rules[0].kind === "count" ? rules[0].minimum : null;
 }
 
 export function conditionOutcomeName(key: string, tr: Translate) {
+  if (key === "default") return tr("อื่น ๆ", "Default");
+  if (key.startsWith("case_")) return tr("กรณี ", "Case ") + key.slice(5);
   return key === "true" ? tr("ผ่านเงื่อนไข", "Conditions met") : tr("ไม่ผ่านเงื่อนไข", "Conditions not met");
 }
 
@@ -773,6 +902,7 @@ export function upstreamBranchNodes(definition: Definition, nodeId: string) {
   while (id && !seen.has(id)) {
     seen.add(id);
     const node = byId.get(id);
+    if (node?.kind === "merge") break;
     if (node?.kind === "choice" || node?.kind === "semantic" || node?.kind === "condition") sources.push(node);
     id = incoming.get(id);
   }
@@ -781,6 +911,14 @@ export function upstreamBranchNodes(definition: Definition, nodeId: string) {
 
 export function branchName(key: string, tr: Translate) {
   switch (key) {
+    case "valid": return tr("ข้อมูลครบ","Valid");
+    case "invalid": return tr("ผลผิดรูปแบบ","Invalid");
+    case "unavailable": return tr("AI ไม่พร้อม","Unavailable");
+    case "left": return tr("สำเนา 1","Copy 1");
+    case "right": return tr("สำเนา 2","Copy 2");
+    case "done": return tr("เสร็จแล้ว","Done");
+    case "customer": return tr("ลูกค้า","Customer");
+    case "reply": return tr("ผู้ตอบ","Replies");
     case "artifacts": return tr("เก็บไฟล์", "Save files");
     case "success": return tr("ส่งรายงาน", "Send report");
     case "match": return tr("ตรงเงื่อนไข", "Match");
@@ -817,11 +955,19 @@ export function newStep(kind: StepKind, nodes: Step[] = [], heights: Partial<Rec
   switch (kind) {
     case "manual": return { ...base, kind };
     case "source": return { ...base, kind, channel_id: null, thread_id: null, selection: null };
-    case "window": return { ...base, kind, days: 1 };
+    case "window": return { ...base, kind, days: 1, period: "rolling", timezone: "Asia/Bangkok" };
     case "keyword": return { ...base, kind, words: [], match: "any" };
     case "semantic": return { ...base, kind, rule: "" };
     case "choice": return { ...base, kind, decision: null };
-    case "condition": return { ...base, kind, minimum: 1, conditions: null };
+    case "condition": return { ...base, kind, scope: "conversation", minimum: 1, conditions: null };
+    case "extract": return {...base,kind,task:"order",instruction:""};
+    case "split": return {...base,kind,mode:"sender"};
+    case "merge": return {...base,kind,empty:"continue"};
+    case "loop": return {...base,kind,batch_size:100,max_iterations:100,until:""};
+    case "wait": return {...base,kind,seconds:1};
+    case "stop": return {...base,kind};
+    case "table": return {...base,kind,group_by:"channel",field:"conversation",metric:"distinct",sort:"group",
+      deduplicate:"none",transform:"none",required:[],labels:{},timezone:"Asia/Bangkok",retries:0,language:"th"};
     case "summary": return { ...base, kind, language: "th", focus: "" };
     case "action": return { ...base, kind, integration_id: null, integration_version: "" };
     case "artifacts": return { ...base, kind, formats: ["md"] };

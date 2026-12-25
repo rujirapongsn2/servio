@@ -33,6 +33,9 @@ def message(key, thread, at, body, status="received", role="user"):
 
 @pytest.fixture
 def client(monkeypatch):
+    # A full graph may reach a summary even when testing an unrelated step.
+    for key in ("OPENAI_API_KEY", "ENRICHMENT_API_KEY"):
+        monkeypatch.setenv(key, "")
     postgres = os.getenv("CONVOHUB_TEST_DATABASE_URL")
     base = create_engine(postgres) if postgres else None
     schema = "convoflow_test_" + uuid4().hex
@@ -43,8 +46,11 @@ def client(monkeypatch):
     else:
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        for model in (Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, Tool, TeamToolAssignment, WorkspaceDestination):
+        for model in (convoflow.business.BusinessVersion, convoflow.orders.Policy, convoflow.orders.Review, Admin, TeamAgent, ApiKey, convoflow.Workflow, convoflow.WorkspaceWorkflow, convoflow.Run, convoflow.orders.ReviewItem, convoflow.StepRun, Schedule, Job, JobPage, Delivery, AuditEvent, WorkerPulse, ArtifactFile, convoflow.simulator.Receipt, Tool, TeamToolAssignment, WorkspaceDestination, convoflow_action.WorkspaceReportGrant):
             model.__table__.create(engine)
+        from app.convoflow_incidents import TABLES
+        for table in TABLES:
+            table.create(engine)
         RegistryBase.metadata.create_all(engine)
 
         @contextmanager
@@ -2170,7 +2176,11 @@ def test_oversized_rule_job_uses_bounded_trace_and_resumes(client, monkeypatch):
     monkeypatch.setattr(convoflow, "BATCH_SIZE", 25)
     monkeypatch.setattr(convoflow, "BATCH_SLICE_SECONDS", 0)
     path, due = queue_fixture(client, payload)
-    assert api.post(path + "/runs", json={"revision": 1}).status_code == 413
+    # Pure conditions now page manual input too. Compare with the recovered scheduled run below.
+    manual = api.post(path + "/runs", json={"revision": 1})
+    assert manual.status_code == 201, manual.text
+    assert manual.json()["matched_count"] == 123
+    assert manual.json()["logic"][0]["branches"][0]["message_count"] == 123
     for count in [25, 50, 75, 100, 123]:
         convoflow_worker.process(convoflow_worker.claim(due))
         assert api.get(path + "/schedule").json()["last"]["processed_count"] == count

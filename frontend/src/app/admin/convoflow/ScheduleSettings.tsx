@@ -6,6 +6,7 @@ import { CalendarClock, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { id, jobStatus, missedPolicy, type MissedPolicy, runLabel, runTone, scheduleRows } from "./model";
 import { isRow } from "@/lib/convohub-inbox";
+import { WindowPreview, type WindowStep } from "./WindowSettings";
 import { workflowRequest } from "@/lib/team-workflow";
 
 const commonZones: [string, string, string][] = [
@@ -39,12 +40,12 @@ export type ScheduleStatus = "loading" | "unavailable" | "off" | "active" | "pau
 
 type Schedule = {
   generation: string | null;
-  enabled: boolean; frequency: "daily" | "weekly"; local_time: string;
+  enabled: boolean; frequency: "daily" | "weekly" | "interval" | "cron"; cron: string; interval_minutes: number; local_time: string;
   timezone: string; weekday: number; deliver: boolean; missed_policy: MissedPolicy;
 };
 const initial: Schedule = {
   generation: null,
-  enabled: false, frequency: "daily", local_time: "09:00", timezone: "Asia/Bangkok", weekday: 0, deliver: false, missed_policy: "backfill",
+  enabled: false, cron: "0 9 * * *", interval_minutes: 60, frequency: "daily", local_time: "09:00", timezone: "Asia/Bangkok", weekday: 0, deliver: false, missed_policy: "backfill",
 };
 const control = "min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm";
 
@@ -61,7 +62,7 @@ export function reasonLabel(reason: string | null, tr: Translate): string | null
     case "source_incomplete": return tr("อ่านบัญชีต้นทางไม่ครบ ไม่ส่งรายงานรอบนี้", "Some Source accounts unreadable. Report not sent");
     case "revision_changed": return tr("รุ่นตารางหรือ Workflow เปลี่ยน", "Schedule or workflow version changed");
     case "access_changed": return tr("ตรวจสิทธิ์และปลายทาง", "Check access and destination");
-    case "input_limit": return tr("เกิน 10,000 ข้อความ ลดช่วงเวลาหรือเพิ่มตัวกรอง", "Over 10,000 messages. Narrow the window or filter.");
+    case "input_limit": return tr("เกินจำนวนข้อความที่กราฟรองรับ ลดช่วงเวลาหรือเพิ่มตัวกรอง", "Workflow input limit exceeded. Narrow the window or filter.");
     case "backfill": return tr("ย้อนหลังตามเวลาเดิม", "Backfilled");
     case "run_once": return tr("เฉพาะรอบล่าสุด", "Latest slot only");
     case "coalesce": return tr("รวมช่วงที่พลาด", "Combined windows");
@@ -111,17 +112,18 @@ function parseSchedule(value: unknown) {
       reason: typeof value.last.reason === "string" ? value.last.reason : null, runId: id(value.last.run_id) ? value.last.run_id : null } : null;
   if (config === null) return { schedule: initial, paused: false, next: null, last, checkedAt, ...history };
   if (!isRow(config) || typeof config.generation !== "string" || !config.generation || typeof config.enabled !== "boolean" || typeof config.deliver !== "boolean"
-    || (config.frequency !== "daily" && config.frequency !== "weekly") || typeof config.local_time !== "string"
+    || (config.frequency !== "daily" && config.frequency !== "weekly" && config.frequency !== "interval" && config.frequency !== "cron") || typeof config.local_time !== "string"
     || typeof config.timezone !== "string" || typeof config.weekday !== "number") throw new Error("Invalid schedule settings");
   const schedule: Schedule = {
     generation: config.generation, missed_policy: missedPolicy(config.missed_policy), enabled: config.enabled, deliver: config.deliver, frequency: config.frequency,
+    interval_minutes: Number(config.interval_minutes ?? 60), cron: String(config.cron ?? "0 9 * * *"),
     local_time: config.local_time, timezone: config.timezone, weekday: config.weekday,
   };
   return { schedule, paused: config.paused_by_edit === true, next: typeof config.next_at === "string" ? config.next_at : null, last, checkedAt, ...history };
 }
 
-export function ScheduleSettings({ initialReviews, workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
-  initialReviews: boolean; workflowId: number; revision: number; scoped: boolean; disabled: boolean; hasAction: boolean; destination?: string;
+export function ScheduleSettings({ windowStep, initialReviews, workflowId, revision, scoped, disabled, hasAction, destination, date, locale, tr, onRun, onStatus }: {
+  windowStep?: WindowStep; initialReviews: boolean; workflowId: number; revision: number; scoped: boolean; disabled: boolean; hasAction: boolean; destination?: string;
   date: (value: string) => string; locale: string; tr: Translate; onRun: (id: number) => void; onStatus: (status: ScheduleStatus) => void;
 }) {
   const path = `/convoflow/workflows/${workflowId}/schedule`;
@@ -293,7 +295,8 @@ export function ScheduleSettings({ initialReviews, workflowId, revision, scoped,
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         <label className="grid gap-1">{tr("ความถี่", "Frequency")}
           <select className={control} value={schedule.frequency}
-            onChange={event => setSchedule({ ...schedule, frequency: event.target.value === "weekly" ? "weekly" : "daily" })}>
+            onChange={event => setSchedule({ ...schedule, frequency: event.target.value as Schedule["frequency"] })}>
+            <option value="interval">{tr("ทุกช่วงเวลา", "Interval")}</option><option value="cron">Cron</option>
             <option value="daily">{tr("ทุกวัน", "Daily")}</option><option value="weekly">{tr("ทุกสัปดาห์", "Weekly")}</option>
           </select>
         </label>
@@ -303,10 +306,15 @@ export function ScheduleSettings({ initialReviews, workflowId, revision, scoped,
               tr("ศุกร์", "Friday"), tr("เสาร์", "Saturday"), tr("อาทิตย์", "Sunday")].map((day, index) => <option value={index} key={day}>{day}</option>)}
           </select>
         </label>}
-        <label className="grid gap-1">{tr("เวลารัน", "Run time")}
+        {schedule.frequency === "interval" ? <label className="grid gap-1">{tr("ทุกกี่นาที", "Every (minutes)")}
+          <input className={control} type="number" min={1} max={10080} value={schedule.interval_minutes}
+            onChange={e => setSchedule({...schedule, interval_minutes:Number(e.target.value)})} />
+        </label> : schedule.frequency === "cron" ? <label className="grid gap-1">{tr("Cron · นาที ชั่วโมง วัน เดือน วันในสัปดาห์", "Cron · min hour day month weekday")}
+          <input className={control} maxLength={100} value={schedule.cron} onChange={e => setSchedule({...schedule, cron:e.target.value})} />
+        </label> : <label className="grid gap-1">{tr("เวลารัน", "Run time")}
           <input className={control} type="time" value={schedule.local_time}
             onChange={event => setSchedule({ ...schedule, local_time: event.target.value })} />
-        </label>
+        </label>}
         <label className="grid gap-1">{tr("เขตเวลา", "Time zone")}
           <select className={control} value={zoneOption(schedule.timezone) ?? schedule.timezone} onChange={event => setSchedule({ ...schedule, timezone: event.target.value })}>
             {!zoneOption(schedule.timezone) && <option value={schedule.timezone}>{schedule.timezone}</option>}
@@ -333,6 +341,8 @@ export function ScheduleSettings({ initialReviews, workflowId, revision, scoped,
         {destination ? tr(`ส่งรายงานไปที่ ${destination} ในแต่ละรอบ`, `Send the report to ${destination} on each run`)
           : tr("ส่งรายงานในแต่ละรอบ", "Send the report on each run")}
       </label>}
+      {windowStep && schedule.enabled && <WindowPreview step={windowStep} workflowId={workflowId}
+        schedule={{ ...schedule, revision }} locale={locale} tr={tr} />}
       <Button data-viewer-action-bypass={scoped} className="w-fit" disabled={!schedule.local_time || !schedule.timezone.trim()}
         onClick={() => void save()}>{tr("บันทึกตารางเวลา", "Save schedule")}</Button>
     </fieldset>

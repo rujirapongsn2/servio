@@ -22,7 +22,7 @@ UPGRADES = (
           AND pg_get_constraintdef(oid) LIKE '%facebook%' AND conname <> 'ck_convohub_channels_kind' LOOP
         EXECUTE format('ALTER TABLE convohub_channels DROP CONSTRAINT %I', name);
       END LOOP;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_convohub_channels_kind') THEN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'convohub_channels'::regclass AND conname = 'ck_convohub_channels_kind') THEN
         ALTER TABLE convohub_channels ADD CONSTRAINT ck_convohub_channels_kind
           CHECK (kind IN ('team_agent', 'line', 'facebook', 'whatsapp'));
       END IF;
@@ -32,7 +32,7 @@ UPGRADES = (
     "ALTER TABLE convohub_whatsapp_messages ADD COLUMN IF NOT EXISTS request_id VARCHAR(36)",
     "ALTER TABLE convohub_whatsapp_messages ADD COLUMN IF NOT EXISTS sender_id INTEGER",
     """DO $$ BEGIN
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_convohub_whatsapp_messages_request') THEN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'convohub_whatsapp_messages'::regclass AND conname = 'uq_convohub_whatsapp_messages_request') THEN
         ALTER TABLE convohub_whatsapp_messages ADD CONSTRAINT uq_convohub_whatsapp_messages_request
           UNIQUE (channel_id, request_id);
       END IF;

@@ -1,7 +1,7 @@
 import { nodeOutputs, selectionReady, upstreamBranchNodes, type Definition, type StepKind } from "./model";
 
 type Issue = {
-  code: "missing" | "connect" | "channel" | "selection" | "rule" | "integration" | "formats" | "keywords" | "choice_names" | "choice_thresholds" | "condition_keyword" | "condition_branch";
+  code: "merge_inputs" | "missing" | "connect" | "channel" | "selection" | "rule" | "integration" | "formats" | "keywords" | "choice_names" | "choice_thresholds" | "condition_keyword" | "condition_branch";
   kind: StepKind;
   nodeId?: string;
   from?: StepKind;
@@ -41,6 +41,7 @@ export function workflowIssues(definition: Definition): Issue[] {
       issues.push({ ...issue, code: "connect", from: node.kind === "action" || node.kind === "artifacts" ? "summary" : undefined });
     }
     switch (node.kind) {
+      case "merge": if (definition.edges.filter(edge => edge.target === node.id).length < 2) issues.push({...issue,code:"merge_inputs"}); break;
       case "source":
         if (node.channel_id === null && !node.selection) issues.push({ ...issue, code: "channel" });
         else if (node.selection && !selectionReady(node.selection)) issues.push({ ...issue, code: "selection" });
@@ -71,7 +72,7 @@ export function workflowIssues(definition: Definition): Issue[] {
         }
         break;
       }
-      case "action": if (!node.integration_id || !node.integration_version) issues.push({ ...issue, code: "integration" }); break;
+      case "action": if (!node.simulation?.length && (!node.integration_id || !node.integration_version)) issues.push({ ...issue, code: "integration" }); break;
       case "artifacts": if (!node.formats.length) issues.push({ ...issue, code: "formats" }); break;
       case "keyword": if (node.words.length > 10 || node.words.some(word => word.length > 100)) issues.push({ ...issue, code: "keywords" }); break;
     }

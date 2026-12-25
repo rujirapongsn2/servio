@@ -199,3 +199,48 @@ test("runs carry LINE, WhatsApp and Web Chat evidence and mark a partial Source 
   assert.throws(bad("sms:1", "/admin/convohub?line_channel_id=1&thread_id=1&message_id=1"), /Invalid message reference/);
   assert.throws(bad("whatsapp:1", "https://example.com/?whatsapp_channel_id=1"), /Invalid message reference/);
 });
+
+test("simulation preserves scoped references without a live integration", () => {
+  const flow = valid();
+  const refs = [{ id: "email", version: "a".repeat(32) }, { id: "webhook", version: "b".repeat(32) }];
+  const action = step("action", { integration_id: null, integration_version: "", simulation: refs });
+  flow.nodes.push(step("summary", { language: "th", focus: "" }), action);
+  flow.edges.push(edge("window", "summary"), edge("summary", "action", "success"));
+  const saved = { id: 1, revision: 1, name: "Fixture", definition: flow };
+  const parsed = model.parseWorkflow(saved).definition;
+  assert.deepEqual(parsed.nodes.at(-1).simulation, refs);
+  assert.deepEqual(workflowIssues(parsed), []);
+  action.integration_id = 9;
+  assert.throws(() => model.parseWorkflow(saved));
+  action.integration_id = null;
+  action.simulation = [];
+  assert.ok(workflowIssues(flow).some(issue => issue.code === "integration"));
+});
+
+test("report settings preserve CSV and executive options across save and reopen", () => {
+  const template = {layout:"executive",header:"{workflow}",footer:"v{revision}",logo:true,chart:false};
+  const files = step("artifacts",{formats:["csv","pdf","xlsx","md","docx","html"],template});
+  const saved = {id:3,revision:1,name:"Fixture",definition:{version:1,nodes:[files],edges:[]}};
+  assert.deepEqual(model.parseWorkflow(saved).definition.nodes[0],files);
+  files.template = {...template,layout:"unknown"};
+  assert.throws(()=>model.parseWorkflow(saved));
+  delete files.template;
+  assert.deepEqual(model.parseWorkflow(saved).definition.nodes[0],files);
+});
+
+test("run history distinguishes live, pending and completed simulations and preserves export limits", () => {
+  const entry = { node_id: "out", kind: "action", skipped: false, branches: [] };
+  const receipt = { id: "email", status: "accepted", attempts: 2 };
+  const run = action => model.parseRun({
+    id: 1, revision: 1, matched_count: 1, at: "", start_at: "", channel: "", messages: [],
+    logic: [{ ...entry, action: { status: "preview", ...action } },
+      { ...entry, kind: "artifacts", node_id: "files", artifacts: {
+        status: "partial", files: [], failed: ["pdf"], oversized: ["pdf"], limits: { pdf: "footer" },
+      } }],
+  }).logic;
+  assert.equal(run({})[0].action.simulation, null);
+  assert.deepEqual(run({ simulation: [] })[0].action.simulation, []);
+  assert.deepEqual(run({ simulation: [receipt] })[0].action.simulation, [receipt]);
+  assert.throws(() => run({ simulation: [{ ...receipt, attempts: -1 }] }));
+  assert.deepEqual(run({})[1].artifacts.issues, [{ format: "pdf", reason: "footer" }]);
+});

@@ -18,9 +18,10 @@ function parseDestinations(value: unknown) {
 }
 
 export function WorkspaceDestinations({ workspaceId, channelId, tr, defaultOpen = false, onChange }: {
-  workspaceId: number; channelId: number; tr: Translate; defaultOpen?: boolean; onChange?: () => void;
+  workspaceId: number; channelId: number | null; tr: Translate; defaultOpen?: boolean; onChange?: () => void;
 }) {
-  const path = `/convoflow/workspaces/${workspaceId}/channels/${channelId}/destinations`;
+  const channelPath = channelId === null ? "" : `/channels/${channelId}`;
+  const path = `/convoflow/workspaces/${workspaceId}${channelPath}/destinations`;
   const [open, setOpen] = useState(defaultOpen);
   const [items, setItems] = useState<ReturnType<typeof parseDestinations>>();
   const [pending, setPending] = useState<number>();

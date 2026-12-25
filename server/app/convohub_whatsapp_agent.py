@@ -137,10 +137,16 @@ async def reply_with_agent(job: ReplyJob) -> None:
     if prepared is None:
         return
     agent, context = prepared
-    async with asyncio.timeout(AGENT_TIMEOUT):
-        answer = await reply_workspace_team(agent.team, context)
+    from app.convoflow_incidents import agent_signal
+    try:
+        async with asyncio.timeout(AGENT_TIMEOUT):
+            answer = await reply_workspace_team(agent.team, context)
+    except Exception:
+        await asyncio.to_thread(agent_signal, get_db, job.channel_id, job.thread_id, job.inbound_id, "ai_failed")
+        raise
     text = answer.text.strip()[:4096]
     if not text:
+        await asyncio.to_thread(agent_signal, get_db, job.channel_id, job.thread_id, job.inbound_id, "ai_uncertain")
         return
     reservation = await asyncio.to_thread(reserve_reply, job, text)
     if reservation is None:
