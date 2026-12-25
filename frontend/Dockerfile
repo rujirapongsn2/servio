@@ -1,5 +1,5 @@
 # Stage 1: Dependencies and Build
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -7,7 +7,8 @@ WORKDIR /app
 COPY package*.json ./
 
 # Install all dependencies (including devDependencies needed for build)
-RUN npm ci
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm ci --no-audit --no-fund
 
 # Copy source code
 COPY . .
@@ -24,10 +25,10 @@ ENV NEXT_PUBLIC_ENABLE_GEMINI_DOCUMENT_SEARCH=$NEXT_PUBLIC_ENABLE_GEMINI_DOCUMEN
 RUN npm run build
 
 # Remove devDependencies after build to reduce image size
-RUN npm prune --production
+RUN npm prune --omit=dev --no-audit --no-fund
 
 # Stage 2: Production Runtime
-FROM node:20-alpine AS runner
+FROM node:24-alpine AS runner
 
 WORKDIR /app
 
