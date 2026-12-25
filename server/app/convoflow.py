@@ -37,7 +37,7 @@ from app.convoflow_schedule_types import (
     ACTIVE, CONFIRMED, LEASE, REVIEW_STATES, AuditEvent, Delivery, Job, JobPage, Schedule, ScheduleInput, audit_job, delivery_outcome,
     next_occurrence, record_slots, stalled,
 )
-from app.convoflow_sources import PREFIXES, Key, Messages, Part, encode, order
+from app.convoflow_sources import PREFIXES, Key, Messages, Part, decode, encode, order
 from app.convoflow_summary import MAX_EXCERPT_CHARS, MAX_INPUT_CHARS, SourceExcerpt, summarize
 from app.convohub_registry import (
     HubChannel, HubGrant, HubLineAccount, Workspace, WorkspaceAccess, WorkspaceChannel,
@@ -69,6 +69,7 @@ TRACE_LIMIT = 10_000  # Larger condition trees use paged routing or compact Data
 BATCH_SIZE = 500
 BATCH_SLICE_SECONDS = 90
 DECISION_CALL_LIMIT = 12
+EARLIER_CONTEXT = timedelta(days=1)
 SUMMARY_CALL_LIMIT = 6
 MODEL_TIME_LIMIT = 60
 MAX_WORKFLOW_NODES = 30
@@ -1270,17 +1271,109 @@ def settle_job(db, job: Job | None):
         audit_job(db, job, now_utc(), "job")
 
 
+INVALID_ATTEMPTS = 3
+
+
+def extracts_orders_only(nodes) -> bool:
+    """Workflows that remember which messages were read. Their only output is the order review queue."""
+    steps = [node for node in nodes if isinstance(node, LOGIC_TYPES)]
+    return bool(steps) and all(isinstance(node, Extract) and node.task == "order" for node in steps)
+
+
+@dataclass
+class Progress:
+    """What earlier runs of an order extraction already settled, per step and message."""
+    done: dict[str, dict[Key, str]]
+    attempts: dict[str, dict[Key, int]]
+    broken: set[int]
+
+
+def extraction_items(db: Session, workflow_id: int, revision: int, *where):
+    """Review items with whether a person closed them."""
+    index, review = orders.ReviewItem, orders.Review
+    closed = select(review.revision).where(
+        review.run_id == index.run_id, review.node_id == index.node_id, review.position == index.position,
+        review.action.in_(("approve", "reject"))).exists()
+    return db.execute(select(index, closed.label("closed"), Run.start_at).join(Run, Run.id == index.run_id).where(
+        Run.workflow_id == workflow_id, Run.revision == revision, *where)).all()
+
+
+def superseded(queued) -> bool:
+    """A later run read this group again."""
+    return queued.finished_at is not None and queued.started_at is None
+
+
+def unanswered(queued) -> bool:
+    """The next run must read this group: no answer, an unusable one, or it already moved to a later run."""
+    item = queued.proposal
+    return superseded(queued) or item["status"] == "unavailable" or (
+        item["status"] == "invalid" and item.get("attempts", INVALID_ATTEMPTS) < INVALID_ATTEMPTS)
+
+
+def broken_items(db: Session, messages: Messages, rows) -> list:
+    """Open items that lost some messages. Nobody can review them, so what is left needs another read."""
+    opened = [row for row in rows if not row.closed and not superseded(row[0])]
+    visible = visible_ids(db, messages, list(dict.fromkeys(key for row in opened for key in row[0].proposal["input_ids"])))
+    return [row for row in opened if 0 < len(visible & set(row[0].proposal["input_ids"])) < len(row[0].proposal["input_ids"])]
+
+
+def reopened_from(db: Session, messages: Messages, workflow_id: int, revision: int, previous: datetime) -> datetime:
+    """Move the window back over groups that a removed message broke during the last day."""
+    rows = extraction_items(db, workflow_id, revision, Run.at >= previous - EARLIER_CONTEXT)
+    return min([previous, *(row.start_at for row in broken_items(db, messages, rows))])
+
+
+def read_progress(db: Session, messages: Messages, workflow_id: int, revision: int, start: datetime) -> Progress:
+    rows = extraction_items(db, workflow_id, revision, Run.at >= start)
+    progress = Progress(defaultdict(dict), defaultdict(dict), {row[0].id for row in broken_items(db, messages, rows)})
+    for queued, closed, _ in rows:
+        item, node = queued.proposal, queued.node_id
+        for key in item["input_ids"]:
+            if closed:
+                progress.done[node][key] = "valid"
+            elif not unanswered(queued) and queued.id not in progress.broken:
+                progress.done[node].setdefault(key, item["status"])
+            progress.attempts[node][key] = max(progress.attempts[node].get(key, 0), item.get("attempts", 0))
+    return progress
+
+
+def supersede(db: Session, workflow_id: int, revision: int, start: datetime, run_id: int, pending: list[dict], broken: set[int]):
+    """Leave one open item per group: the one from the run that just read it."""
+    now = now_utc()
+    groups = [(item["node_id"], set(item["proposal"]["input_ids"])) for item in pending]
+    for item, closed, _ in extraction_items(db, workflow_id, revision, Run.at >= start, Run.id != run_id):
+        busy = item.started_at and not item.finished_at and now < item.started_at + timedelta(minutes=1)
+        if not closed and not busy and (unanswered(item) or item.id in broken) and any(
+                node == item.node_id and set(item.proposal["input_ids"]) & keys for node, keys in groups):
+            item.started_at, item.finished_at = None, now
+
+
+def queued_in_full(db: Session, workflow_id: int, revision: int, run_id: int, logic: list[dict]) -> bool:
+    """An order extraction that read every group. Unclear results wait in the review queue, not in the window."""
+    steps = [entry for entry in logic if entry["kind"] == "extract"]
+    if not steps or any(entry["kind"] not in ("source", "extract") for entry in logic) or any(
+            entry.get("coverage", {}).get("incomplete") for entry in logic if entry["kind"] == "source") or any(
+            item["task"] != "order" for entry in steps for item in entry.get("proposals", [])):
+        return False
+    return not any(unanswered(row[0]) and not row.closed
+                   for row in extraction_items(db, workflow_id, revision, Run.id == run_id))
+
+
 def previous_success(db, workflow, window, now, *, scheduled=False):
     """Where the next window starts: the last complete read, else the first period never read in full."""
     if window.period != "since_success" or workflow is None:
         return None
     received = select(Delivery.run_id).where(Delivery.run_id == Run.id, Delivery.status.in_(CONFIRMED)).exists()
-    query = select(Run.at, Run.start_at, Run.matched_count, Run.logic, Job.status, received).outerjoin(Job, Job.run_id == Run.id).where(
+    query = select(Run.id, Run.at, Run.start_at, Run.matched_count, Run.logic, Job.status, received).outerjoin(Job, Job.run_id == Run.id).where(
         Run.workflow_id == workflow.id, Run.revision == workflow.revision, Run.at < now,
         Job.id.is_not(None) if scheduled else Job.id.is_(None),
     ).order_by(Run.at.desc()).execution_options(yield_per=20)
+    remembers = db.get(WorkspaceWorkflow, workflow.id) is not None and extracts_orders_only(
+        Definition.model_validate(workflow.definition).nodes)
     unread = None
-    for at, start, count, logic, job_status, sent in db.execute(query):
+    for run_id, at, start, count, logic, job_status, sent in db.execute(query):
+        if remembers and queued_in_full(db, workflow.id, workflow.revision, run_id, logic):
+            return at
         # A scheduled report that no destination took stays in the next window. Once one has it, repeating
         # the period would send it twice there, so the others catch up through their own receipts.
         if processing_status(count, logic) in READ_IN_FULL and (not scheduled or sent or job_status in READ_IN_FULL):
@@ -1541,8 +1634,8 @@ def action_entries(definition: Definition, trace: list[dict], workflow_name: str
 
 
 async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], progress: NodeProgress,
-                        outcomes: dict[str, str] | None = None, *, hits, facts=None, context_rows=None):
-    facts = facts or {}
+                        outcomes: dict[str, str] | None = None, *, hits, facts=None, context_rows=None, earlier=None, read=None):
+    facts, earlier = facts or {}, earlier or {}
     trace = []
     clock = asyncio.get_running_loop().time
     deadline = clock() + 18
@@ -1678,19 +1771,37 @@ async def execute_logic(root, children, rooms, excerpts: list[SourceExcerpt], pr
                                 groups[room, fact.get("customer") or key].append(key)
                             elif not fact.get("sender"):
                                 incomplete["missing_identity_or_field"] += 1
-                    for members in groups.values():
-                        remaining = 0 if decisions >= DECISION_CALL_LIMIT else model_deadline - clock()
-                        proposal = await business.extract(node, members, facts, context_rows, remaining)
+                    done = read.done[node.id] if read else {}
+                    served = list(groups.items())
+                    if read:
+                        # The longest waiting message goes first, so the call limit starves nobody.
+                        place = {key: index for index, key in enumerate(hits.order)}
+                        served.sort(key=lambda pair: -max((place[key] for key in pair[1] if key not in done), default=0))
+                    for group, members in served:
+                        for key in members:
+                            if key in done:
+                                routed[done[key]].add(key)
+                                if done[key] != "valid":
+                                    incomplete["context"] += 1
+                        fresh = [key for key in members if key not in done]
+                        if not fresh:
+                            continue
+                        older = [key for key in members[members.index(fresh[-1]):] if key in done
+                                 and facts[key].get("message_type") == "text" and (context_rows[key].text or "").strip()
+                                 ] + earlier.get(group, [])
+                        proposal, calls = await business.read_group(
+                            node, fresh, older, facts, context_rows,
+                            lambda used=decisions: 0 if used >= DECISION_CALL_LIMIT else model_deadline - clock())
+                        decisions += calls
+                        if read and proposal["status"] == "invalid":
+                            proposal["attempts"] = 1 + max(read.attempts[node.id].get(key, 0) for key in fresh)
                         proposals.append(proposal)
                         status = proposal["status"]
                         if proposal.get("deferred"):
-                            incomplete["budget"] += len(members)
-                        else:
-                            if not proposal.pop("skipped_input", False):
-                                decisions += 1
-                            if status != "valid":
-                                incomplete["model_error" if status != "uncertain" else "context"] += len(members)
-                        routed[status].update(members)
+                            incomplete["budget"] += len(fresh)
+                        elif status != "valid":
+                            incomplete["model_error" if status != "uncertain" else "context"] += len(fresh)
+                        routed[status].update(fresh)
                 elif isinstance(node, Condition):
                     routed, missing = partition(node, selected_rooms, hits, facts, outcomes)
                     if missing:
@@ -1857,7 +1968,7 @@ def visible_entry(node: dict, visible_ids: set[int], delivery: dict | None = Non
     ]}
     if "proposals" in node:
         public["proposals"] = [
-            {k:v for k,v in item.items() if k not in ("fingerprint", "input_ids", "subject")}
+            {k:v for k,v in item.items() if k not in ("fingerprint", "input_ids", "subject", "context_ids", "attempts")}
             if set(item["input_ids"]) <= visible_ids else {"status":"source_unavailable"}
             for item in node["proposals"]]
     if summary := node.get("summary"):
@@ -2092,6 +2203,39 @@ def load_rooms(db: Session, messages: Messages, ids: list[Key], nodes, projectio
     return rooms, excerpts, hits, facts, context_rows
 
 
+def earlier_messages(db: Session, messages: Messages, window, keyword, nodes, start: datetime, rooms, facts, context_rows) -> dict:
+    """What the same customers wrote in the same rooms during the day before an incremental window, newest first.
+
+    An order and its confirmation can fall in different runs. Only customers with new messages are looked up.
+    """
+    if window.period != "since_success" or (keyword and keyword.words) or not any(
+            isinstance(node, Extract) and node.task == "order" for node in nodes):
+        return {}
+    current = {(room, facts[key]["customer"]) for room, (keys, *_) in rooms.items() for key in keys
+               if facts.get(key, {}).get("sender") == "customer" and facts[key].get("customer")}
+    wanted = defaultdict(list)
+    for channel_type, room in map(decode, {room for room, _ in current}):
+        wanted[channel_type].append(room)
+    if not wanted:
+        return {}
+    rows = db.execute(messages.ordered(lambda reader: [
+        reader.at >= start - EARLIER_CONTEXT, reader.at < start, reader.role == "user",
+        reader.room.in_(wanted.get(reader.channel_type, []))]).limit(TRACE_LIMIT)).all()
+    earlier = defaultdict(list)
+    for page in pages([encode(row.channel_type, row.id) for row in rows]):
+        found = dict(event_facts(db, messages, page))
+        records = messages.rows(db, page, ("room", "role", "text"))
+        for key in page:
+            fact, record = found.get(key), records.get(key)
+            if not fact or not record or fact["message_type"] != "text" or not (record.text or "").strip():
+                continue
+            group = encode(record.channel_type, record.room), fact["customer"]
+            if group in current:
+                facts[key], context_rows[key] = fact, record
+                earlier[group].append(key)
+    return earlier
+
+
 def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime, progress: NodeProgress = ignore_progress,
               *, schedule_generation: str | None = None, actor_id: int | None = None,
               claim: BatchClaim | None = None):
@@ -2134,6 +2278,9 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
         progress(source.id, *(completed_node(entry) if entry else ("succeeded", [])))
         progress(window.id, "running", [])
         previous = previous_success(db, workflow, window, now, scheduled=bool(claim))
+        incremental = scope is not None and window.period == "since_success" and extracts_orders_only(definition.nodes)
+        if incremental and previous:
+            previous = reopened_from(db, messages, workflow.id, workflow.revision, previous)
         start, end = window.bounds(now, previous)
         if keyword:
             # The query applies both filters together. With a keyword node, it owns the query.
@@ -2220,6 +2367,7 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                                          connections, terms, branches_for, RESULT_LIMIT)
             else:
                 ids, projections, matched_terms = read_projection(db, claim.job_id, compact, terms)
+    earlier, read = {}, None
     if logic_root is not None and not compact:
         with get_db() as db:
             current = owned(db, user, workflow_id, write=True)
@@ -2231,6 +2379,9 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                 if len(visible_ids(db, messages, ids)) != len(ids):
                     raise SourceChanged()
             rooms, excerpts, hits, facts, context_rows = load_rooms(db, messages, ids, definition.nodes, projections)
+            earlier = earlier_messages(db, messages, window, keyword, definition.nodes, start, rooms, facts, context_rows)
+            if incremental:
+                read = read_progress(db, messages, workflow_id, revision, start)
             if sales:
                 rooms, hits, facts = orders.expand(sales_rows, rooms, hits, facts)
             elif scope and any(isinstance(n, Condition) and n.scope == "order" for n in definition.nodes):
@@ -2248,7 +2399,10 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
                     job.current_node, job.last_progress_at = node, now_utc()
             progress(node, status, branches)
 
-        trace = asyncio.run(execute_logic(logic_root, connections, rooms, excerpts, track, hits=hits, facts=facts, context_rows=context_rows))
+        trace = asyncio.run(execute_logic(logic_root, connections, rooms, excerpts, track, hits=hits, facts=facts, context_rows=context_rows,
+                                          earlier=earlier, read=read))
+        # Later access checks and evidence links cover the earlier messages a proposal used.
+        ids = list(dict.fromkeys([*ids, *(key for entry in trace for item in entry.get("proposals", []) for key in item["input_ids"])]))
     if sales:
         orders.cite(trace, sales_rows)
     if batch_report and total > TRACE_LIMIT:
@@ -2299,6 +2453,8 @@ def build_run(workflow_id: int, expected_revision: int, user: str, now: datetime
             ]
             if pending:
                 db.execute(insert(orders.ReviewItem), pending)
+                if read:
+                    supersede(db, workflow_key, revision, start, row.id, pending, read.broken)
         if claim:
             job = claim.lock(db, workflow_id)
             if job.actor_id is not None and job.actor_id != authorized_id:
@@ -2450,9 +2606,11 @@ def build_step(workflow_id: int, node_id: str, expected_revision: int, user: str
             else:
                 ids = read_matches(db, messages, start, end, keyword)
             rooms, excerpts, hits, facts, context_rows = load_rooms(db, messages, ids, [node])
+            earlier = earlier_messages(db, messages, window, keyword, [node], start, rooms, facts, context_rows)
 
     if entry is None:
-        trace = asyncio.run(execute_logic(node, {}, rooms, excerpts, ignore_progress, path_outcomes(parents, node.id), hits=hits, facts=facts, context_rows=context_rows))
+        trace = asyncio.run(execute_logic(node, {}, rooms, excerpts, ignore_progress, path_outcomes(parents, node.id), hits=hits, facts=facts, context_rows=context_rows,
+                                          earlier=earlier))
         entry = trace[0]
     with get_db() as db:
         current = owned(db, user, workflow_id, lock=True, write=True)
@@ -3126,13 +3284,13 @@ def verified_proposal(item, rows, facts):
 
 def review_summary(item, queued):
     result = {k:item[k] for k in ("task", "status", "data", "evidence", "model")}
-    if item.get("deferred"):
+    if item.get("deferred") and not superseded(queued):
         result["deferred"] = queued.started_at is None
         result["retrying"] = queued.started_at is not None
     return result
 
 
-def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=False):
+def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=False, lookup=None, entry=None):
     workflow = owned(db, user, workflow_id, write=True, lock=lock)
     scope = db.get(WorkspaceWorkflow, workflow.id)
     actor = principal(db, user)
@@ -3156,7 +3314,21 @@ def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=F
     rows = source.rows(db, keys, ("text", "at", "room"))
     facts = dict(event_facts(db, source, keys))
     customer, item = verified_proposal(item, rows, facts)
-    reference = (item["data"] or {}).get("reference") or (
+    if extra := item.get("context_ids"):
+        # Context is optional. Whatever was removed since is simply not offered again.
+        known = dict(event_facts(db, source, extra))
+        for key, record in source.rows(db, extra, ("text", "at", "room")).items():
+            if known.get(key, {}).get("customer") == customer:
+                rows[key], facts[key] = record, known[key]
+    if entry:
+        if not customer or superseded(queued):
+            raise HTTPException(409, "This group cannot take an entered order.")
+        try:
+            item = business.entered(item, entry, rows)
+        except ValueError as exc:
+            detail = "Invalid order." if isinstance(exc, business.ValidationError) else str(exc) + "."
+            raise HTTPException(422, detail) from None
+    reference = (item["data"] or {}).get("reference") or lookup or (
         "customer" if item["task"] == "customer" else business.digest(sorted(item["evidence"], key=order)))
     record_id = business.digest([scope.workspace_id, customer, item["task"], reference])
     versions = list(db.scalars(select(business.BusinessVersion).where(
@@ -3166,14 +3338,15 @@ def proposal_context(db, user, workflow_id, run_id, node_id, position, *, lock=F
 
 @router.get(BUSINESS_PATH)
 def review_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int,
-                    user: str = Depends(require_editor)):
+                    reference: business.Code | None = Query(None), user: str = Depends(require_editor)):
     with get_db() as db:
-        _, _, record_id, item, versions, rows, _, queued = proposal_context(db, user, workflow_id, run_id, node_id, position)
+        _, _, record_id, item, versions, rows, _, queued = proposal_context(
+            db, user, workflow_id, run_id, node_id, position, lookup=reference)
         decisions = orders.reviews(db, run_id, node_id, position)
         return {"record_id":record_id, "version":len(versions), "proposal":review_summary(item, queued),
                 "reviews":[{"revision":d.revision, "action":d.action, "at":d.at, "reason":d.reason,
                             "actor_id":d.actor_id, "correction":d.correction} for d in decisions],
-                "messages":[{"id":k, "text":rows[k].text, "cited":k in item["evidence"]} for k in item["input_ids"]],
+                "messages":[{"id":k, "text":rows[k].text, "cited":k in item["evidence"]} for k in business.review_keys(item, rows)],
                 "history":[{"version":v.version, "status":v.status, "at":v.at, "actor_id":v.actor_id,
                             "run_id":v.run_id, "data":v.data, "reason":v.reason} for v in versions]}
 
@@ -3185,6 +3358,8 @@ def retry_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int
     args = user, workflow_id, run_id, node_id, position
     with get_db() as db:
         actor, _, _, item, _, rows, facts, queued = proposal_context(db, *args, lock=True)
+        if superseded(queued):
+            raise HTTPException(409, "A later run read this group.")
         if queued.finished_at:
             return review_summary(item, queued)
         decisions = orders.reviews(db, run_id, node_id, position)
@@ -3195,11 +3370,12 @@ def retry_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: int
         node = Extract.model_validate(next(n for n in definition["nodes"] if n["id"] == node_id))
         queued.started_at, queued.started_by = now_utc(), actor
         revision = len(decisions)
-    result = asyncio.run(business.extract(node, item["input_ids"], facts, rows, 12))
+    older = [key for key in item.get("context_ids", []) if key in rows]
+    result, _ = asyncio.run(business.read_group(node, item["input_ids"], older, facts, rows, lambda: 12))
     with get_db() as db:
         current, _, _, original, _, _, _, queued = proposal_context(db, *args, lock=True)
         if (actor != current or queued.started_by != actor or queued.finished_at
-                or result["fingerprint"] != original["fingerprint"]
+                or item["fingerprint"] != original["fingerprint"]
                 or revision != len(orders.reviews(db, run_id, node_id, position))):
             raise HTTPException(409, "Review changed during extraction.")
         queued.finished_at, queued.proposal = now_utc(), result
@@ -3212,7 +3388,8 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
     from sqlalchemy.exc import IntegrityError
     with get_db() as db:
         actor, workspace, record_id, item, versions, rows, _, queued = proposal_context(
-            db, user, workflow_id, run_id, node_id, position, lock=True)
+            db, user, workflow_id, run_id, node_id, position, lock=True,
+            entry=body if body.action == "approve" and body.evidence is not None else None)
         if queued.started_at and not queued.finished_at and now_utc() < queued.started_at + timedelta(minutes=1):
             raise HTTPException(409, "Extraction in progress.")
         decisions = orders.reviews(db, run_id, node_id, position)
@@ -3232,8 +3409,9 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
             return {"status":body.action, "duplicate":bool(terminal)}
         if item["status"] != "valid" or not item["evidence"]:
             raise HTTPException(409, "Insufficient evidence.")
-        original = item["data"]
-        if body.correction is not None:
+        typed = body.evidence is not None
+        original = None if typed else item["data"]
+        if body.correction is not None and not typed:
             try:
                 schema = business.SCHEMAS.get(item["task"], business.Finding)
                 corrected = schema.model_validate(body.correction)
@@ -3245,7 +3423,7 @@ def approve_proposal(workflow_id: int, run_id: int, node_id: NodeId, position: i
                     or data.get("currency") != original.get("currency")):
                 raise HTTPException(422, "Cannot change reference, currency or intent.")
             item = {**item, "data":data}
-        if item["task"] in ("order", "feedback", "product") or body.correction is not None:
+        if not typed and (item["task"] in ("order", "feedback", "product") or body.correction is not None):
             schema = business.SCHEMAS.get(item["task"], business.Finding)
             if not business.supported(schema.model_validate(item["data"]), item["input_ids"], rows, item["evidence"]):
                 raise HTTPException(422, "Insufficient evidence for the reviewed data.")
@@ -3349,6 +3527,7 @@ def business_queue(workspace_id: int, before: int | None = Query(None, gt=0),
                  .join(WorkspaceWorkflow, WorkspaceWorkflow.workflow_id == Workflow.id)
                  .where(index.workspace_id == workspace_id, WorkspaceWorkflow.workspace_id == workspace_id,
                         Workflow.id.in_(accessible_ids(db, user, workspace_id)), Run.revision == Workflow.revision,
+                        or_(index.finished_at.is_(None), index.started_at.is_not(None)),
                         ~decisions.where(review.action.in_(("approve", "reject"))).exists()))
         if before:
             query = query.where(index.id < before)

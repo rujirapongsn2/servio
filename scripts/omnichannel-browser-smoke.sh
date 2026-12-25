@@ -50,6 +50,8 @@ from tests.test_convoflow_sources import flow, DATASET, WORKFLOWS
 from app import convoflow_business as business
 async def fake_extract(task, instruction, texts, model):
     assert task == "order" and len(texts) == 1
+    if instruction == "unclear":
+        return json.dumps({"status":"uncertain","evidence":[1]})
     return json.dumps({"status":"valid","evidence":[1],"data":{"reference":"REF42","intent":"confirm",
                        "currency":"THB","items":[{"sku":"A","quantity":8,"unit_price":"1000"}]}})
 patch.setattr(business, "propose", fake_extract)
@@ -60,6 +62,13 @@ for i,n in enumerate(proposal["definition"]["nodes"]):
     n["x"]=210*i
 created = api.post(WORKFLOWS,json=proposal)
 assert created.status_code == 201
+unclear=json.loads(json.dumps(proposal))
+unclear["name"]="Order entry"
+next(n for n in unclear["definition"]["nodes"] if n["id"]=="ex")["instruction"]="unclear"
+manual=api.post(WORKFLOWS,json=unclear)
+assert manual.status_code==201
+for _ in range(2):
+    assert api.post(f"{WORKFLOWS}/{manual.json()['id']}/runs",json={"revision":1}).status_code==201
 from app import convoflow
 with patch.context() as budget:
     budget.setattr(convoflow, "DECISION_CALL_LIMIT", 0)
@@ -136,7 +145,7 @@ try:
         if app.started:break
         time.sleep(.1)
     assert app.started
-    subprocess.run(["node","ui.cjs"],cwd=os.environ["UITMP"],check=True,timeout=150)
+    subprocess.run(["node","ui.cjs"],cwd=os.environ["UITMP"],check=True,timeout=210)
 finally:
     app.should_exit=True
     thread.join(5)
@@ -418,6 +427,28 @@ try {
  await page.waitForFunction(n=>document.querySelectorAll('details[data-review] > summary').length===n-2,count);
  await page.waitForFunction(()=>document.activeElement.matches('details[data-review] > summary') || document.activeElement.innerText==='โหลดล่าสุด');
  console.log('UI PASS',width,'order review and retry');
+ const unclear=page.locator('details[data-review]').filter({hasText:'Order entry · #'});
+ const left=await unclear.count();
+ const typed=unclear.first();
+ await typed.locator('> summary').click();
+ await typed.getByRole('button',{name:'ตรวจหลักฐานและประวัติ'}).click();
+ await typed.getByRole('button',{name:'กรอก Order เองจากหลักฐาน'}).click();
+ const approveTyped=typed.getByRole('button',{name:'ยืนยันข้อมูล',exact:true});
+ await typed.getByLabel('เลข Order').fill('REF42');
+ await typed.getByLabel('SKU').fill('A');
+ await typed.getByLabel('จำนวน').fill('8');
+ await typed.getByLabel('ราคาต่อหน่วย').fill('1000');
+ await typed.getByLabel('เหตุผลการตรวจ').fill('Fixture entry');
+ assert.equal(await approveTyped.isDisabled(),true);
+ await typed.getByRole('checkbox').first().check();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ if(process.env.SMOKE_SHOTS)await typed.screenshot({path:`${process.env.SMOKE_SHOTS}/order-entry-${width}.png`});
+ await approveTyped.click();
+ await typed.getByText('Order นี้มีประวัติแล้ว',{exact:false}).waitFor();
+ await approveTyped.click();
+ await page.waitForFunction(n=>[...document.querySelectorAll('details[data-review] > summary')].filter(x=>x.innerText.includes('Order entry')).length===n-1,left);
+ await page.getByText('เคยบันทึกแล้ว · confirmed').waitFor();
+ console.log('UI PASS',width,'order entered by a person');
  await page.goto(url+'/flow?workspace=11');
  await page.getByText('Net sales',{exact:false}).first().click();
  await page.locator('.react-flow__node[data-id="sales"]').click();
@@ -428,7 +459,74 @@ try {
  await page.getByText('8000.00',{exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
  console.log('UI PASS',width,'net sales');
- }catch(e){console.log((await page.locator('body').innerText()).slice(0,640));throw e}
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByRole('button',{name:'เริ่มจาก Template'}).click();
+ const gallery=page.getByRole('dialog',{name:'เริ่มจาก Template'});
+ await gallery.locator('[data-template]').first().waitFor();
+ assert.equal(await gallery.locator('[data-template]').count(),8);
+ await gallery.locator('[data-template="TPL01"] summary').click();
+ assert.equal(await gallery.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+ if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/templates-${width}.png`});
+ await gallery.getByRole('button',{name:'ใช้ ยอด Order รายวัน'}).click();
+ assert.equal(await page.getByLabel('ชื่อ Workflow').inputValue(),'ยอด Order รายวัน');
+ assert.equal(await page.locator('.react-flow__node').count(),7);
+ if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/template-draft-${width}.png`});
+ const timed=page.waitForResponse(r=>r.url().endsWith('/schedule')&&r.request().method()==='PUT');
+ await page.getByRole('button',{name:'บันทึกฉบับร่าง'}).click();
+ const plan=(await (await timed).json()).config;
+ assert.deepEqual([plan.enabled,plan.deliver,plan.local_time,plan.timezone],[false,false,'08:00','Asia/Bangkok']);
+ await page.getByText('บันทึกฉบับร่างแล้ว ตั้งเวลาไว้ให้แต่ยังไม่เปิด').waitFor();
+ await page.getByRole('button',{name:'รันตอนนี้',exact:true}).click();
+ await page.locator('.react-flow__node[data-id="sales"] [data-run-status]').waitFor();
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+ console.log('UI PASS',width,'template to workflow draft with its time off');
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByRole('button',{name:'เริ่มจาก Template'}).click();
+ await gallery.getByRole('button',{name:'ใช้ ยอด Order รายวัน'}).click();
+ await page.route(/\/schedule$/,route=>route.request().method()==='PUT'?route.fulfill({status:503,json:{detail:'Fixture outage'}}):route.fallback());
+ await page.getByRole('button',{name:'บันทึกและรัน',exact:true}).click();
+ await page.getByText(/เติมเวลาไม่สำเร็จ โปรดตั้งเวลาเอง: ทุกวัน 08:00/).waitFor();
+ await page.unroute(/\/schedule$/);
+ console.log('UI PASS',width,'unsaved template time is reported after a run');
+ await page.goto(url+'/flow?workspace=11');
+ await page.getByRole('button',{name:'เริ่มจาก Template'}).click();
+ await gallery.getByRole('button',{name:'ใช้ ข้อร้องเรียนรุนแรง'}).click();
+ const filled=page.locator('[data-rule-template="TPL05"]');
+ const pick=queue.locator('select').first();
+ await pick.waitFor();
+ assert.equal(await pick.inputValue(),'');
+ assert.equal(await filled.count(),0);
+ await pick.selectOption('1');
+ await filled.waitFor();
+ await filled.getByText(width===390?/^แจ้งครั้งแรก → หัวหน้า/:/^คำร้องเรียน → ร้องเรียน, ของเสียหาย, /).waitFor();
+ await filled.getByText('ผู้รับแจ้งของช่องทาง · หัวหน้า → เจ้าของ').waitFor();
+ await queue.locator('input[name="complaints"]').fill('ร้องเรียน, ของเสียหาย');
+ assert.equal(await queue.locator('select[name="first"]').inputValue(),'manager');
+ assert.equal(await queue.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+ if(process.env.SMOKE_SHOTS)await page.screenshot({path:`${process.env.SMOKE_SHOTS}/template-rule-${width}.png`});
+ const ruled=page.waitForResponse(r=>r.url().endsWith('/rule')&&r.request().method()==='PUT');
+ await queue.getByRole('button',{name:'บันทึกกฎ',exact:true}).click();
+ const stored=await (await ruled).json();
+ assert.equal(stored.enabled,true);
+ assert.ok(stored.complaints.includes('ร้องเรียน')&&stored.complaints.includes('ของเสียหาย'));
+ await filled.waitFor({state:'detached'});
+ await queue.getByText('บันทึกแล้ว',{exact:true}).waitFor();
+ assert.equal(await queue.locator('input[name="complaints"]').inputValue(),'ร้องเรียน, ของเสียหาย');
+ await pick.selectOption('5');
+ await filled.waitFor();
+ await page.keyboard.press('Escape');
+ await filled.waitFor({state:'detached'});
+ await page.getByLabel('สิทธิ์จัดการ Workflow ใหม่').selectOption('5');
+ await page.getByRole('button',{name:'เริ่มจาก Template'}).click();
+ await gallery.getByRole('button',{name:'ใช้ ลูกค้ารอเกิน SLA'}).click();
+ await page.locator('[data-rule-template="TPL06"]').waitFor();
+ assert.equal(await pick.inputValue(),'5');
+ await page.keyboard.press('Escape');
+ await page.getByRole('button',{name:/คิวเหตุและ SLA/}).click();
+ await queue.getByText('กฎเหตุการณ์และ SLA').waitFor();
+ assert.equal(await filled.count(),0);
+ console.log('UI PASS',width,'template to channel rule');
+ }catch(e){console.log(e.stack,(await page.locator('body').innerText()).slice(0,640));await page.unrouteAll({behavior:'ignoreErrors'});throw e}
  await page.waitForLoadState('networkidle'); await page.unrouteAll({behavior:'wait'});await page.close()
  }
 }finally{if(browser)await browser.close();server.kill('SIGTERM')}

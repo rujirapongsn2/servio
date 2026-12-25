@@ -533,20 +533,24 @@ function parseStep(value: unknown): Step {
   throw new Error("Invalid node settings");
 }
 
-export function parseWorkflow(value: unknown): Workflow {
-  if (!isRow(value) || !id(value.id) || !id(value.revision) || typeof value.name !== "string"
-    || !isRow(value.definition) || value.definition.version !== 1 || !Array.isArray(value.definition.nodes)
-    || !Array.isArray(value.definition.edges)) throw new Error("Invalid workflow");
-  const edges = value.definition.edges.map((edge: unknown) => {
+export function parseDefinition(value: unknown): Definition {
+  if (!isRow(value) || value.version !== 1 || !Array.isArray(value.nodes) || !Array.isArray(value.edges)) throw new Error("Invalid workflow");
+  const edges = value.edges.map((edge: unknown) => {
     if (!isRow(edge) || typeof edge.source !== "string" || typeof edge.target !== "string") throw new Error("Invalid connection");
     return { source: edge.source, target: edge.target, branch: typeof edge.branch === "string" ? edge.branch : null };
   });
+  return { version: 1, nodes: value.nodes.map(parseStep), edges };
+}
+
+export function parseWorkflow(value: unknown): Workflow {
+  if (!isRow(value) || !id(value.id) || !id(value.revision) || typeof value.name !== "string") throw new Error("Invalid workflow");
+  const definition = parseDefinition(value.definition);
   const scoped = value.workspace_id !== undefined || value.channel_id !== undefined;
   if (scoped && (!id(value.workspace_id) || (value.channel_id !== null && !id(value.channel_id)))) throw new Error("Invalid workflow scope");
   const scope = id(value.workspace_id) && (value.channel_id === null || id(value.channel_id))
     ? { workspaceId: value.workspace_id, channelId: value.channel_id } : undefined;
   return { id: value.id, name: value.name, revision: value.revision,
-    definition: { version: 1, nodes: value.definition.nodes.map(parseStep), edges }, ...(scope && { scope }),
+    definition, ...(scope && { scope }),
     ...(value.activity !== undefined && { activity: parseActivity(value.activity) }) };
 }
 
