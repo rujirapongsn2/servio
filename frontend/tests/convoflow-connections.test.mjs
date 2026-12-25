@@ -15,13 +15,16 @@ const edge = (source, target, branch = null) => ({ source, target, branch });
 const graph = (nodes, edges = []) => ({ version: 1, nodes, edges });
 const code = (flow, from, to, branch = null) => connectionBlocker(flow, from, to, branch)?.code ?? null;
 
-// The rule set as it stood before blockers carried reasons; blockers must reject exactly these connections.
+// An independent copy of the rules. Actions may share an output with each other and with the next node.
 function previousCanConnect(graph, connection) {
   const source = graph.nodes.find(item => item.id === connection.source);
   const target = graph.nodes.find(item => item.id === connection.target);
   if (!source || !target || source.id === target.id) return false;
-  if (graph.edges.some(edge => edge.target === target.id || (edge.source === source.id && edge.branch === connection.sourceHandle))) return false;
-  if (target.kind === "action") return source.kind === "summary" && connection.sourceHandle === "success";
+  if (graph.edges.some(edge => edge.target === target.id)) return false;
+  if (target.kind === "action") return source.kind === "summary" ? connection.sourceHandle === "success"
+    : ["semantic", "choice", "condition"].includes(source.kind) && nodeOutputs(source).includes(connection.sourceHandle);
+  if (graph.edges.some(edge => edge.source === source.id && edge.branch === connection.sourceHandle
+    && graph.nodes.find(node => node.id === edge.target).kind !== "action")) return false;
   if (target.kind === "artifacts") return source.kind === "summary" && connection.sourceHandle === "artifacts";
   if (source.kind === "summary" || source.kind === "action" || source.kind === "artifacts") return false;
   const branches = nodeOutputs(source);
@@ -42,7 +45,7 @@ function previousCanConnect(graph, connection) {
   return false;
 }
 
-test("blockers accept exactly the connections the canvas accepted before", () => {
+test("blockers accept exactly the connections the rules allow", () => {
   const kinds = ["manual", "source", "window", "keyword", "semantic", "choice", "condition", "summary", "action", "artifacts"];
   let seed = 7;
   const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
@@ -225,7 +228,7 @@ test("business extraction round trips typed tasks and separates model outcomes f
     assert.deepEqual(parse().definition,flow);
   }
   assert.equal(connectionBlocker(flow,"extract","table","valid"),null);
-  assert.ok(connectionBlocker(flow,"extract","action","valid"));
+  assert.equal(connectionBlocker(flow,"extract","action","valid"),null);
   extract.task = "unknown";
   assert.throws(parse);
 });
@@ -246,4 +249,28 @@ test("order conditions and decimal sales reports retain approval units", () => {
     metric:"sum",field:"order_amount"}}]});
   assert.equal(result.orders,true);
   assert.equal(result.logic[0].summary.rows[0].value,"-0.30");
+});
+
+test("one report feeds several destinations and a branch feeds alerts beside its next node", () => {
+  const nodes = ["window", "condition", "summary", "action"].map(kind => model.newStep(kind));
+  nodes.push(model.newStep("action", nodes));
+  assert.equal(nodes.at(-1).id, "action-2");
+  const flow = graph(nodes, [edge("window", "condition"), edge("condition", "summary", "true"), edge("summary", "action", "success")]);
+  assert.equal(code(flow, "summary", "action-2", "success"), null);
+  assert.equal(code(flow, "condition", "action-2", "true"), null);
+  assert.equal(code(flow, "window", "action-2"), "action_input");
+  assert.equal(code(flow, "condition", "action", "true"), "target_has_input");
+  const alert = { ...flow, edges: [...flow.edges, edge("condition", "action-2", "false")] };
+  assert.equal(model.isAlert(alert, "action-2"), true);
+  assert.equal(model.isAlert(alert, "action"), false);
+  alert.nodes.push(model.newStep("semantic"));
+  assert.equal(code(alert, "condition", "semantic", "false"), null);
+});
+
+test("delivery labels never turn an accepted request into a read one", () => {
+  const label = status => model.runLabel(status, (_, en) => en);
+  assert.equal(label("accepted"), "Accepted by the destination");
+  assert.equal(label("delivered"), "Delivered");
+  assert.equal(label("read"), "Read");
+  assert.notEqual(model.runTone("retryable"), model.runTone("accepted"));
 });

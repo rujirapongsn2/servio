@@ -25,6 +25,7 @@ class Target(BaseModel):
 class Command(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation: Literal["simulate", "retry", "reconcile"]
+    action_id: str | None = Field(default=None, max_length=64)
 
 
 class Receipt(Base):
@@ -49,6 +50,8 @@ class Destination:
     template: str = ""
     mapping: tuple = ()
     outcome: str = "accepted"
+    # What the provider's own status report says later. Empty when it only acknowledges requests.
+    reported: str = ""
 
 
 # The server owns the whole allowlist, including addresses, rooms and mapping.
@@ -62,8 +65,8 @@ FIXTURES = {
     "line_text": Destination("line", "text", "demo-oa", "sales"),
     "line_flex": Destination("line", "flex", "demo-oa", "managers"),
     "wa_text": Destination("whatsapp", "text", "demo-number", "expired-window", "customer", outcome="restricted"),
-    "wa_template": Destination("whatsapp", "template", "demo-number", "opted-in", "customer", template="report_th"),
-    "wa_document": Destination("whatsapp", "document", "demo-number", "sales", attachment="pdf"),
+    "wa_template": Destination("whatsapp", "template", "demo-number", "opted-in", "customer", template="report_th", reported="read"),
+    "wa_document": Destination("whatsapp", "document", "demo-number", "sales", attachment="pdf", reported="delivered"),
     "email": Destination("email", "html", "reports.invalid", "sales@example.invalid",
                          cc="lead@example.invalid", outcome="retryable"),
     "email_xlsx": Destination("email", "html", "reports.invalid", "sales@example.invalid",
@@ -86,7 +89,8 @@ def catalog(scope):
         return {}
     return {name: dict(id=name, version=digest([scope.workspace_id, scope.channel_id, name, asdict(d)])[:32],
                        provider=d.provider, mode=d.mode, audience=d.audience, attachment=d.attachment,
-                       sender=d.sender, recipient=d.recipient, cc=d.cc)
+                       sender=d.sender, recipient=d.recipient, cc=d.cc,
+                       confirms="read" if d.provider == "whatsapp" else "accepted")
             for name, d in FIXTURES.items()}
 
 
@@ -166,6 +170,9 @@ def simulate(db, run, action, arguments, actor_id, now, operation):
         elif operation == "reconcile" and receipt.status == "unconfirmed":
             # Fixture API accepted the original key before timing out. Lookup only.
             receipt.status = "accepted"
+            changed = True
+        elif operation == "reconcile" and receipt.status == "accepted" and d.reported:
+            receipt.status = d.reported
             changed = True
         if changed:
             db.add(AuditEvent(workflow_id=run.workflow_id, revision=run.revision, actor_id=actor_id,

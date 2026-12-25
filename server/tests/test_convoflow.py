@@ -139,10 +139,10 @@ def test_delete_workflow_checks_access_revision_and_active_work(client):
     assert api.delete(path, params={"revision": 1}).status_code == 409
     with get_db() as db:
         db.scalar(select(Job).where(Job.workflow_id == key)).status = "queued"
-        db.add(Delivery(run_id=run_id, status="sending", key="fixture", started_at=CLOCK))
+        db.add(Delivery(run_id=run_id, action_id="action", status="sending", key="fixture", started_at=CLOCK))
     assert api.delete(path, params={"revision": 1}).status_code == 409
     with get_db() as db:
-        db.get(Delivery, run_id).status = "accepted"
+        db.get(Delivery, (run_id, "action")).status = "accepted"
     assert api.delete(path, params={"revision": 1}).status_code == 204
     assert api.get(WORKFLOWS).json() == []
     assert api.get(path + "/runs/latest").status_code == 404
@@ -151,7 +151,7 @@ def test_delete_workflow_checks_access_revision_and_active_work(client):
         if db.bind.dialect.name == "postgresql":
             assert db.get(Schedule, key) is None
             assert db.get(convoflow.Run, run_id) is None
-            assert db.get(Delivery, run_id) is None
+            assert db.get(Delivery, (run_id, "action")) is None
             assert db.get(ArtifactFile, (run_id, "md")) is None
             assert db.scalar(select(Job).where(Job.workflow_id == key)) is None
 
@@ -584,7 +584,7 @@ def action_draft(api, db_session, monkeypatch):
             },
         }))
     integration = api.get(f"{URL}/integrations").json()[0]
-    assert set(integration) == {"id", "name", "version"}
+    assert set(integration) == {"id", "name", "version", "attachment"}
     payload = draft()
     payload["definition"]["nodes"].extend([
         {"kind": "summary", "id": "summary", "x": 0, "y": 0},
@@ -620,7 +620,7 @@ def test_preview_and_unconfirmed_delivery_never_repeat(client, monkeypatch):
     url = f"{workflow}/runs/{result['id']}/deliver"
     for _ in range(2):
         response = api.post(url)
-        assert response.json() == {"status": "unconfirmed"}
+        assert response.json() == {"status": "unconfirmed", "attempts": 1}
     assert len(calls) == 1
     assert api.get(f"{workflow}/runs/latest").json()["logic"][-1]["action"]["status"] == "unconfirmed"
 
@@ -698,7 +698,7 @@ def test_scheduled_delivery_only_when_explicitly_selected(client, monkeypatch):
 
     async def send(config, args, key):
         calls.append((args, key))
-        return "sent"
+        return "accepted"
 
     monkeypatch.setattr(convoflow, "send_report", send)
     payload = action_draft(api, db_session, monkeypatch)
@@ -723,7 +723,7 @@ def test_scheduled_delivery_only_when_explicitly_selected(client, monkeypatch):
     assert info["status"] == "succeeded"
     assert info["run_id"] is not None
     output = api.get(f"{WORKFLOWS}/{workflow_id}/runs/{info['run_id']}").json()
-    assert output["logic"][-1]["action"]["status"] == "sent"
+    assert output["logic"][-1]["action"]["status"] == "accepted"
 
 
 def test_artifacts_are_stored_per_run_and_follow_source_permissions(client, monkeypatch):
@@ -933,7 +933,7 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
     actor[0] = "manager"
     assert api.put(grants + "/9").status_code == 404
     assert api.get(integration_list).json() == [{
-        "id": 9, "name": "Mock Report Destination", "version": payload["definition"]["nodes"][-1]["integration_version"],
+        "id": 9, "name": "Mock Report Destination", "version": payload["definition"]["nodes"][-1]["integration_version"], "attachment": False,
     }]
     created = api.post(WORKFLOWS, json=payload)
     assert created.status_code == 201, created.text
@@ -994,7 +994,7 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
             with db_session() as other:
                 assert other.scalar(select(HubChannel.id).where(HubChannel.id == 1).with_for_update(nowait=True)) == 1
         calls.append(args["report"])
-        return "sent"
+        return "accepted"
 
     monkeypatch.setattr(convoflow, "send_report", send)
     convoflow_worker.process(batch)
@@ -1008,7 +1008,7 @@ def test_workspace_schedule_rechecks_authority(client, monkeypatch, revoked):
         assert db.get(Schedule, workflow_id).enabled == (revoked is None)
         assert (job.run_id is not None) == expected_run
         assert (db.scalar(select(convoflow.Run.id).where(convoflow.Run.workflow_id == workflow_id)) is not None) == expected_run
-        assert (db.scalar(select(Delivery.status)) == "sent") == (revoked is None)
+        assert (db.scalar(select(Delivery.status)) == "accepted") == (revoked is None)
     assert calls == (["Synthetic report"] if revoked is None else [])
 
 
@@ -1268,7 +1268,7 @@ def test_scheduled_summary_outcome(client, monkeypatch, summary_status, expected
     assert run["status"] == expected
     assert run["logic"][-1]["skipped"]
     with get_db() as db:
-        assert db.get(Delivery, job["run_id"]) is None
+        assert db.get(Delivery, (job["run_id"], "action")) is None
 
 
 @pytest.mark.parametrize("outcome,expected", [
@@ -1649,7 +1649,7 @@ def test_worker_loss_after_dispatch_never_resumes_as_input_batch(client, monkeyp
     with get_db() as db:
         job = db.get(Job, batch.job_id)
         assert job.status == "unconfirmed"
-        assert db.get(Delivery, job.run_id).key == calls[0]
+        assert db.get(Delivery, (job.run_id, "action")).key == calls[0]
         assert db.scalar(select(JobPage.job_id)) is None
 
 
@@ -1740,7 +1740,7 @@ def test_recover_exact_commit_boundaries(client, monkeypatch, stop_at):
 
     async def send(config, arguments, key):
         sends.append(key)
-        return "sent"
+        return "accepted"
 
     def stop(*args, **kwargs):
         raise PowerLoss()
@@ -1804,7 +1804,7 @@ def test_two_workers_and_real_heartbeat_during_slow_call(client, monkeypatch):
         assert renewed.wait(5)
         convoflow_worker.enqueue_due(due + convoflow_worker.LEASE)
         assert convoflow_worker.claim(due + convoflow_worker.LEASE) is None
-        return "sent"
+        return "accepted"
 
     def compete():
         barrier.wait(timeout=5)
@@ -1923,7 +1923,7 @@ def test_two_workers_dispatch_missed_reports_once(client, monkeypatch, policy, c
 
     async def send(config, args, key):
         sent.append(key)
-        return "sent"
+        return "accepted"
 
     def work():
         start.wait(timeout=5)
@@ -1985,7 +1985,7 @@ def test_audit_links_trigger_run_delivery_without_payload_or_tokens(client, monk
 
     async def send(config, args, key):
         keys.append(key)
-        return "sent"
+        return "accepted"
 
     monkeypatch.setattr(convoflow, "send_report", send)
     batch = convoflow_worker.claim(due)

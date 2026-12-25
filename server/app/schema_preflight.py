@@ -27,6 +27,8 @@ def missing_schema(connection):
         missing.extend(f"{name}.{column.name}" for column in table.columns if column.name not in columns)
         if name in ("convoflow_workspace_workflows", "convoflow_runs") and not columns.get("channel_id", {}).get("nullable", True):
             missing.append(f"{name}.channel_id (must allow NULL)")
+        if name == "convoflow_deliveries" and set(inspector.get_pk_constraint(name)["constrained_columns"]) != {"run_id", "action_id"}:
+            missing.append(f"{name}.primary key(run_id, action_id)")
         if name == "convohub_whatsapp_messages":
             if not columns.get("wamid", {}).get("nullable", True):
                 missing.append(f"{name}.wamid (must allow NULL)")

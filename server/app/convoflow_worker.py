@@ -11,12 +11,13 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from app.convoflow import (
-    BatchClaim, BatchPaused, InputLimit, RevisionChanged, SourceChanged, Run, Workflow, WorkspaceWorkflow, build_run, deliver_run, now_utc,
-    owned, require_editor, run_info,
+    BatchClaim, BatchPaused, InputLimit, RevisionChanged, SourceChanged, Run, Workflow, WorkspaceWorkflow, build_run, deliver_run, delivered,
+    delivery_reason, now_utc, owned, principal, refuse_delivery, require_editor, run_info,
 )
+from app.convoflow_action import DestinationChanged
 from app.convoflow_monitor import pulse
 from app.convoflow_schedule_types import (
-    ACTIVE, LEASE, RETRY_DELAYS, Delivery, Job, JobPage, Schedule, audit_job, record_slots, stalled, stalled_filter,
+    ACTIVE, CONFIRMED, LEASE, RETRY_DELAYS, Job, JobPage, Schedule, audit_job, delivery_outcome, record_slots, stalled, stalled_filter,
 )
 from app.database import is_operator_only_user
 from app.db_config import get_db
@@ -24,10 +25,10 @@ from app.orm_models import Admin
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 30
-DELIVERY_OUTCOME = {
-    "sent": "succeeded", "rejected": "delivery_failed", "blocked": "blocked",
-    "unconfirmed": "unconfirmed", "sending": "unconfirmed",
-}
+
+
+class DeliveryRetry(Exception):
+    """A destination certainly did not take the request, so its receipt can be tried again."""
 
 
 def _release(db, job, status, reason=None):
@@ -38,26 +39,29 @@ def _release(db, job, status, reason=None):
         job.retry_at = None
     if status not in {"queued", "retrying"}:
         db.execute(delete(JobPage).where(JobPage.job_id == job.id))
+    # Pause a workspace schedule that lost access, unless some destinations still received this slot.
+    if (status == "blocked" and reason == "access_changed" and db.get(WorkspaceWorkflow, job.workflow_id) is not None
+            and not (job.run_id is not None and set(CONFIRMED) & set(delivered(db, job.run_id)))):
+        db.execute(update(Schedule).where(Schedule.workflow_id == job.workflow_id, Schedule.generation == job.generation)
+                   .values(enabled=False, next_at=None, generation=uuid4().hex))
 
 
 def _recover(db, job, now, reason, *, retry=True):
     """Only repeat work for which we can rule out an external side effect."""
-    if job.run_id is not None:
-        receipt = db.get(Delivery, job.run_id)
-        if receipt is not None:
-            status = DELIVERY_OUTCOME.get(receipt.status, "delivery_issue")
-            _release(db, job, status, "check_destination" if status == "unconfirmed" else None)
-            return
-    elif job.model_started:
+    states = delivered(db, job.run_id) if job.run_id is not None else []
+    if job.run_id is None and job.model_started:
         _release(db, job, "dead_letter", "model_interrupted")
         return
-
-    if not retry:
-        _release(db, job, "dead_letter", reason)
-        return
-    job.failures += 1
-    if job.failures > len(RETRY_DELAYS):
-        _release(db, job, "dead_letter", reason)
+    if retry and (not states or any(status in (None, "retryable") for status in states)):
+        job.failures += 1
+    else:
+        retry = False
+    if not retry or job.failures > len(RETRY_DELAYS):
+        if states:
+            status = delivery_outcome(status or "retryable" for status in states)
+            _release(db, job, status, delivery_reason(status))
+        else:
+            _release(db, job, "dead_letter", reason)
     else:
         job.retry_at = now + RETRY_DELAYS[job.failures - 1]
         _release(db, job, "retrying", reason)
@@ -179,15 +183,28 @@ def _execute(batch):
         run = build_run(workflow_id, revision, user, due, **options)
     if not delivery or run["status"] != "succeeded":
         return run["status"]
-    action = next((node for node in run["logic"] if node["kind"] == "action"), None)
-    if not action or action["skipped"]:
+    actions = [node for node in run["logic"] if node["kind"] == "action" and not node["skipped"]]
+    if not actions:
         return "no_match"
-    state = action.get("action", {}).get("status")
-    if state == "preview":
-        state = deliver_run(workflow_id, run["id"], user, **options)["status"]
-    if state == "source_unavailable":
+    if any(node.get("action", {}).get("status") == "source_unavailable" for node in actions):
         raise SourceChanged()
-    return DELIVERY_OUTCOME.get(state, "delivery_issue")
+    states = []
+    for node in actions:
+        state = node.get("action", {}).get("status")
+        if state in ("preview", "retryable"):
+            try:
+                state = deliver_run(workflow_id, run["id"], user, action_id=node["node_id"],
+                                    operation="send" if state == "preview" else "retry", **options)["status"]
+            except DestinationChanged:
+                # One lost approval must not stop the other destinations.
+                state = "blocked"
+                with get_db() as db:
+                    batch.lock(db, workflow_id, run_id=run["id"])
+                    refuse_delivery(db, db.get(Run, run["id"]), node["node_id"], principal(db, user).id, batch.job_id)
+        states.append(state)
+    if "retryable" in states:
+        raise DeliveryRetry()
+    return delivery_outcome(states)
 
 
 def _finish(batch, status, reason=None):
@@ -199,11 +216,9 @@ def _finish(batch, status, reason=None):
         if status in {"recover", "dead_letter"}:
             _recover(db, job, now, reason, retry=status == "recover")
             return
-        _release(db, job, status, reason)
-        if status == "blocked" and reason == "access_changed" and db.get(WorkspaceWorkflow, job.workflow_id) is not None:
-            db.execute(update(Schedule).where(Schedule.workflow_id == job.workflow_id,
-                                              Schedule.generation == job.generation)
-                       .values(enabled=False, next_at=None, generation=uuid4().hex))
+        # A block found later must not hide a request that may already have arrived.
+        uncertain = status == "blocked" and job.run_id is not None and {"unconfirmed", "sending"} & set(delivered(db, job.run_id))
+        _release(db, job, *(("unconfirmed", delivery_reason("unconfirmed")) if uncertain else (status, reason)))
 
 
 def process(batch: BatchClaim):
@@ -212,6 +227,8 @@ def process(batch: BatchClaim):
             status = _execute(batch)
         except BatchPaused:
             _finish(batch, "queued")
+        except DeliveryRetry:
+            _finish(batch, "recover", "delivery_retry")
         except InputLimit:
             _finish(batch, "blocked", "input_limit")
         except RevisionChanged:
@@ -233,7 +250,7 @@ def process(batch: BatchClaim):
             _finish(batch, "dead_letter", "worker_error")
         else:
             if status is not None:
-                _finish(batch, status, "check_destination" if status == "unconfirmed" else None)
+                _finish(batch, status, delivery_reason(status))
 
 
 def work_once():

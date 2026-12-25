@@ -214,12 +214,35 @@ class JobPage(Base):
 
 
 class Delivery(Base):
+    """One receipt per run and Action, so per recipient. The key never changes between attempts."""
     __tablename__ = "convoflow_deliveries"
 
     run_id: Mapped[int] = mapped_column(ForeignKey("convoflow_runs.id", ondelete="CASCADE"), primary_key=True)
+    action_id: Mapped[str] = mapped_column(String(64), primary_key=True, server_default="")
     status: Mapped[str] = mapped_column(String(24))
     key: Mapped[str] = mapped_column(String(48))
     started_at: Mapped[datetime]
+    attempts: Mapped[int] = mapped_column(default=1, server_default="1")
+    payload_hash: Mapped[str | None] = mapped_column(String(64))
+
+
+# How far a destination got. HTTP 2xx proves only the first; the others need a provider report.
+CONFIRMED = ("accepted", "delivered", "read")
+
+
+def delivery_outcome(statuses) -> str:
+    """The job status for a set of receipts. The most uncertain or restrictive result wins."""
+    found = {"unconfirmed" if status == "sending" else status for status in statuses}
+    if "unconfirmed" in found:
+        return "unconfirmed"
+    if "blocked" in found:
+        return "blocked"
+    failed = found & {"rejected", "retryable"}
+    if not found or found - failed - set(CONFIRMED):
+        return "delivery_issue"
+    if failed:
+        return "partial" if found - failed else "delivery_failed"
+    return "succeeded"
 
 
 def next_occurrence(schedule: Schedule | ScheduleInput, after: datetime) -> datetime:

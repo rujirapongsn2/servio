@@ -78,6 +78,8 @@ export function reasonLabel(reason: string | null, tr: Translate): string | null
     case "worker_error": return tr("Worker ทำงานผิดพลาด", "Worker error");
     case "legacy_claim": return tr("งานค้างจากรุ่นก่อน", "Interrupted before upgrade");
     case "model_interrupted": return tr("ยังยืนยันผล AI ไม่ได้", "AI result uncertain");
+    case "delivery_retry": return tr("บางปลายทางยังไม่รับคำขอ จะลองเฉพาะปลายทางนั้น", "Some destinations did not take the request. Only those are retried");
+    case "checked_by_person": return tr("มีผู้ตรวจที่ปลายทางแล้ว", "Checked at the destination by a person");
     case "check_destination": return tr("ตรวจที่ปลายทางก่อนส่งซ้ำ", "Check destination before resending");
     case "model_budget": return tr("ถึงขีดจำกัดเวลา หรือจำนวนครั้งที่เรียก AI", "AI time or call limit reached");
     case "summary_unavailable": return tr("บริการสรุปไม่พร้อม", "Summary service unavailable");
