@@ -113,3 +113,31 @@ def test_report_contract_distinct_groups_are_not_additive(monkeypatch):
     assert report.links == (("Run history","/admin/convoflow?history=33&workspace=11"),)
     assert b"<meter" not in RENDERERS["html"](report)
     assert len(load_workbook(BytesIO(RENDERERS["xlsx"](report))).worksheets) == 2
+
+
+def test_period_unique_and_lossless_export_labels():
+    from app.convoflow import Table
+    from app.convoflow_artifacts import compose_report, ReportTemplate
+    from app.convoflow_table import table_report
+
+    node = Table(id="t", kind="table", x=0, y=0, group_by="date", field="customer",
+                 metric="count", deduplicate="customer")
+    facts = {i: dict(date=datetime(2026, 1, i), customer="A", sender=label)
+             for i, label in enumerate(["AB", "A\x01B", r"A\u0001B"], 1)}
+
+    def render(table):
+        data, missing = table_report(table, list(facts), facts)
+        assert not missing
+        return compose_report("Daily", datetime(2026, 1, 4), "en", data,
+                              ReportTemplate(layout="executive"), columns=(table.group_by, "count(customer)"),
+                              ranges=[(datetime(2026, 1, 1), datetime(2026, 1, 4))], zone="UTC",
+                              accounts=1, workflow_id=1, revision=1, citations={})
+
+    daily = render(node)
+    assert [r["value"] for r in daily.table] == [1, 1, 1]
+    assert daily.executive[-1] == "Unique customers in period · 1"
+    assert render(node.model_copy(update={"deduplicate": "none"})).executive[-1] == "Total count(customer) · 3"
+    groups = render(node.model_copy(update={"group_by": "sender"}))
+    labels = {r["group"] for r in groups.table}
+    assert labels == {"AB", r"A\u0001B", r"A\\u0001B"}
+    assert all(label in RENDERERS["csv"](groups).decode() for label in labels)

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { isRow } from "@/lib/convohub-inbox";
 import { workflowRequest } from "@/lib/team-workflow";
-import type { Step } from "./model";
+import { parseSimulation, type Step } from "./model";
 
 type Tr = (th:string, en:string)=>string;
 type Action = Extract<Step, {kind:"action"}>;
@@ -52,9 +52,10 @@ export function SimulationSettings({query,step,update,tr}:{
   </details>;
 }
 
-type Result = {id:string;status:string;attempts:number};
-export function SimulationResults({path,enabled,tr}:{path:string;enabled:boolean;tr:Tr}) {
-  const [rows,setRows] = useState<Result[]>([]);
+export function SimulationResults({path,enabled,tr,initial}:{
+  path:string;enabled:boolean;tr:Tr;initial:ReturnType<typeof parseSimulation>;
+}) {
+  const [rows,setRows] = useState(initial);
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   const statuses:Record<string,string> = {
@@ -66,10 +67,8 @@ export function SimulationResults({path,enabled,tr}:{path:string;enabled:boolean
     setError("");
     try {
       const data = await workflowRequest(path+"/simulate",{method:"POST",body:JSON.stringify({operation})});
-      if (!isRow(data) || data.simulated!==true || !Array.isArray(data.results) ||
-          !data.results.every(r=>isRow(r) && typeof r.id==="string" && typeof r.status==="string" &&
-            typeof r.attempts==="number")) throw new Error(tr("ผลจำลองไม่ถูกต้อง","Invalid simulation result"));
-      setRows(data.results);
+      if (!isRow(data) || data.simulated!==true) throw new Error(tr("ผลจำลองไม่ถูกต้อง","Invalid simulation result"));
+      setRows(parseSimulation(data.results));
     } catch (e) {
       setError(String(e));
     } finally {setBusy(false);}

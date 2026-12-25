@@ -875,6 +875,10 @@ def source_entry(source: Source, record: dict) -> dict | None:
 def verify_action(db: Session, user: str, definition: Definition, scope: WorkspaceWorkflow | None, *, draft=False):
     action = next((node for node in definition.nodes if isinstance(node, Action)), None)
     if action and action.simulation:
+        if draft:
+            # Validate grants now, defer connectivity and attachment wiring until execution.
+            simulator.validate(scope, action.simulation, formats=None)
+            return action
         graph_steps(definition)
         parent = next(e.source for e in definition.edges if e.target == action.id)
         files = {e.target for e in definition.edges if e.source == parent and e.branch == "artifacts"}
@@ -1666,7 +1670,7 @@ def build_artifacts(trace, definition, name, at, progress, *, workflow_id, works
                             workspace_id=workspace_id, revision=revision, citations={key: records[key] for key in keys if key in records})
     files = {}
     errors = []
-    oversized = []
+    limits = {}
     for fmt in dict.fromkeys(entry.pop("formats")):
         try:
             content = RENDERERS[fmt](report)
@@ -1676,16 +1680,17 @@ def build_artifacts(trace, definition, name, at, progress, *, workflow_id, works
                 errors.append(fmt)
                 continue
             files[fmt] = content
-        except ReportTooLarge:
+        except ReportTooLarge as error:
             errors.append(fmt)
-            oversized.append(fmt)
+            limits[fmt] = error.reason
         except Exception as error:
             logger.warning("ConvoFlow artifact renderer %s failed: %s", fmt, type(error).__name__)
             errors.append(fmt)
     entry["files"] = [{"format": fmt, "size": len(content)} for fmt, content in files.items()]
     entry["failed"] = errors
-    if oversized:
-        entry["oversized"] = oversized
+    if limits:
+        entry["oversized"] = list(limits)
+        entry["limits"] = limits
     progress(node_result["node_id"], *completed_node(node_result))
     return files
 
@@ -1702,6 +1707,7 @@ def artifact_result(row: Run, visible_ids: set[int]) -> dict | None:
         "status": "partial" if result["failed"] else "ready",
         "files": result["files"],
         "failed": result["failed"],
+        **({"limits": result["limits"]} if result.get("limits") else {}),
         **({"oversized": result["oversized"]} if result.get("oversized") else {}),
     }
 
@@ -1780,6 +1786,15 @@ def run_info(db: Session, user: str, row: Run) -> dict:
     records = messages.records(db, preview_ids)
     receipt = db.get(Delivery, row.id)
     receipt_status = current_delivery_status(receipt) if receipt else None
+    logic = visible_node_results(row, visible, receipt_status)
+    # Historical runs keep their own delivery mode even after editing the workflow.
+    targets = {n["id"]: n["simulation"] for n in row.definition["nodes"]
+               if n["kind"] == "action" and n.get("simulation")}
+    for node in logic:
+        if node.get("action") and node["node_id"] in targets:
+            action = node["action"]
+            action["simulation"] = (simulator.history(db, row.id, targets[node["node_id"]])
+                                    if "arguments" in action else [])
     completed = {node["node_id"]: completed_node(node) for node in row.logic}
     window = next(n for n in row.definition["nodes"] if n["kind"] == "window")
     ranges = (row.sources or {}).get("ranges")
@@ -1791,7 +1806,7 @@ def run_info(db: Session, user: str, row: Run) -> dict:
         **({"unit":"order"} if any(n["kind"] == "table" and n.get("field") in orders.SALES
                                    for n in row.definition["nodes"]) else {}),
         "status": processing_status(row.matched_count, row.logic),
-        "logic": visible_node_results(row, visible, receipt_status),
+        "logic": logic,
         "node_progress": [
             {"node_id": node["id"], "status": status, "branches": branches}
             for node in row.definition["nodes"]
@@ -2617,6 +2632,12 @@ def simulate_run(workflow_id: int, run_id: int, command: simulator.Command, user
     except HTTPException as exc:
         # Record a denial separately after rolling back any partial fixture receipts.
         with get_db() as db:
+            try:
+                owned(db, user, workflow_id, lock=True, write=True)
+            except HTTPException:
+                # Security log only. Never write an outsider into the tenant's timeline.
+                logger.warning("Simulation access denied (HTTP %s)", exc.status_code)
+                raise exc from None
             run = db.get(Run, run_id)
             if run and run.workflow_id == workflow_id:
                 db.add(AuditEvent(workflow_id=workflow_id, revision=run.revision, actor_id=principal(db, user).id,

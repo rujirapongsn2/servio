@@ -125,6 +125,18 @@ function FlowStep({ id, data, selected }: NodeProps<{
 
 type Translate = (th: string, en: string) => string;
 
+function exportLimitMessage(reason: unknown, tr: Translate) {
+  switch (reason) {
+    case "header": return tr("ลดหัวรายงานให้เหลือไม่เกิน 300 ตัวอักษรหลังแทนค่า", "Shorten the expanded header to 300 characters.");
+    case "footer": return tr("ลดท้ายรายงานให้เหลือไม่เกิน 180 ตัวอักษรหลังแทนค่า", "Shorten the expanded footer to 180 characters.");
+    case "cell": return tr("ลดข้อความในเซลล์ให้ไม่เกิน 32,767 ตัวอักษร", "Shorten cell text to 32,767 characters.");
+    case "rows": return tr("เกิน 3,000 แถว ลองลดช่วงเวลา", "Over 3,000 rows. Shorten the period.");
+    case "pages": return tr("เกิน 100 หน้า ลองลดช่วงเวลา", "Over 100 pages. Shorten the period.");
+    case "bytes": return tr("ไฟล์เกิน 1 MiB ลองลดช่วงเวลา", "File exceeds 1 MiB. Shorten the period.");
+    default: return tr("เกินขีดจำกัดการส่งออก", "Export limit exceeded.");
+  }
+}
+
 function stepName(kind: StepKind, tr: Translate) {
   switch (kind) {
     case "manual": return tr("รันด้วยตนเอง", "Manual trigger");
@@ -1567,10 +1579,13 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
         {lastRun.logic.map(node => <div key={node.id} className="grid gap-1 rounded-lg border border-border p-2">
           <h3 className="text-sm font-semibold">{stepTitle(node, tr)} {node.skipped && <span className="text-fg-2">{tr("· ข้าม", "· Skipped")}</span>}</h3>
           <Coverage coverage={node.coverage} tr={tr} />
-          {node.action && saved && !!actionStep?.simulation?.length &&
-            <SimulationResults key={lastRun.id} path={`${base}/workflows/${saved.id}/runs/${lastRun.id}`}
+          {node.action?.simulation && saved && !node.action.fields && <p role="status">
+            {tr("เปิดผลจำลองไม่ได้ เนื่องจากข้อมูลต้นทางไม่พร้อม", "Simulation results unavailable. Check source access.")}
+          </p>}
+          {node.action?.simulation && node.action.fields && saved &&
+            <SimulationResults initial={node.action.simulation} key={lastRun.id + JSON.stringify(node.action.simulation)} path={`${base}/workflows/${saved.id}/runs/${lastRun.id}`}
               enabled={lastRun.status==="succeeded" && !dirty && saved.revision===lastRun.revision && !!node.action.fields} tr={tr}/>}
-          {node.action && saved && !actionStep?.simulation?.length && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
+          {node.action && saved && !node.action.simulation && <ActionOutput key={lastRun.id} result={node.action} tr={tr} scoped={!!scope} destination={destination?.name ?? ""}
             allowed={lastRun.status === "succeeded" && !dirty && !!destination && saved.revision === lastRun.revision}
             send={async () => parseDelivery(await workflowRequest(`${base}/workflows/${saved.id}/runs/${lastRun.id}/deliver`, { method: "POST" }))} />}
           {node.artifacts?.status === "incomplete" && <p role="status" className="text-sm text-fg-2">
@@ -1584,11 +1599,9 @@ function Editor({ initialHistory, initialReviews, initial, channels, onBack, onS
           {!!node.artifacts?.failed.some(f=>!node.artifacts?.oversized.includes(f)) && <p role="status" className="text-sm text-red-600">
             {tr("สร้างไฟล์ไม่สำเร็จ", "Could not create")} {node.artifacts.failed.filter(f=>!node.artifacts?.oversized.includes(f)).map(format => format.toUpperCase()).join(", ")}
           </p>}
-          {!!node.artifacts?.oversized.length && <p role="alert" className="text-sm text-red-600">
-            {node.artifacts.oversized.map(format=>format.toUpperCase()).join(", ")} · {tr(
-              "เกินขีดจำกัดไฟล์ ลองลดช่วงเวลา หรือเลือก CSV เฉพาะตาราง",
-              "Export limit exceeded. Shorten the period or choose CSV for data only.")}
-          </p>}
+          {node.artifacts?.issues.map(({format, reason}) => <p key={format} role="alert" className="text-sm text-red-600">
+            {format.toUpperCase()} · {exportLimitMessage(reason, tr)}
+          </p>)}
           {!!node.proposals.length && <RunProposals key={`${lastRun.id}-${node.id}`} items={node.proposals} tr={tr}
             path={scope && saved && !oldRun ? `${base}/workflows/${saved.id}/runs/${lastRun.id}/proposals/${node.id}` : null} />}
           {node.summary && <SummaryOutput hasCoverage={!!node.coverage} result={node.summary} messages={lastRun.messages} tr={tr} />}

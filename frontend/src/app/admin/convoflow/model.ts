@@ -150,7 +150,9 @@ function parseArtifacts(value: unknown) {
     || !value.failed.every(isArtifactFormat)) throw new Error("Invalid artifacts");
   const oversized = value.oversized ?? [];
   if (!Array.isArray(oversized) || !oversized.every(isArtifactFormat)) throw new Error("Invalid size limits");
-  return { status: value.status, files: parseArtifactFiles(value.files), failed: value.failed, oversized };
+  const limits = isRow(value.limits) ? value.limits : {};
+  const issues = oversized.map(format => ({ format, reason: limits[format] }));
+  return { status: value.status, files: parseArtifactFiles(value.files), failed: value.failed, oversized, issues };
 }
 
 export function id(value: unknown): value is number {
@@ -699,13 +701,25 @@ export function parseDelivery(value: unknown): string {
   return value.status;
 }
 
+export function parseSimulation(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Invalid simulation results");
+  return value.map(item => {
+    if (!isRow(item) || typeof item.id !== "string" || typeof item.status !== "string" ||
+        !["accepted", "retryable", "restricted", "unconfirmed"].includes(item.status) ||
+        typeof item.attempts !== "number" || !Number.isSafeInteger(item.attempts) || item.attempts < 0)
+      throw new Error("Invalid simulation receipt");
+    return { id: item.id, status: item.status, attempts: item.attempts };
+  });
+}
+
 function parseAction(value: unknown) {
   const status = parseDelivery(value);
-  if (!isRow(value) || !isRow(value.arguments)) return { status, fields: null };
+  const simulation = isRow(value) && value.simulation != null ? parseSimulation(value.simulation) : null;
+  if (!isRow(value) || !isRow(value.arguments)) return { status, simulation, fields: null };
   const fields = value.arguments;
   if (typeof fields.report !== "string" || typeof fields.workflow_name !== "string"
     || !id(fields.message_count)) throw new Error("Invalid report preview");
-  return { status, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
+  return { status, simulation, fields: { report: fields.report, name: fields.workflow_name, count: fields.message_count } };
 }
 
 function parseCoverage(value: unknown) {

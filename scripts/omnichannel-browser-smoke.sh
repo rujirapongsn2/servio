@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from repo root with frontend dependencies, uv, Docker and Playwright Chromium installed.
 set -e
-db=$(docker run -d --rm --tmpfs /var/lib/postgresql/data:rw,size=1g -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=fixtureonly -e POSTGRES_DB=servio_test postgres:15)
+db=$(docker run --pull=never -d --rm --tmpfs /var/lib/postgresql/data:rw,size=1g -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=fixtureonly -e POSTGRES_DB=servio_test postgres:15)
 trap 'docker stop "$db" >/dev/null' EXIT
 port=$(docker port "$db" 5432/tcp | cut -d: -f2)
 for i in {1..30}; do if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi; sleep 1; done
@@ -145,6 +145,7 @@ try {
  const page=await browser.newPage({viewport:{width,height:844}});
  page.setDefaultTimeout(15000);
  page.on('pageerror',err=>console.error(err.message));
+ await page.route('**/*',route=>new URL(route.request().url()).origin===url ? route.continue() : route.abort());
  await page.route('**/api/admin/**',async route=>{
   const dest=new URL(route.request().url());
   const res=await route.fetch({url:"http://127.0.0.1:38126"+dest.pathname+dest.search});
@@ -241,6 +242,10 @@ try {
  await page.goto(url+'/flow?workspace=11&history='+targetFlow.id);
  await page.getByRole('button',{name:'ดาวน์โหลด CSV'}).waitFor();
  assert.equal(await page.getByRole('button',{name:'ผลรัน',exact:true}).getAttribute('aria-pressed'),'true');
+ await results.getByText('รับคำขอแล้ว · ส่ง 2',{exact:true}).waitFor();
+ assert.equal(await simulate.count(),0);
+ assert.equal(await results.getByRole('button').count(),0);
+ console.log('UI PASS',width,'simulation history after reload');
  await page.goto(url+'/flow?workspace=11');
  await page.getByRole('button',{name:/คิวเหตุและ SLA/}).click();
  const queue = page.getByRole('dialog',{name:'คิวเหตุและ SLA'});

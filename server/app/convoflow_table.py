@@ -49,5 +49,11 @@ def table_report(node, ids, facts):
         rows.sort(key=lambda r: r["value"], reverse=node.sort == "desc")
     points = [{"text": f"{row['group']} · {node.metric}({node.field}) = {row['value']}",
                "message_ids":[key for key, _ in grouped[row["group"]][:5]]} for row in rows]
-    return {"status":"ready" if rows else "no_evidence", "limited":bool(missing),
+    # Group-local deduplication is not additive across dates or channels.
+    totals = {}
+    if node.deduplicate != "none":
+        totals["deduplicate"] = node.deduplicate
+        if node.metric == "count":
+            totals["period_unique"] = len({identity for _, identity in seen})
+    return {**totals, "status":"ready" if rows else "no_evidence", "limited":bool(missing),
             "points":points, "input_ids":ids, "rows":rows, "metric":node.metric, "field":node.field}, missing

@@ -81,7 +81,10 @@ def test_t11_replay_retry_and_verify(sandbox):
 
 def test_capabilities_and_files(sandbox):
     api, _, _, refs = sandbox
-    assert api.post(WORKFLOWS,json=draft(refs.values())).status_code == 422
+    incomplete = api.post(WORKFLOWS, json=draft(refs.values()))
+    assert incomplete.status_code == 201
+    result = api.post(f"{WORKFLOWS}/{incomplete.json()['id']}/runs", json={"revision": 1})
+    assert result.status_code == 422 and "Artifacts" in result.text
     _, run = preview(api,draft(refs.values(),["pdf","xlsx"]))
     results = operation(api,run)
     assert set(results) == set(refs)
@@ -99,6 +102,8 @@ def test_t12_scope_version_and_permission(sandbox,monkeypatch):
     actor[0] = "other"
     assert api.get(CATALOG).status_code == 404
     assert api.post(run+"/simulate",json={"operation":"simulate"}).status_code == 404
+    with factory() as db:
+        assert db.scalar(select(AuditEvent).where(AuditEvent.stage == "simulation")) is None
     actor[0] = "owner"
     monkeypatch.setitem(sim.FIXTURES,"web_chat",replace(sim.FIXTURES["web_chat"],recipient="unapproved"))
     assert api.post(run+"/simulate",json={"operation":"simulate"}).status_code == 409
@@ -193,3 +198,48 @@ def test_report_limits_and_download_revocation(sandbox, monkeypatch):
     with factory() as db:
         db.get(HubLineMessage,9).status = "removed"
     assert api.get(url+"csv").status_code == 404
+
+
+@pytest.mark.parametrize("field", ["header", "footer"])
+def test_pdf_expanded_template_limit(sandbox, field):
+    api, _, _, refs = sandbox
+    body = draft([refs["email"]], ["pdf", "csv"])
+    body["definition"]["nodes"][-1]["template"] = {field: "{period}" * 10}
+    saved = api.post(WORKFLOWS, json=body).json()
+    run = api.post(f"{WORKFLOWS}/{saved['id']}/runs", json={"revision": 1}).json()
+    files = next(n["artifacts"] for n in run["logic"] if n["kind"] == "artifacts")
+    assert files["limits"] == {"pdf": field}
+    assert [f["format"] for f in files["files"]] == ["csv"]
+
+
+def test_detached_simulation_draft_still_checks_grants_and_blocks_run(sandbox):
+    api, _, _, refs = sandbox
+    body = draft([refs["email"]])
+    body["definition"]["edges"].pop()
+    saved = api.post(WORKFLOWS, json=body)
+    assert saved.status_code == 201
+    path = f"{WORKFLOWS}/{saved.json()['id']}"
+    assert api.post(path + "/runs", json={"revision": 1}).status_code == 422
+    body["definition"]["nodes"][-1]["simulation"][0]["version"] = "0" * 32
+    assert api.post(WORKFLOWS, json=body).status_code == 409
+
+
+def test_simulation_history_follows_snapshot_and_revocation(sandbox):
+    api, actor, factory, refs = sandbox
+    path, run = preview(api, draft([refs["webhook"], refs["email"]]))
+    operation(api, run)
+    operation(api, run, "retry")
+    operation(api, run, "reconcile")
+    updated = draft([])
+    assert api.put(path, json=dict(name="Edited", definition=updated["definition"], revision=1)).status_code == 200
+    actor[0] = "other"
+    assert api.get(run).status_code == 404
+    actor[0] = "owner"
+    action = api.get(run).json()["logic"][-1]["action"]
+    assert action["simulation"] == [
+        {"id": "webhook", "status": "accepted", "attempts": 1},
+        {"id": "email", "status": "accepted", "attempts": 2},
+    ]
+    with factory() as db:
+        db.get(HubLineMessage, 9).status = "removed"
+    assert api.get(run).json()["logic"][-1]["action"] == {"status": "source_unavailable", "simulation": []}

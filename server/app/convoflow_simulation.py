@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import ForeignKey
+from sqlalchemy import ForeignKey, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.convoflow_artifacts import ArtifactFile, MAX_FILE_BYTES
@@ -104,7 +104,7 @@ def validate(scope, targets, formats):
                 or (d.provider == "http" and (not d.mapping or any(
                     src not in {"report", "message_count", "workflow_name"} for _, src in d.mapping)))):
             raise HTTPException(422, "Unsupported simulation capability.")
-        if d.attachment and d.attachment not in formats:
+        if formats is not None and d.attachment and d.attachment not in formats:
             raise HTTPException(422, f"Connect matching Artifacts output ({d.attachment}).")
 
 
@@ -129,6 +129,14 @@ def payload(d, arguments, attachment):
             raise HTTPException(409, "Attachment unavailable or too large.")
         data["file"] = {"format": d.attachment, "bytes": len(attachment), "digest": sha256(attachment).hexdigest()}
     return data
+
+
+def history(db, run_id, targets):
+    """Read only public receipt fields in the frozen target order, without replay."""
+    rows = db.execute(select(Receipt.destination, Receipt.status, Receipt.attempts)
+                      .where(Receipt.run_id == run_id))
+    results = {dest: dict(id=dest, status=status, attempts=count) for dest, status, count in rows}
+    return [results[t["id"]] for t in targets if t["id"] in results]
 
 
 def simulate(db, run, action, arguments, actor_id, now, operation):

@@ -175,7 +175,13 @@ def compose_report(name, at, language, data, template, *, columns, ranges, zone,
     context = (tr("ช่วงรายงาน (ไม่รวมเวลาสิ้นสุด)", "Period (end exclusive)") + f" · {zone}\n{period}", f"Workflow #{workflow_id} · v{revision} · "
                + tr(f"บัญชี {accounts}/{accounts} · หลักฐาน {inputs} ข้อความ",
                     f"Accounts {accounts}/{accounts} · {inputs} input messages"))
-    rows = [{**row, "group": INVALID_TEXT.sub("", row["group"])} for row in data.get("rows", [])]
+    rows = data.get("rows", [])
+    # Escape literal backslashes too so a real control and its printed escape
+    # cannot collapse to the same label. Preserve the original evidence keys.
+    if any(INVALID_TEXT.search(row["group"]) for row in rows):
+        def label(value):
+            return INVALID_TEXT.sub(lambda m: f"\\u{ord(m[0]):04x}", value.replace("\\", "\\\\"))
+        rows = [{**row, "group": label(row["group"])} for row in rows]
     if columns and language == "th":
         dimensions = {"channel":"ช่องทาง", "sku":"สินค้า", "date":"วันที่", "status":"สถานะ",
                       "sender":"ผู้ส่ง", "message_type":"ประเภทข้อความ"}
@@ -186,7 +192,12 @@ def compose_report(name, at, language, data, template, *, columns, ranges, zone,
         highlights.append(tr("สรุปผู้บริหาร", "Executive summary"))
         if not rows:
             highlights.extend(text for text, _ in report.points[:3])
-        elif data["metric"] in ("sum", "count"):
+        elif "period_unique" in data:
+            subject = (tr("ลูกค้าไม่ซ้ำตลอดช่วง", "Unique customers in period")
+                       if data["deduplicate"] == "customer" else
+                       tr("บทสนทนาไม่ซ้ำตลอดช่วง", "Unique conversations in period"))
+            highlights.append(f'{subject} · {data["period_unique"]}')
+        elif data["metric"] in ("sum", "count") and not data.get("deduplicate"):
             totals = defaultdict(Decimal)
             for row in rows:
                 currency = row["group"].rsplit(" · ", 1)[-1] if data["field"] == "order_amount" else ""
@@ -277,7 +288,7 @@ def render_html(report):
 
 def render_docx(report):
     if report.table and len(report.table) > 3000:
-        raise ReportTooLarge()
+        raise ReportTooLarge("rows")
     document = Document()
     section = document.sections[0]
     if report.logo:
@@ -328,7 +339,7 @@ def render_xlsx(report):
         elif i and report.table and len(str(row[1]).replace(".", "").lstrip("-")) > 15:
             row[1] = str(row[1])
         if any(isinstance(value, str) and len(value) > 32767 for value in row):
-            raise ReportTooLarge()
+            raise ReportTooLarge("cell")
         sheet.append(row)
         if money:
             sheet.cell(sheet.max_row, 2).number_format = "#,##0.00"
@@ -353,7 +364,7 @@ def render_xlsx(report):
             info.row_dimensions[1].height = 55
         for text in (report.header, report.name, *report.context, *report.executive, report.footer):
             if len(text) > 32767:
-                raise ReportTooLarge()
+                raise ReportTooLarge("cell")
             info.append([text])
         for key, url in report.links:
             info.append([key, url])
@@ -377,17 +388,23 @@ def render_xlsx(report):
 
 
 class ReportTooLarge(ValueError):
-    pass
+    def __init__(self, reason="bytes"):
+        super().__init__(reason)
+        self.reason = reason
 
 
 def render_pdf(report):
-    if len(report.header) > 300 or len(report.footer) > 180 or len(report.points) > 3000:
-        raise ReportTooLarge()
+    if len(report.header) > 300:
+        raise ReportTooLarge("header")
+    if len(report.footer) > 180:
+        raise ReportTooLarge("footer")
+    if len(report.points) > 3000:
+        raise ReportTooLarge("rows")
 
     class PDF(FPDF):
         def header(self):
             if self.page_no() > 100:
-                raise ReportTooLarge()
+                raise ReportTooLarge("pages")
             if report.logo:
                 self.image(str(LOGO), x=12, y=7, w=23)
             self.set_font("NotoThai", size=9)

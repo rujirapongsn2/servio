@@ -227,3 +227,20 @@ test("report settings preserve CSV and executive options across save and reopen"
   delete files.template;
   assert.deepEqual(model.parseWorkflow(saved).definition.nodes[0],files);
 });
+
+test("run history distinguishes live, pending and completed simulations and preserves export limits", () => {
+  const entry = { node_id: "out", kind: "action", skipped: false, branches: [] };
+  const receipt = { id: "email", status: "accepted", attempts: 2 };
+  const run = action => model.parseRun({
+    id: 1, revision: 1, matched_count: 1, at: "", start_at: "", channel: "", messages: [],
+    logic: [{ ...entry, action: { status: "preview", ...action } },
+      { ...entry, kind: "artifacts", node_id: "files", artifacts: {
+        status: "partial", files: [], failed: ["pdf"], oversized: ["pdf"], limits: { pdf: "footer" },
+      } }],
+  }).logic;
+  assert.equal(run({})[0].action.simulation, null);
+  assert.deepEqual(run({ simulation: [] })[0].action.simulation, []);
+  assert.deepEqual(run({ simulation: [receipt] })[0].action.simulation, [receipt]);
+  assert.throws(() => run({ simulation: [{ ...receipt, attempts: -1 }] }));
+  assert.deepEqual(run({})[1].artifacts.issues, [{ format: "pdf", reason: "footer" }]);
+});
